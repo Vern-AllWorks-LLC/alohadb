@@ -58,6 +58,8 @@ typedef struct EncodedChunk
 	uint32		value_count;
 	bytea	   *min;
 	bytea	   *max;
+	Oid			minmax_type;
+	Oid			minmax_collation;
 } EncodedChunk;
 
 typedef struct WriteBuffer
@@ -66,6 +68,7 @@ typedef struct WriteBuffer
 	uint64		storage_id;
 	SubTransactionId owner;
 	CommandId	cid;
+	TransactionId insert_xid;	/* preserved inserter (rewrites) or invalid */
 	ColumnarOptions opts;
 	TupleDesc	tupdesc;
 	int			natts;
@@ -228,7 +231,8 @@ alloc_cg_arrays(WriteBuffer *wb)
 }
 
 static WriteBuffer *
-create_buffer(Relation rel, CommandId cid, uint64 reservation_hint)
+create_buffer(Relation rel, CommandId cid, TransactionId insert_xid,
+			  uint64 reservation_hint)
 {
 	MemoryContext cxt;
 	MemoryContext old;
@@ -245,6 +249,7 @@ create_buffer(Relation rel, CommandId cid, uint64 reservation_hint)
 	wb->relid = RelationGetRelid(rel);
 	wb->owner = GetCurrentSubTransactionId();
 	wb->cid = cid;
+	wb->insert_xid = insert_xid;
 	wb->tupdesc = CreateTupleDescCopy(desc);
 	wb->natts = desc->natts;
 	columnar_get_options(wb->relid, &wb->opts);
@@ -416,6 +421,8 @@ finish_chunk_group(WriteBuffer *wb)
 				ec->max = columnar_serialize_datum(maxv, attr);
 				if (ec->min == NULL || ec->max == NULL)
 					ec->min = ec->max = NULL;
+				ec->minmax_type = attr->atttypid;
+				ec->minmax_collation = coll;
 			}
 		}
 	}
@@ -503,6 +510,8 @@ flush_buffer(Relation rel, WriteBuffer *wb)
 			c->compression = ec->compression;
 			c->compression_level = wb->opts.compression_level;
 			c->value_count = ec->value_count;
+			c->minmax_type = ec->minmax_type;
+			c->minmax_collation = ec->minmax_collation;
 			reg.minmax_bytes[(cg * natts + a) * 2] = ec->min;
 			reg.minmax_bytes[(cg * natts + a) * 2 + 1] = ec->max;
 			length += ec->exists_len + ec->data_len;
@@ -517,6 +526,7 @@ flush_buffer(Relation rel, WriteBuffer *wb)
 	s->column_count = natts;
 	s->chunk_group_row_limit = wb->opts.chunk_group_row_limit;
 	s->chunk_group_count = ncg;
+	s->insert_xid = wb->insert_xid;
 
 	for (int cg = 0; cg < ncg; cg++)
 	{
@@ -530,13 +540,13 @@ flush_buffer(Relation rel, WriteBuffer *wb)
 	{
 		uint32		k = wb->dead[i];
 
-		columnar_mask_set(reg.masks[k / s->chunk_group_row_limit],
-						  k % s->chunk_group_row_limit);
+		columnar_deleted_set((uint8 *) VARDATA(reg.masks[k / s->chunk_group_row_limit]),
+							 k % s->chunk_group_row_limit);
 	}
 	MemoryContextSwitchTo(old);
 
 	/* write the data */
-	columnar_reserve_stripe(rel, length, &offset, &s->stripe_id);
+	columnar_reserve_stripe(rel, length, wb->nrows, &offset, &s->stripe_id);
 	s->file_offset = offset;
 	for (int a = 0; a < natts; a++)
 	{
@@ -615,6 +625,18 @@ process_pending_registrations(Oid relid)
 void
 columnar_insert_slot(Relation rel, TupleTableSlot *slot, CommandId cid)
 {
+	columnar_insert_slot_xid(rel, slot, cid, InvalidTransactionId);
+}
+
+/*
+ * Insert a row.  A valid insert_xid (VACUUM FULL / CLUSTER only) is recorded
+ * as the inserting transaction of the stripe the row ends up in; rows with
+ * different insert_xid never share a stripe.
+ */
+void
+columnar_insert_slot_xid(Relation rel, TupleTableSlot *slot, CommandId cid,
+						 TransactionId insert_xid)
+{
 	WriteBuffer *wb = NULL;
 	SubTransactionId cur = GetCurrentSubTransactionId();
 	Oid			relid = RelationGetRelid(rel);
@@ -635,6 +657,7 @@ columnar_insert_slot(Relation rel, TupleTableSlot *slot, CommandId cid)
 		}
 	}
 	if (wb && (wb->cid != cid ||
+			   !TransactionIdEquals(wb->insert_xid, insert_xid) ||
 			   wb->natts != RelationGetDescr(rel)->natts))
 	{
 		flush_buffer(rel, wb);
@@ -668,7 +691,7 @@ columnar_insert_slot(Relation rel, TupleTableSlot *slot, CommandId cid)
 		}
 	}
 	if (wb == NULL)
-		wb = create_buffer(rel, cid, hint);
+		wb = create_buffer(rel, cid, insert_xid, hint);
 
 	slot_getallattrs(slot);
 
@@ -935,10 +958,11 @@ columnar_fetch_buffered_row(Relation rel, uint64 rownum, Snapshot snapshot,
 }
 
 /*
- * Kill a speculatively inserted row.
+ * Kill a row inserted by our own transaction: a speculative insertion that
+ * lost, or the new version of an UPDATE that failed.
  */
 void
-columnar_abort_speculative(Relation rel, ItemPointer tid)
+columnar_kill_inserted_row(Relation rel, ItemPointer tid)
 {
 	uint64		rownum = columnar_tid_to_row(tid);
 	WriteBuffer *wb = find_buffer_for_row(RelationGetRelid(rel), rownum);
@@ -958,17 +982,7 @@ columnar_abort_speculative(Relation rel, ItemPointer tid)
 		wb->dead[wb->ndead++] = rownum - wb->first_row;
 	}
 	else
-	{
-		ColumnarStripe stripe;
-		TM_FailureData tmfd;
-		uint64		storage_id = columnar_storage_id(rel);
-
-		if (columnar_find_stripe(storage_id, rownum, SnapshotSelf, &stripe, NULL))
-			(void) columnar_modify_mask(rel, storage_id, &stripe, rownum,
-										GetCurrentCommandId(true), SnapshotSelf,
-										false, false, LockTupleExclusive,
-										LockWaitBlock, &tmfd);
-	}
+		columnar_row_kill(rel, columnar_storage_id(rel), rownum);
 }
 
 /* ----------------------------------------------------------------

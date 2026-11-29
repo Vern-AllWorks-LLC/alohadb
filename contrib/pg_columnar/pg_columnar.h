@@ -12,11 +12,15 @@
  *
  * Stripe data lives in the relation's main fork (block 0 is a metapage,
  * the rest is an append-only logical byte stream).  All the metadata that
- * describes stripes, chunk groups (including the per-chunk-group deleted
- * row masks) and chunks is kept in ordinary heap tables of the extension's
- * internal schema, so it is WAL-logged and MVCC-visible for free: a stripe
- * whose metadata row is invisible to a snapshot is invisible, and an
- * aborted write leaves only unreferenced bytes behind.
+ * describes stripes, chunk groups and chunks is kept in ordinary heap tables
+ * of the extension's internal schema, so it is WAL-logged and MVCC-visible
+ * for free: a stripe whose metadata row is invisible to a snapshot is
+ * invisible, and an aborted write leaves only unreferenced bytes behind.
+ *
+ * Row-level state (deletions, updates and row locks) is kept in the heap
+ * table aloha_columnar.row_state, one small record per affected row; see
+ * columnar_rowstate.c.  Deletions that are visible to every snapshot are
+ * folded into compact per-chunk-group bitmaps by VACUUM.
  *
  * The design follows the column-store literature (C-Store, 2005, and the
  * public descriptions of PAX-style row-group layouts); no third-party
@@ -38,6 +42,7 @@
 #include "access/htup_details.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
+#include "access/transam.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "nodes/bitmapset.h"
@@ -52,7 +57,7 @@
  * ----------------------------------------------------------------
  */
 #define COLUMNAR_MAGIC				0x434F4C4D	/* "COLM" */
-#define COLUMNAR_VERSION			2
+#define COLUMNAR_VERSION			3
 #define COLUMNAR_METAPAGE_BLKNO		0
 #define COLUMNAR_FIRST_DATA_BLKNO	1
 #define COLUMNAR_BYTES_PER_PAGE		(BLCKSZ - SizeOfPageHeaderData)
@@ -80,9 +85,10 @@
 /* min/max values bigger than this are not stored */
 #define COLUMNAR_MAX_MINMAX_BYTES		256
 
-/* first byte of a chunk group mask holds flags */
-#define COLUMNAR_MASK_FLAG_UPDATED	0x01
-#define COLUMNAR_MASK_HEADER_BYTES	1
+/* row_state.state values */
+#define COLUMNAR_ROW_ANCHOR		0	/* row is live; record only anchors locks */
+#define COLUMNAR_ROW_DELETED	1	/* row deleted */
+#define COLUMNAR_ROW_UPDATED	2	/* row updated; next_row is the new version */
 
 typedef enum ColumnarCompression
 {
@@ -95,8 +101,10 @@ typedef enum ColumnarCompression
 #define COLUMNAR_COMPRESSION_INVALID (-1)
 
 /*
- * Contents of block 0.  All counters only move forward; they are updated
- * with GenericXLog while holding an exclusive lock on the metapage.
+ * Contents of block 0.  The reservation counters only move forward; all
+ * fields are updated with GenericXLog while holding an exclusive lock on
+ * the metapage.  None of this is transactional: the counters used for
+ * planner estimates are approximate by design.
  */
 typedef struct ColumnarMetapage
 {
@@ -106,7 +114,29 @@ typedef struct ColumnarMetapage
 	uint64		reserved_row_number;	/* next unreserved row number */
 	uint64		reserved_offset;	/* next unreserved logical byte */
 	uint64		reserved_stripe_id; /* next stripe id */
+
+	/*
+	 * FullTransactionId of the VACUUM FULL / CLUSTER that wrote this storage
+	 * (0 if none, or once it is visible to every snapshot).  Metadata rows
+	 * inserted by that transaction count as visible to snapshots that are
+	 * older than it; see columnar_hidden_rewrite_xid().
+	 */
+	uint64		rewrite_fxid;
+
+	/* planner estimates */
+	uint64		rows_written;	/* rows in all stripes ever written */
+	uint64		est_live_rows;	/* live rows counted by the last VACUUM */
+	uint64		est_rows_written;	/* rows_written at that time */
 } ColumnarMetapage;
+
+/*
+ * What metadata readers need to know about a storage.
+ */
+typedef struct ColumnarStorage
+{
+	uint64		storage_id;		/* 0: nothing written yet */
+	TransactionId rewrite_xid;	/* see ColumnarMetapage.rewrite_fxid */
+} ColumnarStorage;
 
 /* ----------------------------------------------------------------
  * In-memory metadata
@@ -123,6 +153,7 @@ typedef struct ColumnarStripe
 	int32		column_count;
 	int32		chunk_group_row_limit;
 	int32		chunk_group_count;
+	TransactionId insert_xid;	/* preserved inserter (rewrites), or invalid */
 } ColumnarStripe;
 
 typedef struct ColumnarChunk
@@ -135,7 +166,9 @@ typedef struct ColumnarChunk
 	int32		compression;
 	int32		compression_level;
 	uint32		value_count;	/* number of non-NULL values */
-	bool		has_minmax;
+	bool		has_minmax;		/* usable for the column's current type */
+	Oid			minmax_type;	/* type the min/max were computed with */
+	Oid			minmax_collation;	/* ... and collation */
 	Datum		min_value;
 	Datum		max_value;
 } ColumnarChunk;
@@ -174,6 +207,39 @@ typedef struct ColumnarChunkGroupData
 	bool	  **nulls;
 } ColumnarChunkGroupData;
 
+/*
+ * Deleted-row bitmap of a chunk group as seen by one snapshot: bit r is set
+ * if row r of the chunk group is deleted.  NULL means no row is deleted.
+ */
+typedef uint8 *ColumnarDeleted;
+
+static inline bool
+columnar_deleted_test(ColumnarDeleted d, int bit)
+{
+	return d != NULL && (d[bit / 8] & (1 << (bit % 8))) != 0;
+}
+
+static inline void
+columnar_deleted_set(ColumnarDeleted d, int bit)
+{
+	d[bit / 8] |= (1 << (bit % 8));
+}
+
+static inline int
+columnar_mask_bytes(int nrows)
+{
+	return (nrows + 7) / 8;
+}
+
+/* identity of an MVCC snapshot, for caches that are only valid for it */
+typedef struct ColumnarSnapKey
+{
+	Snapshot	snapshot;
+	TransactionId xmin;
+	TransactionId xmax;
+	CommandId	curcid;
+} ColumnarSnapKey;
+
 /* one decoded chunk group in a fetcher's cache */
 #define COLUMNAR_FETCH_CACHE_SIZE	8
 typedef struct ColumnarCachedChunkGroup
@@ -184,6 +250,12 @@ typedef struct ColumnarCachedChunkGroup
 	uint64		last_used;
 	MemoryContext cxt;
 	ColumnarChunkGroupData cg;
+
+	/* deleted rows as seen by an MVCC snapshot (in cxt) */
+	bool		deleted_valid;
+	ColumnarSnapKey deleted_snap;
+	ColumnarDeleted deleted;
+	int			probes;			/* single-row probes done for deleted_snap */
 } ColumnarCachedChunkGroup;
 
 /*
@@ -195,32 +267,18 @@ typedef struct ColumnarFetcher
 {
 	Relation	rel;
 	MemoryContext cxt;			/* long lived */
-	MemoryContext mask_cxt;		/* holds the cached mask */
 	MemoryContext tmp_cxt;		/* reset for every fetch */
-	uint64		storage_id;
+	ColumnarStorage storage;
 
 	/* cached stripe lookup */
 	bool		have_stripe;
 	ColumnarStripe stripe;
-	Snapshot	stripe_snapshot;	/* MVCC snapshot the lookup was valid for */
-	TransactionId stripe_snap_xmin;
-	TransactionId stripe_snap_xmax;
-	CommandId	stripe_snap_curcid;
+	ColumnarSnapKey stripe_snap;	/* snapshot == NULL: valid for Self */
 
 	/* cached decoded chunk groups (all columns) */
 	ColumnarCachedChunkGroup cache[COLUMNAR_FETCH_CACHE_SIZE];
 	uint64		use_counter;
-	ColumnarChunkGroupData *cg;	/* the current one */
-
-	/* cached mask for the chunk group */
-	bool		have_mask;
-	uint64		mask_stripe_id;
-	int			mask_cg;
-	Snapshot	mask_snapshot;
-	TransactionId mask_snap_xmin;
-	TransactionId mask_snap_xmax;
-	CommandId	mask_snap_curcid;
-	bytea	   *mask;
+	ColumnarCachedChunkGroup *cur;	/* the current one */
 } ColumnarFetcher;
 
 /*
@@ -230,7 +288,7 @@ typedef struct ColumnarReadState
 {
 	Relation	rel;
 	Snapshot	snapshot;
-	uint64		storage_id;
+	ColumnarStorage storage;
 	int			natts;
 	TupleDesc	tupdesc;		/* descriptor used for decoding */
 	bool		tupdesc_set;
@@ -254,7 +312,7 @@ typedef struct ColumnarReadState
 	/* stripe-level state */
 	MemoryContext stripe_cxt;
 	ColumnarChunk *chunks;		/* [ncg * natts] */
-	bytea	  **masks;			/* [ncg] or NULL entries */
+	ColumnarDeleted *deleted;	/* [ncg] or NULL entries */
 	int			cur_cg;
 
 	/* chunk-group state */
@@ -321,32 +379,25 @@ columnar_tid_to_row(ItemPointer tid)
 		ItemPointerGetOffsetNumberNoCheck(tid) - 1;
 }
 
-static inline bool
-columnar_mask_test(bytea *mask, int bit)
-{
-	if (mask == NULL)
-		return false;
-	return (((uint8 *) VARDATA_ANY(mask))[COLUMNAR_MASK_HEADER_BYTES + bit / 8] &
-			(1 << (bit % 8))) != 0;
-}
-
 static inline void
-columnar_mask_set(bytea *mask, int bit)
+columnar_snapkey_set(ColumnarSnapKey *k, Snapshot snapshot)
 {
-	((uint8 *) VARDATA_ANY(mask))[COLUMNAR_MASK_HEADER_BYTES + bit / 8] |=
-		(1 << (bit % 8));
+	k->snapshot = snapshot;
+	if (snapshot != NULL)
+	{
+		k->xmin = snapshot->xmin;
+		k->xmax = snapshot->xmax;
+		k->curcid = snapshot->curcid;
+	}
 }
 
-static inline uint8 *
-columnar_mask_flags(bytea *mask)
+static inline bool
+columnar_snapkey_matches(ColumnarSnapKey *k, Snapshot snapshot)
 {
-	return (uint8 *) VARDATA_ANY(mask);
-}
-
-static inline int
-columnar_mask_bytes(int nrows)
-{
-	return COLUMNAR_MASK_HEADER_BYTES + (nrows + 7) / 8;
+	return k->snapshot == snapshot && snapshot != NULL &&
+		IsMVCCSnapshot(snapshot) &&
+		snapshot->xmin == k->xmin && snapshot->xmax == k->xmax &&
+		snapshot->curcid == k->curcid;
 }
 
 /* ----------------------------------------------------------------
@@ -370,12 +421,17 @@ extern bool columnar_is_columnar_rel(Relation rel);
 extern bool columnar_read_metapage(Relation rel, ColumnarMetapage *meta);
 extern uint64 columnar_storage_id_noerror(Relation rel);
 extern uint64 columnar_storage_id(Relation rel);
+extern void columnar_get_storage(Relation rel, ColumnarStorage *st);
 extern uint64 columnar_ensure_metapage(Relation rel);
 extern uint64 columnar_reserve_rows(Relation rel, uint64 count);
 extern bool columnar_extend_rows(Relation rel, uint64 expected_next,
 								 uint64 count);
 extern void columnar_reserve_stripe(Relation rel, uint64 length,
-									uint64 *offset, uint64 *stripe_id);
+									uint64 nrows, uint64 *offset,
+									uint64 *stripe_id);
+extern void columnar_set_rewrite_xid(Relation rel, FullTransactionId fxid);
+extern void columnar_set_estimates(Relation rel, uint64 live_rows,
+								   uint64 rows_written);
 extern void columnar_write_bytes(Relation rel, uint64 offset,
 								 const char *data, uint64 length);
 extern void columnar_read_bytes(Relation rel, uint64 offset, char *dest,
@@ -404,56 +460,121 @@ typedef struct ColumnarStripeRegistration
 {
 	Oid			relid;
 	uint64		storage_id;
-	ColumnarStripe stripe;
+	ColumnarStripe stripe;		/* includes insert_xid */
 	int			natts;
 	ColumnarChunk *chunks;		/* [ncg * natts] */
 	bytea	  **minmax_bytes;	/* [ncg * natts * 2] serialized min/max */
-	bytea	  **masks;			/* [ncg] initial masks */
+	bytea	  **masks;			/* [ncg] rows dead from birth */
 	CommandId	cid;
 	SubTransactionId owner_subid;
 	SubTransactionId reg_subid; /* InvalidSubTransactionId => pending */
 } ColumnarStripeRegistration;
 
+/* status of a transaction id as far as row visibility is concerned */
+typedef enum ColumnarXidStatus
+{
+	COLUMNAR_XID_COMMITTED,		/* or frozen */
+	COLUMNAR_XID_CURRENT,		/* current transaction (or a subxact of it) */
+	COLUMNAR_XID_IN_PROGRESS,
+	COLUMNAR_XID_ABORTED,
+} ColumnarXidStatus;
+
+extern Oid	columnar_rowstate_relid(void);
+extern Oid	columnar_rowstate_indexid(void);
 extern void columnar_reset_metadata_cache(void);
+extern TransactionId columnar_hidden_rewrite_xid(ColumnarStorage *st,
+												 Snapshot snapshot);
+extern ColumnarXidStatus columnar_xid_status(TransactionId xid);
+extern bool columnar_xid_visible(TransactionId xid, Snapshot snapshot);
 extern void columnar_register_stripe(ColumnarStripeRegistration *reg);
 extern void columnar_insert_reservation(uint64 storage_id, uint64 first_row,
 										uint64 row_limit, ItemPointer tid);
-extern void columnar_cleanup_reservations(uint64 storage_id);
-extern ColumnarStripe *columnar_load_stripes(uint64 storage_id,
+extern void columnar_cleanup_reservations(uint64 storage_id,
+										 void (*before_write) (void));
+extern ColumnarStripe *columnar_load_stripes(ColumnarStorage *st,
 											 Snapshot snapshot, int *nstripes);
-extern bool columnar_find_stripe(uint64 storage_id, uint64 rownum,
+extern bool columnar_find_stripe(ColumnarStorage *st, uint64 rownum,
 								 Snapshot snapshot, ColumnarStripe *stripe,
-								 TransactionId *xmin);
+								 TransactionId *inprogress_inserter);
 extern bool columnar_row_reserved_in_progress(uint64 storage_id,
 											  uint64 rownum,
 											  TransactionId *xid);
 extern void columnar_load_chunks(uint64 storage_id, ColumnarStripe *stripe,
 								 TupleDesc tupdesc, bool *needed,
 								 int only_cg, ColumnarChunk *chunks);
-extern bytea **columnar_load_masks(uint64 storage_id, ColumnarStripe *stripe,
-								   Snapshot snapshot);
-extern bytea *columnar_load_mask(uint64 storage_id, ColumnarStripe *stripe,
-								 int cg, Snapshot snapshot,
-								 TransactionId *inprogress_deleter,
-								 int bit, TransactionId *mask_xmin);
-extern TM_Result columnar_modify_mask(Relation rel, uint64 storage_id,
-									  ColumnarStripe *stripe, uint64 rownum,
-									  CommandId cid, Snapshot snapshot,
-									  bool is_update, bool lock_only,
-									  LockTupleMode lockmode,
-									  LockWaitPolicy wait_policy,
-									  TM_FailureData *tmfd);
+extern ColumnarDeleted *columnar_load_folded(ColumnarStorage *st,
+											 ColumnarStripe *stripe,
+											 Snapshot snapshot, int only_cg,
+											 TransactionId *xmin_out);
+extern void columnar_store_folded(uint64 storage_id, ColumnarStripe *stripe,
+								  int cg, ColumnarDeleted bits);
+extern void columnar_freeze_stripe_xid(uint64 storage_id, uint64 stripe_id);
 extern void columnar_delete_storage_metadata(uint64 storage_id);
 extern void columnar_delete_options(Oid relid);
 extern void columnar_get_options(Oid relid, ColumnarOptions *opts);
-extern bool columnar_mask_row_dead_to_all(Relation rel, uint64 storage_id,
-										  ColumnarStripe *stripe, int cg,
-										  int bit, TransactionId *xid);
-extern uint64 columnar_count_deleted(bytea *mask, int nrows);
 extern bytea *columnar_serialize_datum(Datum value, Form_pg_attribute attr);
 extern Datum columnar_deserialize_datum(bytea *bytes, Form_pg_attribute attr);
+extern uint64 columnar_count_deleted(ColumnarDeleted d, int nrows);
 extern void columnar_compute_live_stats(Relation rel, uint64 *rows,
 										uint64 *deleted, uint64 *max_end);
+
+/* ----------------------------------------------------------------
+ * columnar_rowstate.c
+ * ----------------------------------------------------------------
+ */
+typedef enum ColumnarRowOp
+{
+	COLUMNAR_OP_DELETE,
+	COLUMNAR_OP_UPDATE,
+	COLUMNAR_OP_LOCK,
+} ColumnarRowOp;
+
+extern void columnar_rowstate_release(bool commit);
+extern TM_Result columnar_row_modify(Relation rel, uint64 storage_id,
+									 uint64 rownum, ColumnarRowOp op,
+									 uint64 next_row, CommandId cid,
+									 LockTupleMode mode,
+									 LockWaitPolicy wait_policy,
+									 bool follow, TM_FailureData *tmfd);
+extern void columnar_row_kill(Relation rel, uint64 storage_id, uint64 rownum);
+extern void columnar_load_tombstones(ColumnarStorage *st,
+									 ColumnarStripe *stripe, int only_cg,
+									 Snapshot snapshot,
+									 ColumnarDeleted *deleted);
+extern bool columnar_row_tombstoned(ColumnarStorage *st, uint64 rownum,
+									Snapshot snapshot,
+									TransactionId *inprogress_deleter);
+extern bool columnar_row_dead_to_all(Relation rel, ColumnarStorage *st,
+									 ColumnarStripe *stripe, uint64 rownum,
+									 TransactionId *xid);
+extern bool columnar_row_successor(uint64 storage_id, uint64 rownum,
+								   uint64 *next_row);
+extern ColumnarDeleted *columnar_load_deleted(ColumnarStorage *st,
+											  ColumnarStripe *stripe,
+											  Snapshot snapshot, int only_cg);
+extern void columnar_insert_rewritten_tombstone(uint64 storage_id,
+												uint64 rownum, int16 state,
+												uint64 next_row,
+												TransactionId delete_xid);
+
+/* used by VACUUM / VACUUM FULL */
+typedef struct ColumnarTombstone
+{
+	uint64		rownum;
+	int16		state;
+	uint64		next_row;
+	TransactionId xid;			/* effective deleter */
+	ColumnarXidStatus status;
+	ItemPointerData tid;		/* of the row_state tuple */
+	bool		preserved;		/* xid comes from delete_xid */
+} ColumnarTombstone;
+
+extern ColumnarTombstone *columnar_collect_tombstones(uint64 storage_id,
+													  int *ntomb);
+extern uint64 columnar_vacuum_rowstate(Relation rel, ColumnarStorage *st,
+									   bool can_remove_anchors,
+									   void (*before_write) (void),
+									   TransactionId *min_xid);
 
 /* ----------------------------------------------------------------
  * columnar_writer.c
@@ -462,6 +583,8 @@ extern void columnar_compute_live_stats(Relation rel, uint64 *rows,
 extern void columnar_writer_init(void);
 extern void columnar_insert_slot(Relation rel, TupleTableSlot *slot,
 								 CommandId cid);
+extern void columnar_insert_slot_xid(Relation rel, TupleTableSlot *slot,
+									 CommandId cid, TransactionId insert_xid);
 extern void columnar_flush_relation(Relation rel);
 extern void columnar_flush_relation_visible(Relation rel, Snapshot snapshot);
 extern void columnar_flush_command(CommandId cid);
@@ -470,7 +593,7 @@ extern bool columnar_fetch_buffered_row(Relation rel, uint64 rownum,
 										Snapshot snapshot,
 										TupleTableSlot *slot);
 extern bool columnar_buffered_row_owned(Oid relid, uint64 rownum);
-extern void columnar_abort_speculative(Relation rel, ItemPointer tid);
+extern void columnar_kill_inserted_row(Relation rel, ItemPointer tid);
 extern void columnar_encode_chunk(Form_pg_attribute attr, Datum *values,
 								  bool *nulls, int nrows,
 								  StringInfo exists, StringInfo data);
@@ -506,6 +629,8 @@ extern void columnar_fetcher_destroy(ColumnarFetcher *f);
 extern bool columnar_fetch_row(ColumnarFetcher *f, uint64 rownum,
 							   Snapshot snapshot, TupleTableSlot *slot,
 							   bool *all_dead);
+extern bool columnar_fetcher_find_stripe(ColumnarFetcher *f, uint64 rownum,
+										 ColumnarStripe *stripe_out);
 extern bool columnar_fetch_row_any(ColumnarFetcher *f, uint64 rownum,
 								   TupleTableSlot *slot,
 								   ColumnarStripe *stripe_out);

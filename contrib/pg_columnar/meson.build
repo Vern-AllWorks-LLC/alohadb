@@ -5,6 +5,7 @@ pg_columnar_sources = files(
   'columnar_customscan.c',
   'columnar_metadata.c',
   'columnar_reader.c',
+  'columnar_rowstate.c',
   'columnar_storage.c',
   'columnar_tableam.c',
   'columnar_writer.c',
@@ -50,6 +51,9 @@ tests += {
   'isolation': {
     'specs': [
       'columnar_concurrency',
+      'columnar_rowlocks',
+      'columnar_updchain',
+      'columnar_rewrite',
     ],
   },
 }

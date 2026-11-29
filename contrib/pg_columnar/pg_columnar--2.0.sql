@@ -32,11 +32,17 @@ CREATE TABLE aloha_columnar.stripe (
     column_count          int4 NOT NULL,
     chunk_group_row_limit int4 NOT NULL,
     chunk_group_count     int4 NOT NULL,
+    -- original inserting transaction of the stripe's rows, kept by
+    -- VACUUM FULL / CLUSTER while some snapshot may not see it yet;
+    -- NULL: the transaction that inserted this metadata row (or frozen)
+    insert_xid            xid,
     PRIMARY KEY (storage_id, stripe_num)
 );
 CREATE UNIQUE INDEX stripe_first_row_idx
     ON aloha_columnar.stripe (storage_id, first_row_number);
 
+-- deleted_mask: rows whose deletion is visible to every snapshot (folded
+-- by VACUUM from row_state) and rows dead from birth
 CREATE TABLE aloha_columnar.chunk_group (
     storage_id      int8 NOT NULL,
     stripe_num      int8 NOT NULL,
@@ -44,8 +50,7 @@ CREATE TABLE aloha_columnar.chunk_group (
     row_count       int4 NOT NULL,
     deleted_mask    bytea NOT NULL,
     PRIMARY KEY (storage_id, stripe_num, chunk_group_num)
-) WITH (fillfactor = 50);
--- the mask is modified in place while it is private to a transaction
+);
 ALTER TABLE aloha_columnar.chunk_group ALTER COLUMN deleted_mask SET STORAGE PLAIN;
 
 CREATE TABLE aloha_columnar.chunk (
@@ -62,8 +67,27 @@ CREATE TABLE aloha_columnar.chunk (
     value_count       int4 NOT NULL,
     minimum_value     bytea,
     maximum_value     bytea,
+    -- type and collation the min/max were computed with; they are ignored
+    -- when the column's type or collation changes without a rewrite
+    minmax_type       oid,
+    minmax_collation  oid,
     PRIMARY KEY (storage_id, stripe_num, attr_num, chunk_group_num)
 );
+
+-- Per-row state of deleted, updated and locked rows (see
+-- columnar_rowstate.c).  state: 0 = lock anchor (row live), 1 = deleted,
+-- 2 = updated to next_row.  delete_xid: original deleting transaction kept
+-- by VACUUM FULL / CLUSTER.  "state" is part of the unique key so that
+-- turning an anchor into a tombstone takes an exclusive row lock.
+CREATE TABLE aloha_columnar.row_state (
+    storage_id int8 NOT NULL,
+    row_number int8 NOT NULL,
+    state      int2 NOT NULL,
+    next_row   int8,
+    delete_xid xid
+);
+CREATE UNIQUE INDEX row_state_key
+    ON aloha_columnar.row_state (storage_id, row_number, state);
 
 -- row-number ranges handed to writers that have not flushed yet
 CREATE TABLE aloha_columnar.row_reservation (

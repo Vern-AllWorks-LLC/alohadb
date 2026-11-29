@@ -135,8 +135,32 @@ INSERT INTO du VALUES (1);
 COMMIT;
 SELECT * FROM du;
 
--- VACUUM: statistics; VACUUM FULL compacts away deleted rows
+-- per-row state: deleted rows have row_state records until VACUUM folds
+-- them into the chunk group bitmaps; the result is the same
+SELECT count(*) AS rs_before FROM aloha_columnar.row_state \gset
+SELECT stripes, total_rows, deleted_rows FROM pg_columnar_info('d');
+SELECT count(*), sum(id) FROM d;
+
+-- VACUUM: statistics, folding; VACUUM FULL compacts away deleted rows
 VACUUM d;
+SELECT count(*) < :rs_before AS folded FROM aloha_columnar.row_state;
+SELECT stripes, total_rows, deleted_rows FROM pg_columnar_info('d');
+SELECT count(*), sum(id) FROM d;
+SELECT sum(deleted_rows) FROM pg_columnar_chunk_groups('d');
+-- planner estimates come from metapage counters, not from stripe metadata
+CREATE FUNCTION plan_rows(q text) RETURNS float8 LANGUAGE plpgsql AS $$
+DECLARE j json;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO j;
+  RETURN (j->0->'Plan'->>'Plan Rows')::float8;
+END $$;
+SELECT plan_rows('SELECT * FROM d') = (SELECT count(*) FROM d) AS estimate_after_vacuum;
+CREATE TABLE est (x int) USING columnar;
+SELECT plan_rows('SELECT * FROM est');
+INSERT INTO est SELECT g FROM generate_series(1, 5000) g;
+SELECT plan_rows('SELECT * FROM est');
+DROP TABLE est;
+DROP FUNCTION plan_rows(text);
 SELECT relpages > 0, reltuples FROM pg_class WHERE relname = 'd';
 ANALYZE d;
 SELECT reltuples FROM pg_class WHERE relname = 'd';

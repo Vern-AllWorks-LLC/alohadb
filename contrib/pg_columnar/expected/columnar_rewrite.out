@@ -1,0 +1,116 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s2before s1rr s2del s2upd s2ins s2vf s1sel s1idx s2after s2sizes s2sel s1c s1sel
+step s2before: INSERT INTO rw_size SELECT 'before', pg_relation_size('rw'), total_rows FROM pg_columnar_info('rw');
+step s1rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step s2del: DELETE FROM rw WHERE id <= 10;
+step s2upd: UPDATE rw SET v = 'new' WHERE id = 500;
+step s2ins: INSERT INTO rw SELECT g, 'late' FROM generate_series(3000, 3009) g;
+step s2vf: VACUUM FULL rw;
+step s1sel: SELECT count(*), sum(id), md5(string_agg(v, ',' ORDER BY id)) FROM rw;
+count|   sum|md5                             
+-----+------+--------------------------------
+ 1000|500500|5aa14879f8bb492bd62f332c5310d7c1
+(1 row)
+
+step s1idx: SET enable_seqscan = off; SET pg_columnar.enable_custom_scan = off;
+				  SELECT id, v FROM rw WHERE id IN (5, 500, 1500, 3000) ORDER BY id;
+				  RESET enable_seqscan; RESET pg_columnar.enable_custom_scan;
+ id|v                               
+---+--------------------------------
+  5|e4da3b7fbbce2345d7772b0674a318d5
+500|cee631121c2ec9232f3a2f028ad5c89b
+(2 rows)
+
+step s2after: INSERT INTO rw_size SELECT 'after', pg_relation_size('rw'), total_rows FROM pg_columnar_info('rw');
+step s2sizes: SELECT a.bytes < b.bytes AS shrunk, a.rows < b.rows AS fewer_rows
+				  FROM rw_size a, rw_size b WHERE a.what = 'after' AND b.what = 'before';
+shrunk|fewer_rows
+------+----------
+t     |t         
+(1 row)
+
+step s2sel: SELECT count(*), sum(id) FROM rw;
+count|   sum
+-----+------
+ 1000|530490
+(1 row)
+
+step s1c: COMMIT;
+step s1sel: SELECT count(*), sum(id), md5(string_agg(v, ',' ORDER BY id)) FROM rw;
+count|   sum|md5                             
+-----+------+--------------------------------
+ 1000|530490|a531c583305bec9a73afc95bcca3725b
+(1 row)
+
+
+starting permutation: s1rr s2del s2upd s2ins s2cluster s1sel s1idx s1c s1sel
+step s1rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step s2del: DELETE FROM rw WHERE id <= 10;
+step s2upd: UPDATE rw SET v = 'new' WHERE id = 500;
+step s2ins: INSERT INTO rw SELECT g, 'late' FROM generate_series(3000, 3009) g;
+step s2cluster: CLUSTER rw USING rw_id;
+step s1sel: SELECT count(*), sum(id), md5(string_agg(v, ',' ORDER BY id)) FROM rw;
+count|   sum|md5                             
+-----+------+--------------------------------
+ 1000|500500|5aa14879f8bb492bd62f332c5310d7c1
+(1 row)
+
+step s1idx: SET enable_seqscan = off; SET pg_columnar.enable_custom_scan = off;
+				  SELECT id, v FROM rw WHERE id IN (5, 500, 1500, 3000) ORDER BY id;
+				  RESET enable_seqscan; RESET pg_columnar.enable_custom_scan;
+ id|v                               
+---+--------------------------------
+  5|e4da3b7fbbce2345d7772b0674a318d5
+500|cee631121c2ec9232f3a2f028ad5c89b
+(2 rows)
+
+step s1c: COMMIT;
+step s1sel: SELECT count(*), sum(id), md5(string_agg(v, ',' ORDER BY id)) FROM rw;
+count|   sum|md5                             
+-----+------+--------------------------------
+ 1000|530490|a531c583305bec9a73afc95bcca3725b
+(1 row)
+
+
+starting permutation: s1rr s2del s2upd s2vf s2vac s1sel s1c s2vac s1sel s2sel
+step s1rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step s2del: DELETE FROM rw WHERE id <= 10;
+step s2upd: UPDATE rw SET v = 'new' WHERE id = 500;
+step s2vf: VACUUM FULL rw;
+step s2vac: VACUUM rw;
+step s1sel: SELECT count(*), sum(id), md5(string_agg(v, ',' ORDER BY id)) FROM rw;
+count|   sum|md5                             
+-----+------+--------------------------------
+ 1000|500500|5aa14879f8bb492bd62f332c5310d7c1
+(1 row)
+
+step s1c: COMMIT;
+step s2vac: VACUUM rw;
+step s1sel: SELECT count(*), sum(id), md5(string_agg(v, ',' ORDER BY id)) FROM rw;
+count|   sum|md5                             
+-----+------+--------------------------------
+  990|500445|5569f45fe32da8f173b2f2a83effef2b
+(1 row)
+
+step s2sel: SELECT count(*), sum(id) FROM rw;
+count|   sum
+-----+------
+  990|500445
+(1 row)
+

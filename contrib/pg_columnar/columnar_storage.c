@@ -24,6 +24,7 @@
 #include "postgres.h"
 
 #include "access/generic_xlog.h"
+#include "access/transam.h"
 #include "catalog/namespace.h"
 #include "catalog/storage.h"
 #include "commands/sequence.h"
@@ -63,7 +64,9 @@ check_metapage(Relation rel, ColumnarMetapage *meta)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("columnar relation \"%s\" has unsupported storage version %u",
-						RelationGetRelationName(rel), meta->version)));
+						RelationGetRelationName(rel), meta->version),
+				 meta->version == 2 ?
+				 errhint("The table was written by a pre-release build of pg_columnar 2.0; recreate it.") : 0));
 }
 
 /*
@@ -137,6 +140,35 @@ columnar_storage_id(Relation rel)
 	return meta.storage_id;
 }
 
+/*
+ * Storage id and rewrite xid of the relation, for metadata readers.
+ */
+void
+columnar_get_storage(Relation rel, ColumnarStorage *st)
+{
+	ColumnarMetapage meta;
+
+	st->storage_id = 0;
+	st->rewrite_xid = InvalidTransactionId;
+	if (!columnar_read_metapage(rel, &meta))
+		return;
+	st->storage_id = meta.storage_id;
+	if (meta.rewrite_fxid != 0)
+	{
+		FullTransactionId fxid = FullTransactionIdFromU64(meta.rewrite_fxid);
+		FullTransactionId next = ReadNextFullTransactionId();
+
+		/*
+		 * VACUUM clears the field once the rewrite is visible to everybody,
+		 * and relfrozenxid keeps it from getting old enough to wrap around;
+		 * still, never hand out an xid that could compare as "in the future".
+		 */
+		if (U64FromFullTransactionId(next) - U64FromFullTransactionId(fxid) <
+			(uint64) MaxTransactionId / 4)
+			st->rewrite_xid = XidFromFullTransactionId(fxid);
+	}
+}
+
 static uint64
 next_storage_id(void)
 {
@@ -165,6 +197,10 @@ init_metapage(Page page, uint64 storage_id)
 	meta->reserved_row_number = COLUMNAR_FIRST_ROW_NUMBER;
 	meta->reserved_offset = 0;
 	meta->reserved_stripe_id = 1;
+	meta->rewrite_fxid = 0;
+	meta->rows_written = 0;
+	meta->est_live_rows = 0;
+	meta->est_rows_written = 0;
 	((PageHeader) page)->pd_lower =
 		((char *) meta + sizeof(ColumnarMetapage)) - (char *) page;
 }
@@ -294,8 +330,8 @@ columnar_extend_rows(Relation rel, uint64 expected_next, uint64 count)
  * Reserve "length" bytes of the logical stream and a stripe id.
  */
 void
-columnar_reserve_stripe(Relation rel, uint64 length, uint64 *offset,
-						uint64 *stripe_id)
+columnar_reserve_stripe(Relation rel, uint64 length, uint64 nrows,
+						uint64 *offset, uint64 *stripe_id)
 {
 	Buffer		buf = lock_metapage_for_update(rel);
 	GenericXLogState *state;
@@ -309,6 +345,46 @@ columnar_reserve_stripe(Relation rel, uint64 length, uint64 *offset,
 	*stripe_id = meta->reserved_stripe_id;
 	meta->reserved_offset += length;
 	meta->reserved_stripe_id++;
+	meta->rows_written += nrows;
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buf);
+}
+
+/*
+ * Record (or clear, with an invalid fxid) the transaction that rewrote the
+ * storage.
+ */
+void
+columnar_set_rewrite_xid(Relation rel, FullTransactionId fxid)
+{
+	Buffer		buf = lock_metapage_for_update(rel);
+	GenericXLogState *state;
+	Page		page;
+
+	state = GenericXLogStart(rel);
+	page = GenericXLogRegisterBuffer(state, buf, 0);
+	metapage_contents(page)->rewrite_fxid =
+		FullTransactionIdIsValid(fxid) ? U64FromFullTransactionId(fxid) : 0;
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buf);
+}
+
+/*
+ * Remember the live row count found by VACUUM for planner estimates.
+ */
+void
+columnar_set_estimates(Relation rel, uint64 live_rows, uint64 rows_written)
+{
+	Buffer		buf = lock_metapage_for_update(rel);
+	GenericXLogState *state;
+	Page		page;
+	ColumnarMetapage *meta;
+
+	state = GenericXLogStart(rel);
+	page = GenericXLogRegisterBuffer(state, buf, 0);
+	meta = metapage_contents(page);
+	meta->est_live_rows = live_rows;
+	meta->est_rows_written = Min(rows_written, meta->rows_written);
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buf);
 }

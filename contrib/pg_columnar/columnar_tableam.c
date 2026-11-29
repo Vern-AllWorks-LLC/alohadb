@@ -5,9 +5,11 @@
  *
  * Rows are identified by a row number that is encoded into a heap-like TID
  * (block = rownum / MaxHeapTuplesPerPage, offset = rownum % that + 1), so
- * ordinary btree/hash/GiST/GIN indexes work.  A row is visible if the
- * metadata row of its stripe is visible to the snapshot and its bit in the
- * chunk group's deleted-row mask (as seen by the snapshot) is clear.
+ * ordinary btree/hash/GiST/GIN indexes work.  A row is visible if its
+ * stripe is visible to the snapshot (metadata row, and preserved insert_xid
+ * after a rewrite) and it is neither deleted in its chunk group's folded
+ * bitmap nor by a row_state tombstone visible to the snapshot (see
+ * columnar_rowstate.c).
  *
  * Copyright (c) 2025-2026, AlohaDB
  *
@@ -47,10 +49,13 @@
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
 #include "storage/predicate.h"
+#include "storage/proc.h"
+#include "storage/procarray.h"
 #include "storage/read_stream.h"
 #include "storage/smgr.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -146,19 +151,21 @@ get_cached_fetcher(Relation rel)
 {
 	CachedFetcher *c;
 	MemoryContext old;
-	uint64		storage_id = columnar_storage_id(rel);
+	ColumnarStorage st;
 
+	columnar_get_storage(rel, &st);
 	for (c = fetcher_cache; c; c = c->next)
 	{
 		if (c->relid == RelationGetRelid(rel))
 		{
 			c->f->rel = rel;
 			if (c->natts != RelationGetDescr(rel)->natts ||
-				c->f->storage_id != storage_id)
+				c->f->storage.storage_id != st.storage_id)
 			{
 				columnar_fetcher_reset(c->f);
 				c->natts = RelationGetDescr(rel)->natts;
 			}
+			c->f->storage = st;
 			return c->f;
 		}
 	}
@@ -178,16 +185,31 @@ fetcher_cache_xact_callback(XactEvent event, void *arg)
 {
 	switch (event)
 	{
+		case XACT_EVENT_PRE_COMMIT:
+		case XACT_EVENT_PARALLEL_PRE_COMMIT:
+		case XACT_EVENT_PRE_PREPARE:
+			columnar_rowstate_release(true);
+			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_ABORT:
 		case XACT_EVENT_PREPARE:
 		case XACT_EVENT_PARALLEL_COMMIT:
 		case XACT_EVENT_PARALLEL_ABORT:
+			columnar_rowstate_release(false);
 			fetcher_cache = NULL;
 			break;
 		default:
 			break;
 	}
+}
+
+static void
+rowstate_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+						  SubTransactionId parentSubid, void *arg)
+{
+	/* the cached row_state scan may be in any state after an error */
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+		columnar_rowstate_release(true);
 }
 
 static bool
@@ -215,10 +237,15 @@ scankeys_match(TupleTableSlot *slot, int nkeys, ScanKey keys)
  * Slot callbacks
  * ----------------------------------------------------------------
  */
+/*
+ * Rows are produced as virtual tuples, but in heap tuple slots: ANALYZE
+ * copies sample rows with ExecCopySlotHeapTuple() and sorts them by t_self,
+ * which only a stored heap tuple carries (see analyze_next_tuple).
+ */
 static const TupleTableSlotOps *
 columnar_slot_callbacks(Relation relation)
 {
-	return &TTSOpsVirtual;
+	return &TTSOpsHeapTuple;
 }
 
 /* ----------------------------------------------------------------
@@ -443,10 +470,37 @@ columnar_tuple_tid_valid(TableScanDesc scan, ItemPointer tid)
 		rownum < meta.reserved_row_number;
 }
 
+/*
+ * Follow the update chain from tid and return the latest version visible to
+ * the scan's snapshot (like heap: unconditionally follow updates, remember
+ * the last visible version).
+ */
 static void
 columnar_tuple_get_latest_tid(TableScanDesc scan, ItemPointer tid)
 {
-	/* updates create new rows; there are no version chains to follow */
+	Relation	rel = scan->rs_rd;
+	ColumnarFetcher *f = get_cached_fetcher(rel);
+	TupleTableSlot *slot = MakeSingleTupleTableSlot(RelationGetDescr(rel),
+													&TTSOpsVirtual);
+	uint64		rownum = columnar_tid_to_row(tid);
+	uint64		hops = 0;
+
+	if (f->storage.storage_id != 0)
+	{
+		for (;;)
+		{
+			uint64		next;
+
+			CHECK_FOR_INTERRUPTS();
+			if (columnar_fetch_row(f, rownum, scan->rs_snapshot, slot, NULL))
+				columnar_row_to_tid(rownum, tid);
+			if (!columnar_row_successor(f->storage.storage_id, rownum, &next) ||
+				next == rownum || ++hops > COLUMNAR_MAX_ROW_NUMBER)
+				break;
+			rownum = next;
+		}
+	}
+	ExecDropSingleTupleTableSlot(slot);
 }
 
 static bool
@@ -468,45 +522,55 @@ static TransactionId
 columnar_index_delete_tuples(Relation rel, TM_IndexDeleteOp *delstate)
 {
 	TransactionId horizon = InvalidTransactionId;
-	uint64		storage_id = columnar_storage_id(rel);
+	ColumnarStorage st;
 	ColumnarStripe stripe;
 	bool		have_stripe = false;
 	int			checked = 0;
 
+	columnar_get_storage(rel, &st);
 	for (int i = 0; i < delstate->ndeltids; i++)
 	{
 		TM_IndexDelete *d = &delstate->deltids[i];
-		TM_IndexStatus *st = &delstate->status[d->id];
+		TM_IndexStatus *ist = &delstate->status[d->id];
 		uint64		rownum = columnar_tid_to_row(&d->tid);
 		TransactionId xid;
-		int			cg;
-		int			bit;
 
-		if (delstate->bottomup && (!st->promising || checked >= 64))
+		/*
+		 * Simple deletion passes LP_DEAD entries as knowndeletable; they
+		 * must stay deletable (the index AM relies on it).  Only compute
+		 * their conflict horizon.  Other entries are checked speculatively.
+		 */
+		if (delstate->bottomup && (!ist->promising || checked >= 64))
 			continue;
 		checked++;
 
 		if (!(have_stripe && rownum >= stripe.first_row &&
 			  rownum < stripe.first_row + stripe.row_count))
 		{
-			have_stripe = columnar_find_stripe(storage_id, rownum, SnapshotSelf,
+			have_stripe = columnar_find_stripe(&st, rownum, SnapshotSelf,
 											   &stripe, NULL);
 			if (!have_stripe)
 				continue;
 		}
-		cg = (rownum - stripe.first_row) / stripe.chunk_group_row_limit;
-		bit = (rownum - stripe.first_row) % stripe.chunk_group_row_limit;
-		if (columnar_mask_row_dead_to_all(rel, storage_id, &stripe, cg, bit,
-										  &xid))
+		if (columnar_row_dead_to_all(rel, &st, &stripe, rownum, &xid))
 		{
-			st->knowndeletable = true;
+			ist->knowndeletable = true;
 			if (TransactionIdIsValid(xid) &&
 				(!TransactionIdIsValid(horizon) ||
 				 TransactionIdFollows(xid, horizon)))
 				horizon = xid;
 		}
-		else if (!delstate->bottomup)
-			st->knowndeletable = false;
+	}
+
+	/* bottom-up callers expect only the deletable entries back */
+	if (delstate->bottomup)
+	{
+		int			n = 0;
+
+		for (int i = 0; i < delstate->ndeltids; i++)
+			if (delstate->status[delstate->deltids[i].id].knowndeletable)
+				delstate->deltids[n++] = delstate->deltids[i];
+		delstate->ndeltids = n;
 	}
 	return horizon;
 }
@@ -538,7 +602,7 @@ columnar_tuple_complete_speculative(Relation rel, TupleTableSlot *slot,
 									uint32 specToken, bool succeeded)
 {
 	if (!succeeded)
-		columnar_abort_speculative(rel, &slot->tts_tid);
+		columnar_kill_inserted_row(rel, &slot->tts_tid);
 }
 
 static void
@@ -551,42 +615,50 @@ columnar_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	pgstat_count_heap_insert(rel, nslots);
 }
 
+/*
+ * Is the row visible to the crosscheck snapshot (RI checks in REPEATABLE
+ * READ)?
+ */
+static bool
+row_visible_to(ColumnarFetcher *f, uint64 rownum, Snapshot snapshot)
+{
+	ColumnarStripe tmp;
+
+	if (!columnar_find_stripe(&f->storage, rownum, snapshot, &tmp, NULL))
+		return false;
+	return !columnar_row_tombstoned(&f->storage, rownum, snapshot, NULL);
+}
+
+/*
+ * Delete row "tid", or (op = UPDATE) mark it as updated to next_row.
+ */
 static TM_Result
-delete_row_internal(Relation rel, ItemPointer tid, CommandId cid,
+modify_row_internal(Relation rel, ItemPointer tid, CommandId cid,
 					Snapshot snapshot, Snapshot crosscheck, bool wait,
-					TM_FailureData *tmfd, bool is_update)
+					TM_FailureData *tmfd, ColumnarRowOp op, uint64 next_row)
 {
 	ColumnarFetcher *f;
 	uint64		rownum = columnar_tid_to_row(tid);
-	ColumnarStripe stripe;
 	TM_Result	res;
 
 	flush_if_buffered(rel, tid);
 	f = get_cached_fetcher(rel);
-	if (f->storage_id == 0 ||
-		(!columnar_find_stripe(f->storage_id, rownum, snapshot, &stripe, NULL) &&
-		 !columnar_find_stripe(f->storage_id, rownum, SnapshotSelf, &stripe, NULL)))
+	if (f->storage.storage_id == 0 ||
+		!columnar_fetcher_find_stripe(f, rownum, NULL))
 		return TM_Invisible;
 
-	if (crosscheck != InvalidSnapshot)
+	if (crosscheck != InvalidSnapshot && !row_visible_to(f, rownum, crosscheck))
 	{
-		ColumnarStripe tmp;
-
-		if (!columnar_find_stripe(f->storage_id, rownum, crosscheck, &tmp, NULL))
-		{
-			tmfd->ctid = *tid;
-			tmfd->xmax = InvalidTransactionId;
-			tmfd->cmax = InvalidCommandId;
-			tmfd->traversed = false;
-			return TM_Updated;
-		}
+		tmfd->ctid = *tid;
+		tmfd->xmax = InvalidTransactionId;
+		tmfd->cmax = InvalidCommandId;
+		tmfd->traversed = false;
+		return TM_Updated;
 	}
 
-	res = columnar_modify_mask(rel, f->storage_id, &stripe, rownum, cid,
-							   snapshot, is_update, false, LockTupleExclusive,
-							   wait ? LockWaitBlock : LockWaitSkip, tmfd);
-	if (res == TM_WouldBlock)
-		res = TM_BeingModified;
+	res = columnar_row_modify(rel, f->storage.storage_id, rownum, op, next_row,
+							  cid, LockTupleExclusive,
+							  wait ? LockWaitBlock : LockWaitSkip, false, tmfd);
 	if (res == TM_Ok)
 		pgstat_count_heap_delete(rel);
 	return res;
@@ -594,9 +666,9 @@ delete_row_internal(Relation rel, ItemPointer tid, CommandId cid,
 
 /* run per-row work in a short-lived memory context */
 static TM_Result
-delete_row(Relation rel, ItemPointer tid, CommandId cid, Snapshot snapshot,
+modify_row(Relation rel, ItemPointer tid, CommandId cid, Snapshot snapshot,
 		   Snapshot crosscheck, bool wait, TM_FailureData *tmfd,
-		   bool is_update)
+		   ColumnarRowOp op, uint64 next_row)
 {
 	MemoryContext tmp = AllocSetContextCreate(CurrentMemoryContext,
 											  "columnar row modification",
@@ -604,8 +676,8 @@ delete_row(Relation rel, ItemPointer tid, CommandId cid, Snapshot snapshot,
 	MemoryContext old = MemoryContextSwitchTo(tmp);
 	TM_Result	res;
 
-	res = delete_row_internal(rel, tid, cid, snapshot, crosscheck, wait, tmfd,
-							  is_update);
+	res = modify_row_internal(rel, tid, cid, snapshot, crosscheck, wait, tmfd,
+							  op, next_row);
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(tmp);
 	return res;
@@ -616,9 +688,24 @@ columnar_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
 					  Snapshot snapshot, Snapshot crosscheck, bool wait,
 					  TM_FailureData *tmfd, bool changingPart)
 {
-	return delete_row(rel, tid, cid, snapshot, crosscheck, wait, tmfd, false);
+	/*
+	 * A cross-partition UPDATE deletes the old row with changingPart; like
+	 * heap, record that it moved so that concurrent writers fail instead of
+	 * silently skipping it.
+	 */
+	return modify_row(rel, tid, cid, snapshot, crosscheck, wait, tmfd,
+					  changingPart ? COLUMNAR_OP_UPDATE : COLUMNAR_OP_DELETE, 0);
 }
 
+/*
+ * UPDATE = insert the new version, then mark the old row as updated to it
+ * (the update chain link).  If the old row can't be updated the new
+ * version is killed again.
+ *
+ * Updates always take LockTupleExclusive on the old row, also when no key
+ * column changes: the new version is a different row, so FOR KEY SHARE
+ * locks of the old row could not be carried over to it the way heap does.
+ */
 static TM_Result
 columnar_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
 					  CommandId cid, Snapshot snapshot, Snapshot crosscheck,
@@ -630,10 +717,15 @@ columnar_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
 
 	*lockmode = LockTupleExclusive;
 	*update_indexes = TU_None;
-	res = delete_row(rel, otid, cid, snapshot, crosscheck, wait, tmfd, true);
-	if (res != TM_Ok)
-		return res;
+	flush_if_buffered(rel, otid);
 	columnar_insert_slot(rel, slot, cid);
+	res = modify_row(rel, otid, cid, snapshot, crosscheck, wait, tmfd,
+					 COLUMNAR_OP_UPDATE, columnar_tid_to_row(&slot->tts_tid));
+	if (res != TM_Ok)
+	{
+		columnar_kill_inserted_row(rel, &slot->tts_tid);
+		return res;
+	}
 	*update_indexes = TU_All;
 	return TM_Ok;
 }
@@ -641,37 +733,76 @@ columnar_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
 static TM_Result
 tuple_lock_internal(Relation rel, ItemPointer tid, Snapshot snapshot,
 					TupleTableSlot *slot, CommandId cid, LockTupleMode mode,
-					LockWaitPolicy wait_policy, TM_FailureData *tmfd)
+					LockWaitPolicy wait_policy, uint8 flags,
+					TM_FailureData *tmfd)
 {
 	ColumnarFetcher *f;
 	uint64		rownum = columnar_tid_to_row(tid);
-	ColumnarStripe stripe;
+	bool		follow = (flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0;
+	bool		traversed = false;
 	TM_Result	res;
 
-	flush_if_buffered(rel, tid);
+	/*
+	 * A row inserted by the current command is invisible to it; heap returns
+	 * TM_Invisible and ON CONFLICT DO UPDATE then raises "command cannot
+	 * affect row a second time" after checking the row's xmin, which a
+	 * virtual slot doesn't have.  So raise it here.
+	 */
+	if (snapshot && IsMVCCSnapshot(snapshot) &&
+		columnar_buffered_row_owned(RelationGetRelid(rel), rownum) &&
+		!columnar_fetch_buffered_row(rel, rownum, snapshot, slot))
+		ereport(ERROR,
+				(errcode(ERRCODE_CARDINALITY_VIOLATION),
+				 errmsg("command cannot affect row a second time"),
+				 errhint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")));
+
 	f = get_cached_fetcher(rel);
-	tmfd->traversed = false;
-	if (!columnar_fetch_row_any(f, rownum, slot, &stripe))
-		return TM_Invisible;
-
-	if (snapshot && IsMVCCSnapshot(snapshot))
+	for (;;)
 	{
-		ColumnarStripe tmp;
-		TransactionId xmin = InvalidTransactionId;
+		ColumnarStripe stripe;
+		TransactionId xmin;
 
-		if (!columnar_find_stripe(f->storage_id, rownum, snapshot, &tmp, NULL) &&
-			columnar_find_stripe(f->storage_id, rownum, SnapshotSelf, &tmp, &xmin) &&
+		flush_if_buffered(rel, tid);
+		if (f->storage.storage_id == 0 ||
+			!columnar_fetcher_find_stripe(f, rownum, &stripe))
+		{
+			res = traversed ? TM_Deleted : TM_Invisible;
+			break;
+		}
+		if (!traversed && snapshot && IsMVCCSnapshot(snapshot) &&
+			!columnar_find_stripe(&f->storage, rownum, snapshot, &stripe, NULL) &&
+			columnar_find_stripe(&f->storage, rownum, SnapshotSelf, &stripe, &xmin) &&
 			TransactionIdIsCurrentTransactionId(xmin))
 			ereport(ERROR,
 					(errcode(ERRCODE_CARDINALITY_VIOLATION),
 					 errmsg("command cannot affect row a second time"),
 					 errhint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")));
-	}
 
-	res = columnar_modify_mask(rel, f->storage_id, &stripe, rownum, cid,
-							   snapshot, false, true, mode, wait_policy, tmfd);
+		res = columnar_row_modify(rel, f->storage.storage_id, rownum,
+								  COLUMNAR_OP_LOCK, 0, cid, mode, wait_policy,
+								  follow, tmfd);
+		if (res == TM_Updated && follow &&
+			ItemPointerIndicatesMovedPartitions(&tmfd->ctid))
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
+		if (res == TM_Updated && follow)
+		{
+			/* chase the update chain and lock the latest version */
+			rownum = columnar_tid_to_row(&tmfd->ctid);
+			*tid = tmfd->ctid;
+			traversed = true;
+			continue;
+		}
+		break;
+	}
+	tmfd->traversed = traversed;
 	if (res == TM_Ok)
+	{
+		if (!columnar_fetch_row_any(f, rownum, slot, NULL))
+			return TM_Deleted;
 		ExecMaterializeSlot(slot);
+	}
 	return res;
 }
 
@@ -688,7 +819,7 @@ columnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 	TM_Result	res;
 
 	res = tuple_lock_internal(rel, tid, snapshot, slot, cid, mode,
-							  wait_policy, tmfd);
+							  wait_policy, flags, tmfd);
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(tmp);
 	return res;
@@ -772,9 +903,50 @@ columnar_relation_copy_data(Relation rel, const RelFileLocator *newrlocator)
 }
 
 /*
- * VACUUM FULL / CLUSTER: copy the live rows into the new storage, which
- * drops deleted rows and rebuilds full-size stripes.
+ * VACUUM FULL / CLUSTER: copy the rows that are not dead to everybody into
+ * the new storage, like heap's rewrite does:
+ *
+ *	- a row whose deletion committed before OldestXmin, or whose insertion
+ *	  aborted, is dropped;
+ *	- a recently dead row is kept together with a tombstone carrying the
+ *	  original deleting transaction (delete_xid) and, for updates, the new
+ *	  row number of its successor;
+ *	- a row whose inserting transaction precedes OldestXmin is frozen;
+ *	  newer rows go into stripes that carry the original inserting
+ *	  transaction (insert_xid).
+ *
+ * The new storage records the rewriting transaction in its metapage, so
+ * snapshots older than the rewrite see its metadata (see
+ * columnar_metadata.c) and, through the preserved xids, exactly the rows
+ * they saw before.
  */
+typedef struct RewriteMapEntry
+{
+	uint64		old_row;		/* hash key */
+	uint64		new_row;
+} RewriteMapEntry;
+
+typedef struct RewriteState
+{
+	Relation	newrel;
+	CommandId	cid;
+	HTAB	   *map;			/* rows whose new number we need */
+	double		kept;
+} RewriteState;
+
+static void
+rewrite_put(RewriteState *rw, TupleTableSlot *slot, uint64 old_row,
+			TransactionId insert_xid)
+{
+	RewriteMapEntry *e;
+
+	columnar_insert_slot_xid(rw->newrel, slot, rw->cid, insert_xid);
+	rw->kept++;
+	if (rw->map &&
+		(e = hash_search(rw->map, &old_row, HASH_FIND, NULL)) != NULL)
+		e->new_row = columnar_tid_to_row(&slot->tts_tid);
+}
+
 static void
 columnar_relation_copy_for_cluster(Relation OldTable, Relation NewTable,
 								   Relation OldIndex, bool use_sort,
@@ -789,68 +961,300 @@ columnar_relation_copy_for_cluster(Relation OldTable, Relation NewTable,
 	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
 											  "columnar cluster",
 											  ALLOCSET_DEFAULT_SIZES);
-	ColumnarReadState *rs;
+	MemoryContext stripe_cxt = AllocSetContextCreate(cxt, "columnar cluster stripe",
+													 ALLOCSET_DEFAULT_SIZES);
 	TupleTableSlot *slot = MakeSingleTupleTableSlot(desc, &TTSOpsVirtual);
 	TupleTableSlot *hslot = MakeSingleTupleTableSlot(desc, &TTSOpsHeapTuple);
 	Tuplesortstate *ts = NULL;
-	CommandId	cid = GetCurrentCommandId(true);
-	uint64		total = 0;
-	uint64		deleted = 0;
-	double		kept = 0;
+	ColumnarStorage ost;
+	ColumnarStripe *stripes;
+	int			nstripes;
+	ColumnarTombstone *tombs;
+	int			ntomb;
+	int			ti = 0;
+	int			nkeep = 0;
+	RewriteState rw;
+	double		vacuumed = 0;
+	double		recently_dead = 0;
+	uint64		new_sid;
+	MemoryContext old;
 
 	columnar_flush_relation(OldTable);
-	columnar_compute_live_stats(OldTable, &total, &deleted, NULL);
+	columnar_get_storage(OldTable, &ost);
 
+	rw.newrel = NewTable;
+	rw.cid = GetCurrentCommandId(true);
+	rw.map = NULL;
+	rw.kept = 0;
+
+	/* the new storage remembers the rewriting transaction */
+	new_sid = columnar_ensure_metapage(NewTable);
+	columnar_set_rewrite_xid(NewTable, GetTopFullTransactionId());
+
+	old = MemoryContextSwitchTo(cxt);
+	stripes = columnar_load_stripes(&ost, SnapshotSelf, &nstripes);
+	tombs = columnar_collect_tombstones(ost.storage_id, &ntomb);
+
+	/*
+	 * Recently dead rows keep their tombstone; remember which old row
+	 * numbers we need to translate (those rows and their successors).
+	 */
+	for (int i = 0; i < ntomb; i++)
+	{
+		ColumnarTombstone *t = &tombs[i];
+
+		if (t->status == COLUMNAR_XID_COMMITTED &&
+			TransactionIdIsNormal(t->xid) &&
+			!TransactionIdPrecedes(t->xid, OldestXmin))
+		{
+			RewriteMapEntry *e;
+
+			if (rw.map == NULL)
+			{
+				HASHCTL		ctl;
+
+				ctl.keysize = sizeof(uint64);
+				ctl.entrysize = sizeof(RewriteMapEntry);
+				ctl.hcxt = cxt;
+				rw.map = hash_create("columnar rewrite map", 1024, &ctl,
+									 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+			}
+			e = hash_search(rw.map, &t->rownum, HASH_ENTER, NULL);
+			e->new_row = 0;
+			if (t->state == COLUMNAR_ROW_UPDATED)
+			{
+				e = hash_search(rw.map, &t->next_row, HASH_ENTER, NULL);
+				e->new_row = 0;
+			}
+			nkeep++;
+		}
+		else if (t->status != COLUMNAR_XID_COMMITTED)
+		{
+			/*
+			 * Can't happen: we hold AccessExclusiveLock, so nobody can be
+			 * deleting rows.  Treat the row as live.
+			 */
+			t->status = COLUMNAR_XID_ABORTED;
+		}
+	}
+	MemoryContextSwitchTo(old);
+
+	/* there is no index-ordered scan of columnar data: always sort */
 	if (OldIndex != NULL)
 		ts = tuplesort_begin_cluster(desc, OldIndex, maintenance_work_mem,
-									 NULL, TUPLESORT_NONE);
+									 NULL, TUPLESORT_RANDOMACCESS);
 
-	rs = columnar_begin_read(OldTable, SnapshotSelf, NULL, cxt);
-	while (columnar_read_next_row(rs, slot))
+	for (int si = 0; si < nstripes; si++)
 	{
-		CHECK_FOR_INTERRUPTS();
-		if (ts)
-		{
-			HeapTuple	tup = ExecCopySlotHeapTuple(slot);
+		ColumnarStripe *s = &stripes[si];
+		ColumnarChunk *chunks;
+		ColumnarDeleted *folded;
+		TransactionId e = s->insert_xid;
+		TransactionId new_xid;
 
-			tuplesort_putheaptuple(ts, tup);
-			heap_freetuple(tup);
+		/*
+		 * The effective inserting transaction: preserved by an earlier
+		 * rewrite, or the stripe row's inserter.  It committed (the stripe
+		 * is visible to SnapshotSelf and nobody else can be writing).
+		 */
+		if (!TransactionIdIsValid(e))
+		{
+			ColumnarStripe tmp;
+
+			if (!columnar_find_stripe(&ost, s->first_row, SnapshotSelf, &tmp, &e))
+				continue;
 		}
+		if (!TransactionIdIsNormal(e) ||
+			TransactionIdEquals(e, ost.rewrite_xid) ||
+			TransactionIdPrecedes(e, OldestXmin))
+			new_xid = InvalidTransactionId; /* frozen */
 		else
-			columnar_insert_slot(NewTable, slot, cid);
-		kept++;
+			new_xid = e;
+
+		MemoryContextReset(stripe_cxt);
+		old = MemoryContextSwitchTo(stripe_cxt);
+		chunks = palloc(sizeof(ColumnarChunk) * Max(s->chunk_group_count, 1) *
+						Max(desc->natts, 1));
+		columnar_load_chunks(ost.storage_id, s, desc, NULL, -1, chunks);
+		folded = columnar_load_folded(&ost, s, SnapshotSelf, -1, NULL);
+		MemoryContextSwitchTo(old);
+
+		while (ti < ntomb && tombs[ti].rownum < s->first_row)
+			ti++;
+
+		for (int cg = 0; cg < s->chunk_group_count; cg++)
+		{
+			ColumnarChunkGroupData data;
+			uint64		base = s->first_row + (uint64) cg * s->chunk_group_row_limit;
+			MemoryContext cgcxt = AllocSetContextCreate(stripe_cxt, "cg",
+														ALLOCSET_DEFAULT_SIZES);
+
+			old = MemoryContextSwitchTo(cgcxt);
+			columnar_load_chunk_group(OldTable, desc, s, chunks, cg, NULL,
+									  &data, NULL);
+			MemoryContextSwitchTo(old);
+
+			for (int r = 0; r < data.nrows; r++)
+			{
+				uint64		rownum = base + r;
+				ColumnarTombstone *t = NULL;
+
+				CHECK_FOR_INTERRUPTS();
+				while (ti < ntomb && tombs[ti].rownum < rownum)
+					ti++;
+				if (ti < ntomb && tombs[ti].rownum == rownum &&
+					tombs[ti].status == COLUMNAR_XID_COMMITTED)
+					t = &tombs[ti];
+
+				if (columnar_deleted_test(folded[cg], r))
+				{
+					vacuumed++;
+					continue;
+				}
+				if (t != NULL)
+				{
+					if (!TransactionIdIsNormal(t->xid) ||
+						TransactionIdPrecedes(t->xid, OldestXmin))
+					{
+						vacuumed++;
+						continue;
+					}
+					recently_dead++;
+				}
+
+				ExecClearTuple(slot);
+				for (int a = 0; a < desc->natts; a++)
+				{
+					slot->tts_values[a] = data.values[a][r];
+					slot->tts_isnull[a] = data.nulls[a][r];
+				}
+				ExecStoreVirtualTuple(slot);
+
+				if (ts)
+				{
+					HeapTuple	tup = ExecCopySlotHeapTuple(slot);
+
+					/* carry the inserter and the old row number through the sort */
+					HeapTupleHeaderSetXmin(tup->t_data,
+										   TransactionIdIsValid(new_xid) ?
+										   new_xid : FrozenTransactionId);
+					columnar_row_to_tid(rownum, &tup->t_self);
+					tuplesort_putheaptuple(ts, tup);
+					heap_freetuple(tup);
+				}
+				else
+					rewrite_put(&rw, slot, rownum, new_xid);
+			}
+			MemoryContextDelete(cgcxt);
+		}
 	}
-	columnar_end_read(rs);
 
 	if (ts)
 	{
 		HeapTuple	tup;
 
+		/*
+		 * Frozen rows first, in index order, then the rows that keep their
+		 * inserting transaction (stripes can't mix inserters).
+		 */
 		tuplesort_performsort(ts);
-		while ((tup = tuplesort_getheaptuple(ts, true)) != NULL)
+		for (int pass = 0; pass < 2; pass++)
 		{
-			CHECK_FOR_INTERRUPTS();
-			ExecStoreHeapTuple(tup, hslot, false);
-			columnar_insert_slot(NewTable, hslot, cid);
+			if (pass == 1)
+				tuplesort_rescan(ts);
+			while ((tup = tuplesort_getheaptuple(ts, true)) != NULL)
+			{
+				TransactionId x = HeapTupleHeaderGetRawXmin(tup->t_data);
+				bool		frozen = (x == FrozenTransactionId);
+				uint64		old_row = columnar_tid_to_row(&tup->t_self);
+
+				CHECK_FOR_INTERRUPTS();
+				if (frozen != (pass == 0))
+					continue;
+				ExecStoreHeapTuple(tup, hslot, false);
+				rewrite_put(&rw, hslot, old_row,
+							frozen ? InvalidTransactionId : x);
+			}
 		}
 		tuplesort_end(ts);
 	}
 	columnar_flush_relation(NewTable);
 
+	/* tombstones of the recently dead rows, with their original deleters */
+	for (int i = 0; i < ntomb && nkeep > 0; i++)
+	{
+		ColumnarTombstone *t = &tombs[i];
+		RewriteMapEntry *e;
+		uint64		next = 0;
+		int16		state = COLUMNAR_ROW_DELETED;
+
+		if (t->status != COLUMNAR_XID_COMMITTED ||
+			!TransactionIdIsNormal(t->xid) ||
+			TransactionIdPrecedes(t->xid, OldestXmin))
+			continue;
+		e = hash_search(rw.map, &t->rownum, HASH_FIND, NULL);
+		if (e == NULL || e->new_row == 0)
+			continue;			/* row was dropped anyway */
+		if (t->state == COLUMNAR_ROW_UPDATED && t->next_row == 0)
+			state = COLUMNAR_ROW_UPDATED;	/* moved to another partition */
+		else if (t->state == COLUMNAR_ROW_UPDATED)
+		{
+			RewriteMapEntry *n = hash_search(rw.map, &t->next_row, HASH_FIND, NULL);
+
+			if (n && n->new_row != 0)
+			{
+				state = COLUMNAR_ROW_UPDATED;
+				next = n->new_row;
+			}
+		}
+		columnar_insert_rewritten_tombstone(new_sid, e->new_row, state, next,
+											t->xid);
+	}
+	columnar_rowstate_release(true);
+
 	ExecDropSingleTupleTableSlot(slot);
 	ExecDropSingleTupleTableSlot(hslot);
 	MemoryContextDelete(cxt);
 
-	*xid_cutoff = InvalidTransactionId;
+	/*
+	 * Unfrozen xids now live in the new storage's metadata (preserved
+	 * insert/delete xids and the rewrite xid itself, all >= OldestXmin), so
+	 * relfrozenxid must not move past OldestXmin.  The freeze cutoff the
+	 * caller computed is older than that; keep it.  Plain VACUUM advances
+	 * relfrozenxid once the preserved xids are frozen.  No multixacts are
+	 * stored in the table.
+	 */
+	if (!TransactionIdIsNormal(*xid_cutoff) ||
+		TransactionIdFollows(*xid_cutoff, OldestXmin))
+		*xid_cutoff = OldestXmin;
 	*multi_cutoff = InvalidMultiXactId;
-	*num_tuples = kept;
-	*tups_vacuumed = (total > kept) ? (double) (total - kept) : 0;
-	*tups_recently_dead = 0;
+	*num_tuples = rw.kept;
+	*tups_vacuumed = vacuumed;
+	*tups_recently_dead = recently_dead;
 }
 
 /*
- * Plain VACUUM: update statistics and truncate trailing space left behind
- * by aborted writers.  Deleted rows are only removed by VACUUM FULL.
+ * In lazy VACUUM, PROC_IN_VACUUM makes other backends ignore our xid and
+ * xmin, so we must not do regular heap writes while it is set (see
+ * vac_update_relstats).  Clear it before the first metadata write.
+ */
+static void
+vacuum_allow_writes(void)
+{
+	if (MyProc->statusFlags & PROC_IN_VACUUM)
+	{
+		LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
+		MyProc->statusFlags &= ~PROC_IN_VACUUM;
+		ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
+		LWLockRelease(ProcArrayLock);
+	}
+}
+
+/*
+ * Plain VACUUM: fold deletions visible to everybody into the chunk group
+ * bitmaps, remove unused lock anchors, freeze preserved xids, update
+ * statistics and relfrozenxid, and truncate trailing space left behind by
+ * aborted writers.  Deleted rows' data is only removed by VACUUM FULL.
  */
 static void
 columnar_relation_vacuum(Relation rel, struct VacuumParams *params,
@@ -859,18 +1263,68 @@ columnar_relation_vacuum(Relation rel, struct VacuumParams *params,
 	uint64		rows,
 				deleted,
 				max_end;
+	uint64		folded;
 	BlockNumber nblocks;
 	TimestampTz start = GetCurrentTimestamp();
 	int			elevel = (params->options & VACOPT_VERBOSE) ? INFO : DEBUG2;
+	ColumnarStorage st;
+	bool		excl;
+	GlobalVisState *vistest = GlobalVisTestFor(rel);
+	TransactionId min_xid = InvalidTransactionId;
+	TransactionId newfrozen = InvalidTransactionId;
+	ColumnarMetapage meta;
 
+	columnar_get_storage(rel, &st);
+
+	/*
+	 * Anchors can only be removed while nobody can be locking rows, i.e.
+	 * with a lock that conflicts with ROW SHARE.  Don't wait for it.
+	 */
+	excl = ConditionalLockRelation(rel, ExclusiveLock);
+	folded = columnar_vacuum_rowstate(rel, &st, excl, vacuum_allow_writes,
+									  &min_xid);
+	if (excl)
+		UnlockRelation(rel, ExclusiveLock);
+
+	/* freeze preserved inserting transactions visible to everybody */
+	if (st.storage_id != 0)
+	{
+		ColumnarStripe *stripes;
+		int			n;
+
+		stripes = columnar_load_stripes(&st, SnapshotSelf, &n);
+		for (int i = 0; i < n; i++)
+		{
+			TransactionId x = stripes[i].insert_xid;
+
+			if (!TransactionIdIsNormal(x))
+				continue;
+			if (GlobalVisTestIsRemovableXid(vistest, x))
+			{
+				vacuum_allow_writes();
+				columnar_freeze_stripe_xid(st.storage_id, stripes[i].stripe_id);
+			}
+			else if (!TransactionIdIsValid(min_xid) ||
+					 TransactionIdPrecedes(x, min_xid))
+				min_xid = x;
+		}
+		pfree(stripes);
+	}
+	if (TransactionIdIsNormal(st.rewrite_xid))
+	{
+		if (GlobalVisTestIsRemovableXid(vistest, st.rewrite_xid))
+			columnar_set_rewrite_xid(rel, InvalidFullTransactionId);
+		else if (!TransactionIdIsValid(min_xid) ||
+				 TransactionIdPrecedes(st.rewrite_xid, min_xid))
+			min_xid = st.rewrite_xid;
+	}
+
+	columnar_cleanup_reservations(st.storage_id, vacuum_allow_writes);
 	columnar_compute_live_stats(rel, &rows, &deleted, &max_end);
-	columnar_cleanup_reservations(columnar_storage_id(rel));
 
 	if (params->truncate != VACOPTVALUE_DISABLED &&
 		ConditionalLockRelation(rel, AccessExclusiveLock))
 	{
-		ColumnarMetapage meta;
-
 		/* no writer can be in progress now; recompute under the lock */
 		columnar_compute_live_stats(rel, &rows, &deleted, &max_end);
 		if (columnar_read_metapage(rel, &meta) &&
@@ -887,16 +1341,31 @@ columnar_relation_vacuum(Relation rel, struct VacuumParams *params,
 		UnlockRelation(rel, AccessExclusiveLock);
 	}
 
+	/*
+	 * relfrozenxid is only set for tables rewritten by VACUUM FULL /
+	 * CLUSTER, which may store unfrozen xids; advance it past everything we
+	 * froze.
+	 */
+	if (TransactionIdIsNormal(rel->rd_rel->relfrozenxid))
+	{
+		newfrozen = GetOldestNonRemovableTransactionId(rel);
+		if (TransactionIdIsValid(min_xid) &&
+			TransactionIdPrecedes(min_xid, newfrozen))
+			newfrozen = min_xid;
+	}
+
 	nblocks = RelationGetNumberOfBlocks(rel);
 	vac_update_relstats(rel, nblocks, (double) (rows - deleted), 0, 0,
-						rel->rd_rel->relhasindex, InvalidTransactionId,
+						rel->rd_rel->relhasindex, newfrozen,
 						InvalidMultiXactId, NULL, NULL, false);
+	if (columnar_read_metapage(rel, &meta))
+		columnar_set_estimates(rel, rows - deleted, meta.rows_written);
 	pgstat_report_vacuum(RelationGetRelid(rel), rel->rd_rel->relisshared,
 						 (PgStat_Counter) (rows - deleted), 0, start);
 	ereport(elevel,
-			(errmsg("columnar table \"%s\": " UINT64_FORMAT " rows, " UINT64_FORMAT " deleted rows, %u pages",
-					RelationGetRelationName(rel), rows, deleted, nblocks),
-			 deleted > 0 ? errhint("Use VACUUM FULL to remove deleted rows.") : 0));
+			(errmsg("columnar table \"%s\": " UINT64_FORMAT " rows, " UINT64_FORMAT " deleted rows (" UINT64_FORMAT " newly folded), %u pages",
+					RelationGetRelationName(rel), rows, deleted, folded, nblocks),
+			 deleted > 0 ? errhint("Use VACUUM FULL to reclaim the space of deleted rows.") : 0));
 }
 
 /* ----------------------------------------------------------------
@@ -954,6 +1423,20 @@ columnar_scan_analyze_next_tuple(TableScanDesc sscan, TransactionId OldestXmin,
 			continue;
 		}
 		*liverows += 1;
+
+		/* acquire_sample_rows() sorts the sample by t_self */
+		if (TTS_IS_HEAPTUPLE(slot))
+		{
+			HeapTuple	tup = heap_form_tuple(slot->tts_tupleDescriptor,
+											  slot->tts_values,
+											  slot->tts_isnull);
+			ItemPointerData tid = slot->tts_tid;
+
+			tup->t_self = tid;
+			tup->t_tableOid = RelationGetRelid(sscan->rs_rd);
+			ExecStoreHeapTuple(tup, slot, true);
+			slot->tts_tid = tid;
+		}
 		return true;
 	}
 	return false;
@@ -1150,23 +1633,28 @@ columnar_relation_needs_toast_table(Relation rel)
 	return false;
 }
 
+/*
+ * Planner estimates must be cheap: use the counters in the metapage (rows
+ * written since the last VACUUM plus the live rows it counted) instead of
+ * reading stripe metadata.
+ */
 static void
 columnar_relation_estimate_size(Relation rel, int32 *attr_widths,
 								BlockNumber *pages, double *tuples,
 								double *allvisfrac)
 {
-	uint64		rows = 0;
-	uint64		storage_id = columnar_storage_id(rel);
-	ColumnarStripe *stripes;
-	int			n;
+	ColumnarMetapage meta;
 
 	*pages = smgrnblocks(RelationGetSmgr(rel), MAIN_FORKNUM);
-	stripes = columnar_load_stripes(storage_id, SnapshotSelf, &n);
-	for (int i = 0; i < n; i++)
-		rows += stripes[i].row_count;
-	pfree(stripes);
-	*tuples = (double) rows;
+	*tuples = 0;
 	*allvisfrac = 0;
+	if (*pages > 0 && columnar_read_metapage(rel, &meta))
+	{
+		uint64		since = meta.rows_written >= meta.est_rows_written ?
+			meta.rows_written - meta.est_rows_written : 0;
+
+		*tuples = (double) (meta.est_live_rows + since);
+	}
 }
 
 /* ----------------------------------------------------------------
@@ -1361,6 +1849,8 @@ columnar_ExecutorEnd(QueryDesc *queryDesc)
 	if (cid != InvalidCommandId && can_write_metadata() &&
 		IsTransactionState())
 		columnar_flush_command(cid);
+	if (IsTransactionState())
+		columnar_rowstate_release(true);
 }
 
 static bool
@@ -1372,6 +1862,7 @@ metadata_installed(void)
 		OidIsValid(get_relname_relid("stripe", nsp)) &&
 		OidIsValid(get_relname_relid("chunk_group", nsp)) &&
 		OidIsValid(get_relname_relid("chunk", nsp)) &&
+		OidIsValid(get_relname_relid("row_state", nsp)) &&
 		OidIsValid(get_relname_relid("row_reservation", nsp)) &&
 		OidIsValid(get_relname_relid("options", nsp));
 }
@@ -1493,6 +1984,7 @@ _PG_init(void)
 
 	columnar_writer_init();
 	RegisterXactCallback(fetcher_cache_xact_callback, NULL);
+	RegisterSubXactCallback(rowstate_subxact_callback, NULL);
 
 	prev_ExecutorEnd = ExecutorEnd_hook;
 	ExecutorEnd_hook = columnar_ExecutorEnd;
