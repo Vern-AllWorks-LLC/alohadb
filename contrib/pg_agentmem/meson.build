@@ -1,0 +1,20 @@
+# Copyright (c) 2026, AlohaDB
+
+install_data(
+  'pg_agentmem.control',
+  'pg_agentmem--1.0.sql',
+  kwargs: contrib_data_args,
+)
+
+tests += {
+  'name': 'pg_agentmem',
+  'sd': meson.current_source_dir(),
+  'bd': meson.current_build_dir(),
+  'regress': {
+    'sql': [
+      'agentmem',
+      'agentmem_recall',
+      'agentmem_integration',
+    ],
+  },
+}

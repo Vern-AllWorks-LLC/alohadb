@@ -166,6 +166,37 @@ SELECT * FROM graph_sample_neighbors('social', ARRAY[42, 7], ARRAY[10, 5],
 
 **Use case:** Fraud rings, recommendation and supply-chain graphs kept in normal tables, queried with SQL, and sampled at a point in time to build leak-free GNN training sets.
 
+**OpenCypher (read-only subset, `pg_graph` 1.1).** `graph_cypher(graph, query, params jsonb DEFAULT '{}', as_of timestamptz DEFAULT NULL)` parses a Cypher query (hand-written C parser) and translates it into one SQL statement over the graph's registered vertex and edge tables; each result row is a `jsonb` object keyed by the `RETURN` aliases. `graph_cypher_sql(graph, query, params)` shows the generated SQL. Parameters are bound, never interpolated (`$name` becomes `$1->'name'` on the params `jsonb`), table and column names come from the pg_graph catalog and labels are checked against it, so queries are injection-safe; errors report the position in the query. With `as_of`, edge labels that have `valid_from`/`valid_to` columns only contribute edges valid at that time, as in `graph_bfs(..., as_of)`. Write clauses (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`, ...) are rejected as not supported.
+
+```sql
+SELECT * FROM graph_cypher('social',
+  'MATCH (a:person {name: $who})-[:follows*1..3]->(b:person)
+   WHERE b.city STARTS WITH $prefix AND NOT b.name IN $exclude
+   RETURN b.name AS name, count(*) AS paths ORDER BY paths DESC, name LIMIT 10',
+  '{"who": "Ada", "prefix": "San", "exclude": ["Bob"]}', as_of => '2025-06-01');
+--  {"name": "Grace", "paths": 3}
+--  ...
+SELECT * FROM graph_cypher('social', 'MATCH (p:person) OPTIONAL MATCH (p)-[f:follows]->(q)
+                                      WITH p, count(q) AS out WHERE out > 10 RETURN p, out');
+SELECT graph_cypher_sql('social', 'MATCH (a)-[:follows]->(b) RETURN a.name AS a, b.name AS b');
+```
+
+| Construct | Supported |
+|---|---|
+| Clauses | `MATCH` (comma-separated patterns), `OPTIONAL MATCH`, `WHERE`, `WITH` (projection, aggregation, `DISTINCT`, `ORDER BY`/`SKIP`/`LIMIT`, `WHERE`), `UNWIND`, `RETURN`, `UNION` / `UNION ALL` |
+| Node patterns | `(n)`, `(n:Label)`, `(:Label {prop: value})`, `{prop: $param}`; unlabeled nodes match every vertex label |
+| Relationships | `-[r:TYPE]->`, `<-[r]-`, undirected `-[r]-`, `-->`, `--`, several types `[:A\|B]`, inline `{prop: value}`; undirected edge labels match either arrow |
+| Variable length | `-[:T*]->`, `*2`, `*1..3`, `*..3`, `*2..`, `*0..2`; recursive CTE in which a relationship is never used twice (cycle-safe); unbounded upper limits are capped by `pg_graph.cypher_max_hops` (default 10); `r` is bound to the list of relationships |
+| Uniqueness | relationships matched by one `MATCH` are pairwise distinct (Cypher relationship isomorphism) |
+| Predicates | `=`, `<>`/`!=`, `<`, `<=`, `>`, `>=` (chainable), `AND`, `OR`, `XOR`, `NOT`, `IS [NOT] NULL`, `IN` list or `$param`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` (whole-string POSIX regex), label tests `n:Label` / `r:TYPE` |
+| Expressions | literals (numbers, strings, booleans, `null`, lists, maps), `$params`, property access, `x[i]` / `m['key']`, `+ - * / % ^`, string and list `+`, `CASE` (simple and generic) |
+| Functions | `id`, `labels`, `type`, `properties`, `keys`, `coalesce`, `size`, `length`, `toLower`, `toUpper`, `toString`, `toInteger`, `toFloat`, `toBoolean`, `abs`, `trim`, `head`, `last`, `exists` |
+| Aggregates | `count(*)`, `count(x)`, `collect`, `sum`, `avg`, `min`, `max` (with `DISTINCT`), implicit grouping by the non-aggregated items |
+| Results | nodes as `{"id", "label", "properties"}`, relationships as `{"id", "type", "start", "end", "properties"}`; columns without `AS` are named by their expression text |
+| Not supported | write clauses, named paths `p = (...)`, `shortestPath()`, pattern expressions and `EXISTS {}` subqueries, list comprehensions, list slices, `CALL` procedures, map projections |
+
+Values follow Cypher semantics: comparing values of different types yields `null`, integer division truncates. Inline property filters run on each row's JSON properties, so very large vertex tables are best entered through a selective `id(n) = $id` or a pattern that starts from an already-bound node.
+
 ### `pg_context` — Entity disambiguation & reranking
 
 Entity disambiguation and context-aware search reranking. A term can have several registered senses; the surrounding text picks one by counting each sense's context cues (domain, type, keywords, and its `pg_ontology` neighbours). Requires `pg_ontology`.
@@ -180,6 +211,48 @@ SELECT * FROM context_rerank(:candidates, 'Apple invoice status');    -- boosts/
 ```
 
 **Use case:** Disambiguate homonyms and rerank search results based on contextual intent.
+
+### `pg_agentmem` — Long-term agent memory with hybrid recall
+
+Long-term memory for AI agents. Memories are scoped by `tenant_id`, `user_id`, `agent_id` and `session_id` (a NULL level means "shared at the broader level", so a session sees its user's and tenant's memories), deduplicated by normalized content, and versioned in time: `agentmem_update()` (or `supersedes =>`) closes the old version instead of deleting it, so `agentmem_history()` lists every version and every recall can run `as_of` any past time. Entities mentioned by memories and weighted, time-versioned relations between them form a context graph. `agentmem_recall()` fuses five signals with weighted Reciprocal Rank Fusion — vector cosine similarity, keyword (`ts_rank_cd`, any query word may match), graph proximity (entities named in the query, found by name or alias, expanded N hops over the relations), recency (exponential half-life) and importance — and returns every per-signal score. `agentmem_context()` turns the top memories into one prompt-ready text block within an approximate token budget. Pure SQL/PL/pgSQL with no required dependencies; optional integrations: `agentmem_register_graph()` registers the memory graph with `pg_graph` (query it with `graph_cypher()`), and `agentmem_configure(embedding_model => 'name@version')` makes memories and queries that come without a vector get embedded through `pg_embeddings`.
+
+```sql
+CREATE EXTENSION pg_agentmem;
+SELECT agentmem_remember(tenant_id => 'acme', user_id => 'u42', content => 'Ada prefers morning meetings',
+                         kind => 'preference', entities => '["Ada"]', embedding => :vec, importance => 0.8);
+SELECT agentmem_link('Ada', 'works_on', 'Apollo', tenant_id => 'acme');
+SELECT agentmem_update(17, 'Ada prefers afternoon meetings');        -- supersede: v1 is kept as history
+SELECT * FROM agentmem_history(17);
+SELECT id, content, score, semantic, keyword, graph, recency, importance
+  FROM agentmem_recall(tenant_id => 'acme', user_id => 'u42', query => 'When should I meet Ada?',
+                       query_embedding => :qvec, k => 5,
+                       filters => '{"kinds": ["preference", "fact"], "metadata": {"project": "apollo"}}',
+                       weights => '{"graph": 1.5, "half_life_hours": 72}');
+SELECT agentmem_context(tenant_id => 'acme', user_id => 'u42', query => 'Ada', token_budget => 500);
+SELECT * FROM agentmem_recall(user_id => 'u42', query => 'Ada', as_of => '2026-01-01');   -- what was known then
+SELECT agentmem_forget(17);                     -- soft: closes the version; hard => true deletes all versions
+SELECT agentmem_configure(notify => true);      -- pg_notify('agentmem', '{"op": "remember", "id": .., "scope": {..}}')
+SELECT agentmem_register_graph('memory');       -- needs pg_graph
+SELECT * FROM graph_cypher('memory', 'MATCH (m:Memory)-[:MENTIONS]->(:Entity {name: $e})
+                                      WHERE m.valid_to IS NULL RETURN m.content AS memory', '{"e": "Ada"}');
+```
+
+| Function | Purpose |
+|---|---|
+| `agentmem_remember(tenant_id, user_id, agent_id, session_id, content, kind, metadata, entities, embedding, importance, supersedes, source, observed_at)` | store a memory; identical normalized content in the same scope returns the existing id and bumps it (access count, highest importance, merged metadata); `entities` is a jsonb array of names or `{"name", "kind", "aliases", "role"}` objects; `source` holds provenance such as OTel `trace_id`/`span_id`; `observed_at` back-dates `valid_from` |
+| `agentmem_update(id, content, ...)` | new version; omitted fields, scope and entity links are carried over |
+| `agentmem_forget(id, hard DEFAULT false)` | soft: close the current version (still visible `as_of` earlier); hard: delete every version |
+| `agentmem_history(id)` | all versions, oldest first |
+| `agentmem_entity(name, kind, tenant_id, aliases, metadata)`, `agentmem_link(src, relation, dst, weight, tenant_id, ...)`, `agentmem_unlink(src, relation, dst, tenant_id)` | entities (resolved by name or alias, case and punctuation insensitive; tenant entities first, then global ones) and versioned relations |
+| `agentmem_recall(tenant_id, user_id, agent_id, session_id, query, query_embedding, k, filters, as_of, weights, read_only)` | hybrid recall; updates `access_count`/`last_accessed` of the returned memories unless `read_only` |
+| `agentmem_context(tenant_id, user_id, agent_id, session_id, query, token_budget, k, ...)` | prompt-ready text block (about chars/4 tokens) |
+| `agentmem_configure(notify, embedding_model)`, `agentmem_register_graph(graph_name)`, `agentmem_default_weights()` | settings and integrations |
+
+**Scoring.** For each memory, `score = Σ wₛ / (rrf_k + rankₛ)` over the signals that ranked it. Semantic, keyword and graph each rank their own top candidates (`pool`, default `max(5k, 50)`); when any of them is active only the memories they retrieve are ranked, otherwise (no query) every visible memory is, by recency and importance. Recency is `0.5 ^ (age_hours / half_life_hours)` with the age measured from `valid_from` to `as_of`. The graph score of a memory is the sum, over its entities, of `graph_decay ^ hops × Π min(weight, 1)` along the strongest relation path from an entity named in the query (or listed in `filters.entities`); relations are followed in both directions and only if valid at `as_of`. Defaults (`agentmem_default_weights()`): `semantic` 1.0, `keyword` 1.0, `graph` 0.8, `recency` 0.3, `importance` 0.2, `rrf_k` 60, `half_life_hours` 168, `graph_hops` 2, `graph_decay` 0.5; a weight of 0 switches a signal off. `filters` keys: `metadata` (jsonb containment), `kinds`/`kind`, `from`/`to` (on `valid_from`), `min_importance`, `entities`, `scope` (`inherit`, the default, or `exact` to leave out broader-scope memories).
+
+**Indexes and embeddings.** GIN indexes cover the `tsvector` column and `metadata`, B-trees the scope columns and validity ranges, and a GIN index on normalized entity names finds the entities named in a query. The `embedding` column is a dimension-agnostic `vector` (semantic recall only compares vectors of the query's dimension); once an installation settles on one model, fix the dimension and add an HNSW index: `ALTER TABLE agentmem_memories ALTER COLUMN embedding TYPE vector(1536); CREATE INDEX ON agentmem_memories USING hnsw (embedding vector_cosine_ops);`. Keyword search uses the `english` text search configuration. Notifications (`agentmem_configure(notify => true)`) carry ids and scope only, never content, and are sent at commit; no HTTP is done from the database.
+
+**Use case:** Give agents durable per-user memory that knows what was true when, and retrieves by meaning, words, related people and projects, and freshness at once — explorable as a graph with Cypher.
 
 ### `pg_intent` — Intent classification & why-indexing
 

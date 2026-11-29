@@ -36,6 +36,7 @@ SUBDIRS = \
 		pg_learned_stats \
 		pg_tiering \
 		pg_bitemporal \
+		pg_agentmem \
 		pg_embeddings \
 		pg_graph \
 		pg_lineage \

@@ -4,13 +4,14 @@ MODULE_big = pg_graph
 OBJS = \
 	$(WIN32RES) \
 	pg_graph.o \
-	graph_algo.o
+	graph_algo.o \
+	cypher.o
 
 EXTENSION = pg_graph
-DATA = pg_graph--1.0.sql
+DATA = pg_graph--1.0.sql pg_graph--1.0--1.1.sql
 PGFILEDESC = "pg_graph - property graphs over ordinary tables"
 
-REGRESS = graph_schema graph_traversal graph_algorithms graph_gnn
+REGRESS = graph_schema graph_traversal graph_algorithms graph_gnn graph_cypher
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

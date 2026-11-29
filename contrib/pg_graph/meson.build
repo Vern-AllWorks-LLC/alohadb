@@ -3,6 +3,7 @@
 pg_graph_sources = files(
   'pg_graph.c',
   'graph_algo.c',
+  'cypher.c',
 )
 
 if host_system == 'windows'
@@ -21,6 +22,7 @@ contrib_targets += pg_graph
 install_data(
   'pg_graph.control',
   'pg_graph--1.0.sql',
+  'pg_graph--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )
 
@@ -34,6 +36,7 @@ tests += {
       'graph_traversal',
       'graph_algorithms',
       'graph_gnn',
+      'graph_cypher',
     ],
   },
 }
