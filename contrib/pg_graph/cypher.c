@@ -97,6 +97,8 @@ typedef struct ELabel
 	char	   *tbl;
 	char	   *src;
 	char	   *dst;
+	char	   *src_label;		/* vertex label of src / dst */
+	char	   *dst_label;
 	char	   *vf;				/* NULL if none */
 	char	   *vt;
 	bool		directed;
@@ -1068,44 +1070,39 @@ parse_add(CyCtx *cx)
 	}
 }
 
+/*
+ * String, list and null predicates (openCypher
+ * StringListNullPredicateExpression): IN, STARTS WITH, ENDS WITH,
+ * CONTAINS, =~ and IS [NOT] NULL bind tighter than the comparison
+ * operators and apply left to right to the result so far, each taking an
+ * additive expression as its right operand:
+ *   a IN l IS NULL       = (a IN l) IS NULL
+ *   a + b STARTS WITH c  = (a + b) STARTS WITH c
+ */
 static CyExpr *
-parse_comparison(CyCtx *cx)
+parse_predicate(CyCtx *cx)
 {
-	CyExpr	   *left = parse_add(cx);
-	CyExpr	   *result = NULL;	/* chained comparisons, ANDed */
+	CyExpr	   *e = parse_add(cx);
 
 	for (;;)
 	{
 		Tok		   *t = peek(cx);
-		CyExpr	   *c = NULL;
 
-		if (tok_is_op(t, "=") || tok_is_op(t, "<>") || tok_is_op(t, "!=") ||
-			tok_is_op(t, "<") || tok_is_op(t, ">") || tok_is_op(t, "<=") ||
-			tok_is_op(t, ">=") || tok_is_op(t, "=~"))
+		if (tok_is_kw(t, "IS"))
 		{
-			CyExpr	   *right;
+			CyExpr	   *c;
 
-			advance(cx);
-			right = parse_add(cx);
-			c = mkbin(strcmp(t->s, "!=") == 0 ? "<>" : t->s, left, right, t->pos);
-			left = right;
-		}
-		else if (tok_is_kw(t, "IS"))
-		{
 			advance(cx);
 			c = mkexpr(EK_ISNULL, t->pos);
 			c->flag = accept_kw(cx, "NOT");
 			expect_kw(cx, "NULL");
-			c->a = result ? result : left;
-			result = c;
-			continue;
+			c->a = e;
+			e = c;
 		}
 		else if (tok_is_kw(t, "IN"))
 		{
 			advance(cx);
-			c = mkbin("IN", result ? result : left, parse_add(cx), t->pos);
-			result = c;
-			continue;
+			e = mkbin("IN", e, parse_add(cx), t->pos);
 		}
 		else if (tok_is_kw(t, "STARTS") || tok_is_kw(t, "ENDS"))
 		{
@@ -1113,21 +1110,48 @@ parse_comparison(CyCtx *cx)
 
 			advance(cx);
 			expect_kw(cx, "WITH");
-			c = mkbin(op, result ? result : left, parse_add(cx), t->pos);
-			result = c;
-			continue;
+			e = mkbin(op, e, parse_add(cx), t->pos);
 		}
 		else if (tok_is_kw(t, "CONTAINS"))
 		{
 			advance(cx);
-			c = mkbin("CONTAINS", result ? result : left, parse_add(cx), t->pos);
-			result = c;
-			continue;
+			e = mkbin("CONTAINS", e, parse_add(cx), t->pos);
+		}
+		else if (tok_is_op(t, "=~"))
+		{
+			advance(cx);
+			e = mkbin("=~", e, parse_add(cx), t->pos);
 		}
 		else
-			return result ? result : left;
+			return e;
+	}
+}
 
+/*
+ * Comparisons (=, <>, <, >, <=, >=) over predicate expressions.  A chain
+ * a op1 b op2 c means (a op1 b) AND (b op2 c), as in openCypher.
+ */
+static CyExpr *
+parse_comparison(CyCtx *cx)
+{
+	CyExpr	   *left = parse_predicate(cx);
+	CyExpr	   *result = NULL;	/* chained comparisons, ANDed */
+
+	for (;;)
+	{
+		Tok		   *t = peek(cx);
+		CyExpr	   *right;
+		CyExpr	   *c;
+
+		if (!(tok_is_op(t, "=") || tok_is_op(t, "<>") || tok_is_op(t, "!=") ||
+			  tok_is_op(t, "<") || tok_is_op(t, ">") || tok_is_op(t, "<=") ||
+			  tok_is_op(t, ">=")))
+			return result ? result : left;
+		advance(cx);
+		right = parse_predicate(cx);
+		c = mkbin(strcmp(t->s, "!=") == 0 ? "<>" : t->s, left, right, t->pos);
 		result = result ? mkbin("AND", result, c, t->pos) : c;
+		left = right;
 	}
 }
 
@@ -1779,9 +1803,12 @@ comp_func(CyCtx *cx, List *vars, CyExpr *e)
 								   d, x), false);
 		if (strcmp(f, "avg") == 0)
 			return mkcexp(psprintf("pg_catalog.to_jsonb(pg_catalog.avg(%s(%s)::pg_catalog.float8))", d, x), false);
-		/* min / max via ordered array_agg (jsonb has no min/max aggregate) */
-		return mkcexp(psprintf("(pg_catalog.array_agg(%s ORDER BY %s%s) FILTER (WHERE (%s) IS NOT NULL))[1]",
-							   x, x, strcmp(f, "max") == 0 ? " DESC" : "", x), false);
+		/*
+		 * min / max via array_agg ordered by the Cypher sort key (jsonb has
+		 * no min/max aggregate, and its native order is not Cypher's)
+		 */
+		return mkcexp(psprintf("(pg_catalog.array_agg(%s ORDER BY %s(%s)%s) FILTER (WHERE (%s) IS NOT NULL))[1]",
+							   x, fn(cx, "sortkey"), x, strcmp(f, "max") == 0 ? " DESC" : "", x), false);
 	}
 
 	if (strcmp(f, "id") == 0 || strcmp(f, "labels") == 0 || strcmp(f, "type") == 0 ||
@@ -2118,6 +2145,77 @@ types_enforced(CyCtx *cx, RelPat *r)
 	return true;
 }
 
+/*
+ * Add a label name to *labels unless it is already there.
+ */
+static List *
+add_label_once(List *labels, char *label)
+{
+	if (!list_member(labels, makeString(label)))
+		labels = lappend(labels, makeString(label));
+	return labels;
+}
+
+/*
+ * Vertex labels that the near (or far) end of a fixed-length relationship
+ * pattern can bind to, from the src/dst labels of its edge labels.
+ */
+static List *
+endpoint_labels(CyCtx *cx, RelPat *r, bool far)
+{
+	List	   *types = validate_types(cx, r);
+	List	   *res = NIL;
+	ListCell   *lc;
+
+	foreach(lc, cx->elabels)
+	{
+		ELabel	   *e = lfirst(lc);
+
+		if (types != NIL && !list_member(types, makeString(e->label)))
+			continue;
+		if (r->dir == DIR_BOTH || !e->directed)
+		{
+			res = add_label_once(res, e->src_label);
+			res = add_label_once(res, e->dst_label);
+		}
+		else if ((r->dir == DIR_OUT) == far)
+			res = add_label_once(res, e->dst_label);
+		else
+			res = add_label_once(res, e->src_label);
+	}
+	return res;
+}
+
+/*
+ * Existence check for an anonymous node whose id comes from an edge column
+ * covered by a foreign key: the FK proves that the vertex row exists, but
+ * FKs bypass privileges and row-level security, so the vertex table must
+ * still be read as the calling user.  An EXISTS probe on the key (one per
+ * possible label) does that without multiplying rows.
+ */
+static char *
+vertex_exists(CyCtx *cx, List *labels, const char *idexpr)
+{
+	StringInfoData b;
+	ListCell   *lc;
+	bool		first = true;
+
+	initStringInfo(&b);
+	foreach(lc, labels)
+	{
+		VLabel	   *v = find_vlabel(cx, strVal(lfirst(lc)));
+
+		if (v == NULL)
+			continue;
+		appendStringInfo(&b, "%sEXISTS (SELECT 1 FROM %s t WHERE t.%s = %s)",
+						 first ? "" : " OR ", v->tbl, quote_identifier(v->key), idexpr);
+		first = false;
+	}
+	if (first)
+		appendStringInfoString(&b, "false");
+	return b.data;
+}
+
 static void
 add_prop_conds(CyCtx *cx, Stage *st, List *outer_vars, const char *props, List *keys, List *vals)
 {
@@ -2144,6 +2242,7 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 		PathPat    *p = lfirst(plc);
 		int			nn = list_length(p->nodes);
 		char	  **ids = palloc0(sizeof(char *) * nn);
+		List	  **probe = palloc0(sizeof(List *) * nn);
 		int			i;
 
 		/* nodes */
@@ -2168,8 +2267,12 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 			{
 				bool		elide = false;
 
-				/* an anonymous, unconstrained node between fixed-length,
-				 * FK-enforced relationships needs no vertex join */
+				/*
+				 * An anonymous, unconstrained node between fixed-length,
+				 * FK-enforced relationships needs no vertex join: its id is
+				 * taken from the edge, and an EXISTS probe on the possible
+				 * vertex tables (added below) applies privileges and RLS.
+				 */
 				if (n->var == NULL && n->labels == NIL && n->pkeys == NIL && nn > 1)
 				{
 					RelPat	   *rl = i > 0 ? list_nth(p->rels, i - 1) : NULL;
@@ -2177,6 +2280,9 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 
 					elide = (!rl || (!rl->varlen && types_enforced(cx, rl))) &&
 						(!rr || (!rr->varlen && types_enforced(cx, rr)));
+					if (elide)
+						probe[i] = rl ? endpoint_labels(cx, rl, true)
+							: endpoint_labels(cx, rr, false);
 				}
 				if (elide)
 				{
@@ -2300,6 +2406,16 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 			}
 			if (r->var)
 				st->vars = lappend(st->vars, v);
+		}
+
+		/* privilege / RLS probes for vertex joins elided above */
+		for (i = 0; i < nn; i++)
+		{
+			if (probe[i] != NIL)
+			{
+				Assert(ids[i] != NULL);
+				st->where = lappend(st->where, vertex_exists(cx, probe[i], ids[i]));
+			}
 		}
 	}
 
@@ -2579,6 +2695,7 @@ translate_projection(CyCtx *cx, Stage *st, Projection *pr, bool is_return, Stage
 	{
 		SortItem   *s = lfirst(lc);
 		char	   *ref = NULL;
+		bool		idref = false;	/* ref is the int8 id of an exported node/rel */
 		ListCell   *ilc,
 				   *slc,
 				   *clc;
@@ -2590,6 +2707,7 @@ translate_projection(CyCtx *cx, Stage *st, Projection *pr, bool is_return, Stage
 				if (strcmp(((ProjItem *) lfirst(ilc))->alias, s->e->str) == 0)
 				{
 					ref = lfirst(clc);
+					idref = (lfirst(slc) == NULL);
 					break;
 				}
 			}
@@ -2622,7 +2740,12 @@ translate_projection(CyCtx *cx, Stage *st, Projection *pr, bool is_return, Stage
 				ref = psprintf("p.%s", ocol);
 			}
 		}
-		appendStringInfo(&ord, "%s%s%s", ord.len > 0 ? ", " : "", ref, s->desc ? " DESC" : "");
+		/* sort values by the Cypher sort key, not by jsonb's native order */
+		if (idref)
+			appendStringInfo(&ord, "%s%s%s", ord.len > 0 ? ", " : "", ref, s->desc ? " DESC" : "");
+		else
+			appendStringInfo(&ord, "%s%s(%s)%s", ord.len > 0 ? ", " : "", fn(cx, "sortkey"), ref,
+							 s->desc ? " DESC" : "");
 	}
 
 	initStringInfo(&inner);
@@ -2842,7 +2965,8 @@ load_catalog(CyCtx *cx)
 	resetStringInfo(&q);
 	appendStringInfo(&q, "SELECT label, table_name::pg_catalog.text, src_column::pg_catalog.text, "
 					 "dst_column::pg_catalog.text, valid_from_column::pg_catalog.text, "
-					 "valid_to_column::pg_catalog.text, directed::pg_catalog.text, enforced::pg_catalog.text "
+					 "valid_to_column::pg_catalog.text, directed::pg_catalog.text, enforced::pg_catalog.text, "
+					 "src_label, dst_label "
 					 "FROM %s.pg_graph_edge_labels WHERE graph_name = $1 ORDER BY label",
 					 cx->schema);
 	ret = SPI_execute_with_args(q.data, 1, types, vals, NULL, true, 0);
@@ -2862,6 +2986,8 @@ load_catalog(CyCtx *cx)
 		e->vt = SPI_getvalue(tup, desc, 6);
 		e->directed = strcmp(SPI_getvalue(tup, desc, 7), "true") == 0;
 		e->enforced = strcmp(SPI_getvalue(tup, desc, 8), "true") == 0;
+		e->src_label = SPI_getvalue(tup, desc, 9);
+		e->dst_label = SPI_getvalue(tup, desc, 10);
 		cx->elabels = lappend(cx->elabels, e);
 	}
 }

@@ -1,0 +1,331 @@
+--
+-- pg_agentmem: tenant isolation of entities and relations, relation name
+-- normalization, entity links of new versions, exact scope filters
+--
+CREATE EXTENSION IF NOT EXISTS pg_agentmem;
+NOTICE:  extension "pg_agentmem" already exists, skipping
+SET timezone = 'UTC';
+\set graphonly '''{"semantic": 0, "keyword": 0, "recency": 0, "importance": 0}'''
+-- ================= tenant calls never modify global entities =================
+SELECT agentmem_entity('Mercury', 'planet', aliases => ARRAY['Hermes'], metadata => '{"public": true}') AS g \gset
+SELECT agentmem_entity('Sun', 'star') AS sun \gset
+SELECT agentmem_link('Mercury', 'orbits', 'Sun') AS orbits \gset
+-- tenant A resolves Mercury, adding an alias, metadata and a kind
+SELECT agentmem_entity('mercury', 'element', 'ta', ARRAY['Project Quicksilver'], '{"secret": "A-only"}') AS a1 \gset
+SELECT :a1 <> :g AS separate_overlay;
+ separate_overlay 
+------------------
+ t
+(1 row)
+
+-- the global entity is untouched ...
+SELECT tenant_id, name, kind, aliases, metadata, global_id FROM agentmem_entities WHERE id = :g;
+ tenant_id |  name   |  kind  | aliases  |     metadata     | global_id 
+-----------+---------+--------+----------+------------------+-----------
+           | Mercury | planet | {Hermes} | {"public": true} |          
+(1 row)
+
+-- ... and A's overlay copies it plus A's additions (kind stays: only 'entity' is replaced)
+SELECT tenant_id, name, kind, aliases, metadata, global_id = :g AS refers_to_global
+  FROM agentmem_entities WHERE id = :a1;
+ tenant_id |  name   |  kind  |            aliases             |               metadata               | refers_to_global 
+-----------+---------+--------+--------------------------------+--------------------------------------+------------------
+ ta        | Mercury | planet | {Hermes,"Project Quicksilver"} | {"public": true, "secret": "A-only"} | t
+(1 row)
+
+-- every name of the global entity, and A's new alias, reach A's overlay
+SELECT agentmem_entity('HERMES', tenant_id => 'ta') = :a1 AS global_alias,
+       agentmem_entity('project quicksilver', tenant_id => 'ta') = :a1 AS own_alias,
+       agentmem_entity('Mercury', tenant_id => 'ta', metadata => '{"more": 1}') = :a1 AS again;
+ global_alias | own_alias | again 
+--------------+-----------+-------
+ t            | t         | t
+(1 row)
+
+SELECT metadata FROM agentmem_entities WHERE id = :a1;
+                    metadata                     
+-------------------------------------------------
+ {"more": 1, "public": true, "secret": "A-only"}
+(1 row)
+
+-- tenant B: A's alias names nothing B can see; B's overlay carries global data only
+SELECT agentmem_entity('Project Quicksilver', tenant_id => 'tb') = :g AS b_sees_a_alias;
+ b_sees_a_alias 
+----------------
+ f
+(1 row)
+
+SELECT agentmem_entity('Mercury', tenant_id => 'tb') AS b1 \gset
+SELECT :b1 NOT IN (:g, :a1) AS b_overlay, aliases, metadata, global_id = :g AS refers_to_global
+  FROM agentmem_entities WHERE id = :b1;
+ b_overlay | aliases  |     metadata     | refers_to_global 
+-----------+----------+------------------+------------------
+ t         | {Hermes} | {"public": true} | t
+(1 row)
+
+-- global resolution never sees tenant aliases
+SELECT count(*) FROM agentmem_entities WHERE tenant_id IS NULL AND names_norm @> ARRAY['project quicksilver'];
+ count 
+-------
+     0
+(1 row)
+
+-- relations created by a tenant connect that tenant's entities
+SELECT agentmem_entity('Venus', 'planet') AS venus \gset
+SELECT agentmem_entity('Mars', 'planet') AS mars \gset
+SELECT agentmem_link('Venus', 'near', 'Mars', tenant_id => 'ta') AS near \gset
+SELECT s.tenant_id AS src_tenant, s.global_id = :venus AS src_overlay,
+       d.tenant_id AS dst_tenant, d.global_id = :mars AS dst_overlay
+  FROM agentmem_entity_relations r
+  JOIN agentmem_entities s ON s.id = r.src_id JOIN agentmem_entities d ON d.id = r.dst_id
+ WHERE r.id = :near;
+ src_tenant | src_overlay | dst_tenant | dst_overlay 
+------------+-------------+------------+-------------
+ ta         | t           | ta         | t
+(1 row)
+
+SELECT count(*) AS global_relations FROM agentmem_entity_relations r
+  JOIN agentmem_entities s ON s.id = r.src_id JOIN agentmem_entities d ON d.id = r.dst_id
+ WHERE s.tenant_id IS NULL AND d.tenant_id IS NULL;
+ global_relations 
+------------------
+                1
+(1 row)
+
+-- recall: the graph signal never crosses tenants
+SELECT agentmem_remember(tenant_id => 'ta', content => 'A: Mercury notes', entities => '["Mercury"]') AS ma \gset
+SELECT agentmem_remember(tenant_id => 'tb', content => 'B: Mercury facts', entities => '["Mercury"]') AS mb \gset
+SELECT agentmem_remember(tenant_id => 'tb', content => 'B: Mars rover', entities => '["Mars"]') AS mb2 \gset
+SELECT agentmem_remember(tenant_id => 'ta', content => 'A: solar panels', entities => '["Sun"]') AS ma2 \gset
+-- B mentions A's alias: nothing is found
+SELECT content FROM agentmem_recall(tenant_id => 'tb', query => 'Project Quicksilver', weights => :graphonly, read_only => true);
+ content 
+---------
+(0 rows)
+
+-- B asks about Venus: A's Venus -near-> Mars does not lead B to its Mars memory
+SELECT content FROM agentmem_recall(tenant_id => 'tb', query => 'Venus', weights => :graphonly, read_only => true);
+ content 
+---------
+(0 rows)
+
+-- A asks through its own alias: its overlay, the global Mercury -orbits-> Sun
+-- relation and its own Sun overlay all count; B's memories never appear
+SELECT content, round(graph::numeric, 3) AS graph
+  FROM agentmem_recall(tenant_id => 'ta', query => 'project quicksilver', weights => :graphonly, read_only => true);
+     content      | graph 
+------------------+-------
+ A: Mercury notes | 1.000
+ A: solar panels  | 0.500
+(2 rows)
+
+SELECT content, round(graph::numeric, 3) AS graph
+  FROM agentmem_recall(tenant_id => 'tb', query => 'hermes', weights => :graphonly, read_only => true);
+     content      | graph 
+------------------+-------
+ B: Mercury facts | 1.000
+(1 row)
+
+SELECT content FROM agentmem_recall(tenant_id => 'ta', query => 'Venus', weights => :graphonly, read_only => true);
+ content 
+---------
+(0 rows)
+
+-- unlink only closes relations of the caller's scope
+SELECT agentmem_unlink('Venus', 'near', 'Mars', tenant_id => 'tb') AS from_b,
+       agentmem_unlink('Venus', 'near', 'Mars') AS from_global;
+ from_b | from_global 
+--------+-------------
+      0 |           0
+(1 row)
+
+SELECT valid_to IS NULL AS still_current FROM agentmem_entity_relations WHERE id = :near;
+ still_current 
+---------------
+ t
+(1 row)
+
+-- the pg_graph view of the global entities shows no tenant data
+CREATE EXTENSION IF NOT EXISTS pg_graph;
+NOTICE:  extension "pg_graph" already exists, skipping
+SELECT agentmem_register_graph('memt');
+ agentmem_register_graph 
+-------------------------
+ memt
+(1 row)
+
+SELECT * FROM graph_cypher('memt', 'MATCH (e:Entity) WHERE e.tenant_id IS NULL AND e.name IN [''Mercury'', ''Venus'', ''Mars'']
+  RETURN e.name AS name, e.aliases AS aliases, e.metadata AS metadata ORDER BY name');
+                               graph_cypher                               
+--------------------------------------------------------------------------
+ {"name": "Mars", "aliases": [], "metadata": {}}
+ {"name": "Mercury", "aliases": ["Hermes"], "metadata": {"public": true}}
+ {"name": "Venus", "aliases": [], "metadata": {}}
+(3 rows)
+
+SELECT * FROM graph_cypher('memt', 'MATCH (a:Entity)-[r:RELATED]->(b:Entity) WHERE a.tenant_id IS NULL
+  RETURN a.name AS a, r.relation AS rel, b.name AS b');
+                 graph_cypher                  
+-----------------------------------------------
+ {"a": "Mercury", "b": "Sun", "rel": "orbits"}
+(1 row)
+
+SELECT * FROM graph_cypher('memt', 'MATCH (e:Entity) WHERE ''Project Quicksilver'' IN e.aliases RETURN e.tenant_id AS tenant');
+   graph_cypher   
+------------------
+ {"tenant": "ta"}
+(1 row)
+
+SELECT graph_drop('memt');
+ graph_drop 
+------------
+ 
+(1 row)
+
+-- ================= relation names are trimmed once =================
+SELECT agentmem_link('Xavier', 'likes', 'Yolanda', tenant_id => 'ta') AS l1 \gset
+SELECT agentmem_link('Xavier', '  likes ', 'Yolanda', tenant_id => 'ta') = :l1 AS same_relation;
+ same_relation 
+---------------
+ t
+(1 row)
+
+SELECT agentmem_link('Xavier', E'likes\t', 'Yolanda', 0.5, tenant_id => 'ta') <> :l1 AS new_version;
+ new_version 
+-------------
+ t
+(1 row)
+
+SELECT r.relation, r.weight, r.valid_to IS NULL AS current
+  FROM agentmem_entity_relations r JOIN agentmem_entities s ON s.id = r.src_id
+ WHERE s.name = 'Xavier' ORDER BY r.id;
+ relation | weight | current 
+----------+--------+---------
+ likes    |      1 | t
+ likes    |    0.5 | t
+(2 rows)
+
+SELECT agentmem_unlink('Xavier', ' likes ', 'Yolanda', tenant_id => 'ta') AS closed;
+ closed 
+--------
+      1
+(1 row)
+
+-- ================= new versions keep entity links by id =================
+-- a memory linked directly (by an application) to a global entity
+SELECT agentmem_entity('Zed') AS gzed \gset
+SELECT agentmem_remember(tenant_id => 'ta', content => 'Zed approved the budget') AS u1 \gset
+INSERT INTO agentmem_memory_entities VALUES (:u1, :gzed, 'approver');
+-- ... and to a tenant entity that is renamed afterwards
+SELECT agentmem_entity('Quinn', tenant_id => 'ta') AS quinn \gset
+INSERT INTO agentmem_memory_entities VALUES (:u1, :quinn, 'reviewer');
+UPDATE agentmem_entities SET name = 'Quinn Senior' WHERE id = :quinn;
+-- the tenant now also has entities answering to the old names
+SELECT agentmem_entity('Zed Junior', tenant_id => 'ta', aliases => ARRAY['Zed']) AS tzed \gset
+SELECT agentmem_entity('Quinn Senior Jr', tenant_id => 'ta', aliases => ARRAY['Quinn Senior']) > 0 AS other;
+ other 
+-------
+ t
+(1 row)
+
+SELECT agentmem_update(:u1, 'Zed approved the revised budget') AS u2 \gset
+SELECT me.entity_id IN (:gzed, :quinn) AS same_entity, e.name, me.role
+  FROM agentmem_memory_entities me JOIN agentmem_entities e ON e.id = me.entity_id
+ WHERE me.memory_id = :u2 ORDER BY e.name;
+ same_entity |     name     |   role   
+-------------+--------------+----------
+ t           | Quinn Senior | reviewer
+ t           | Zed          | approver
+(2 rows)
+
+-- a version moved to another tenant re-resolves that tenant's entities there
+SELECT agentmem_remember(tenant_id => 'tc', content => 'Zed moved to tenant C', supersedes => :u2) AS u3 \gset
+SELECT e.tenant_id, e.name, me.role
+  FROM agentmem_memory_entities me JOIN agentmem_entities e ON e.id = me.entity_id
+ WHERE me.memory_id = :u3 ORDER BY e.name;
+ tenant_id |     name     |   role   
+-----------+--------------+----------
+ tc        | Quinn Senior | reviewer
+           | Zed          | approver
+(2 rows)
+
+-- ================= exact scope: NULL matches only NULL =================
+SELECT agentmem_remember(tenant_id => 'ta', user_id => 'ux', content => 'scopecheck A user', kind => 'scopecheck') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT agentmem_remember(tenant_id => 'ta', content => 'scopecheck A tenant-wide', kind => 'scopecheck') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT agentmem_remember(tenant_id => 'tb', content => 'scopecheck B tenant-wide', kind => 'scopecheck') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT agentmem_remember(content => 'scopecheck global', kind => 'scopecheck') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT agentmem_remember(user_id => 'ux', content => 'scopecheck global user', kind => 'scopecheck') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT 'exact, no scope' AS scope, string_agg(content, ' | ' ORDER BY content)
+  FROM agentmem_recall(filters => '{"scope": "exact", "kind": "scopecheck"}', k => 50, read_only => true)
+UNION ALL
+SELECT 'exact, tenant ta', string_agg(content, ' | ' ORDER BY content)
+  FROM agentmem_recall(tenant_id => 'ta', filters => '{"scope": "exact", "kind": "scopecheck"}', k => 50, read_only => true)
+UNION ALL
+SELECT 'exact, user ux', string_agg(content, ' | ' ORDER BY content)
+  FROM agentmem_recall(user_id => 'ux', filters => '{"scope": "exact", "kind": "scopecheck"}', k => 50, read_only => true)
+UNION ALL
+SELECT 'exact, ta/ux', string_agg(content, ' | ' ORDER BY content)
+  FROM agentmem_recall(tenant_id => 'ta', user_id => 'ux', filters => '{"scope": "exact", "kind": "scopecheck"}', k => 50, read_only => true)
+UNION ALL
+SELECT 'inherit, ta/ux', string_agg(content, ' | ' ORDER BY content)
+  FROM agentmem_recall(tenant_id => 'ta', user_id => 'ux', filters => '{"kind": "scopecheck"}', k => 50, read_only => true)
+UNION ALL
+SELECT 'inherit, ta', string_agg(content, ' | ' ORDER BY content)
+  FROM agentmem_recall(tenant_id => 'ta', filters => '{"kind": "scopecheck"}', k => 50, read_only => true);
+      scope       |                                        string_agg                                         
+------------------+-------------------------------------------------------------------------------------------
+ exact, no scope  | scopecheck global
+ exact, tenant ta | scopecheck A tenant-wide
+ exact, user ux   | scopecheck global user
+ exact, ta/ux     | scopecheck A user
+ inherit, ta/ux   | scopecheck A tenant-wide | scopecheck A user | scopecheck global | scopecheck global user
+ inherit, ta      | scopecheck A tenant-wide | scopecheck A user | scopecheck global | scopecheck global user
+(6 rows)
+
+-- exact scope also applies to the keyword and graph signals
+SELECT content FROM agentmem_recall(query => 'scopecheck', filters => '{"scope": "exact"}', k => 50, read_only => true)
+ ORDER BY content;
+      content      
+-------------------
+ scopecheck global
+(1 row)
+
+-- an exact global recall: global memories (and entities) only
+SELECT agentmem_remember(content => 'global Mercury fact', entities => '["Mercury"]') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT content FROM agentmem_recall(query => 'Mercury', filters => '{"scope": "exact"}',
+                                    weights => :graphonly, read_only => true);
+       content       
+---------------------
+ global Mercury fact
+(1 row)
+

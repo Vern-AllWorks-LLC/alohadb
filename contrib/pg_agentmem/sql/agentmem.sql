@@ -24,9 +24,13 @@ SELECT name, kind, aliases, names_norm FROM agentmem_entities WHERE tenant_id = 
 -- the entity whose canonical name matches is preferred
 SELECT e.name FROM agentmem_entities e WHERE e.id = agentmem_entity('ALICE!', tenant_id => 'acme');
 SELECT agentmem_entity('a smith', tenant_id => 'acme') = :alice2 AS alias_match;
--- global entities are visible to every tenant
+-- global entities are visible to every tenant, through a tenant overlay
+-- entity that refers to the global one (the global row is never modified)
 SELECT agentmem_entity('Earth', 'planet') AS earth \gset
-SELECT agentmem_entity('earth', tenant_id => 'acme') = :earth AS global_visible;
+SELECT agentmem_entity('earth', tenant_id => 'acme') AS acme_earth \gset
+SELECT tenant_id, name, kind, global_id = :earth AS overlays_global
+  FROM agentmem_entities WHERE id = :acme_earth;
+SELECT agentmem_entity('EARTH', tenant_id => 'acme') = :acme_earth AS stable;
 -- entity objects with kind/aliases/role
 SELECT agentmem_remember(tenant_id => 'acme', user_id => 'u1', content => 'Bob works at Initech',
     entities => '[{"name": "Bob", "kind": "person"}, {"name": "Initech", "kind": "company", "aliases": ["Initech Inc"], "role": "employer"}]') AS m2 \gset

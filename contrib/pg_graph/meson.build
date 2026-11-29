@@ -37,6 +37,7 @@ tests += {
       'graph_algorithms',
       'graph_gnn',
       'graph_cypher',
+      'graph_cypher_semantics',
     ],
   },
 }

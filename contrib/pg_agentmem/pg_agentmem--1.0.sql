@@ -95,7 +95,10 @@ CREATE TABLE @extschema@.agentmem_entities (
     aliases     text[]      NOT NULL DEFAULT '{}',
     metadata    jsonb       NOT NULL DEFAULT '{}' CHECK (pg_catalog.jsonb_typeof(metadata) = 'object'),
     names_norm  text[]      GENERATED ALWAYS AS (@extschema@.agentmem__names(name, aliases)) STORED,
-    created_at  timestamptz NOT NULL DEFAULT pg_catalog.now()
+    -- a tenant entity that overlays a global entity (see agentmem_entity())
+    global_id   bigint      REFERENCES @extschema@.agentmem_entities (id) ON DELETE SET NULL,
+    created_at  timestamptz NOT NULL DEFAULT pg_catalog.now(),
+    CHECK (global_id IS NULL OR tenant_id IS NOT NULL)
 );
 
 CREATE TABLE @extschema@.agentmem_memory_entities (
@@ -138,6 +141,7 @@ CREATE UNIQUE INDEX agentmem_memories_dedup_idx ON @extschema@.agentmem_memories
 CREATE UNIQUE INDEX agentmem_entities_name_idx ON @extschema@.agentmem_entities
     ((COALESCE(tenant_id, '')), (@extschema@.agentmem__norm(name)));
 CREATE INDEX agentmem_entities_names_idx ON @extschema@.agentmem_entities USING gin (names_norm);
+CREATE INDEX agentmem_entities_global_idx ON @extschema@.agentmem_entities (global_id);
 CREATE INDEX agentmem_memory_entities_entity_idx ON @extschema@.agentmem_memory_entities (entity_id);
 CREATE INDEX agentmem_entity_relations_src_idx ON @extschema@.agentmem_entity_relations (src_id, valid_from);
 CREATE INDEX agentmem_entity_relations_dst_idx ON @extschema@.agentmem_entity_relations (dst_id, valid_from);
@@ -147,7 +151,7 @@ CREATE UNIQUE INDEX agentmem_entity_relations_current_idx ON @extschema@.agentme
 COMMENT ON TABLE @extschema@.agentmem_memories IS
 'pg_agentmem: memories; one row per version, current versions have valid_to IS NULL';
 COMMENT ON TABLE @extschema@.agentmem_entities IS
-'pg_agentmem: entities (people, projects, places, ...) mentioned by memories';
+'pg_agentmem: entities (people, projects, places, ...) mentioned by memories; tenant_id NULL = global, global_id = the global entity a tenant entity overlays';
 COMMENT ON TABLE @extschema@.agentmem_memory_entities IS
 'pg_agentmem: memory -> entity mentions';
 COMMENT ON TABLE @extschema@.agentmem_entity_relations IS
@@ -260,8 +264,19 @@ $$;
 -- ----------------------------------------------------------------
 
 -- Find an entity by canonical name or alias (case/punctuation
--- insensitive) in the tenant, or among global entities; create it in the
--- tenant if missing.  New aliases are merged in.
+-- insensitive) and create it when missing; new aliases and metadata are
+-- merged in, kind replaces the default 'entity'.
+--
+-- Tenancy: a call with a tenant_id only ever reads and writes that
+-- tenant's entities and never modifies a global (tenant_id IS NULL)
+-- entity.  When the name is not known in the tenant but matches a global
+-- entity, the tenant gets its own overlay entity: a copy of the global
+-- entity's name, kind, aliases and metadata (plus the caller's additions)
+-- with global_id pointing at the global entity.  Recall treats an overlay
+-- and its global entity as one node of the context graph, so the tenant
+-- still benefits from global relations, while its aliases, metadata,
+-- mentions and relations stay private to the tenant.  A call without a
+-- tenant_id works on global entities only.
 CREATE FUNCTION @extschema@.agentmem_entity(
     name      text,
     kind      text   DEFAULT NULL,
@@ -273,18 +288,60 @@ LANGUAGE plpgsql
 AS $$
 #variable_conflict use_variable
 DECLARE
-    norm text := @extschema@.agentmem__norm(name);
-    eid  bigint;
+    norm  text := @extschema@.agentmem__norm(name);
+    eid   bigint;
+    g     @extschema@.agentmem_entities;
+    extra text[];
 BEGIN
     IF norm IS NULL OR norm = '' THEN
         RAISE EXCEPTION 'entity name must contain at least one letter or digit';
     END IF;
+    -- the scope's own entity (global entities for tenant_id NULL)
     SELECT e.id INTO eid FROM @extschema@.agentmem_entities e
      WHERE e.names_norm @> ARRAY[norm]
-       AND (e.tenant_id = tenant_id OR e.tenant_id IS NULL)
-     ORDER BY (e.tenant_id IS NOT DISTINCT FROM tenant_id) DESC,
-              (@extschema@.agentmem__norm(e.name) = norm) DESC, e.id
+       AND e.tenant_id IS NOT DISTINCT FROM tenant_id
+     ORDER BY (@extschema@.agentmem__norm(e.name) = norm) DESC, e.id
      LIMIT 1;
+    IF eid IS NULL AND tenant_id IS NOT NULL THEN
+        SELECT * INTO g FROM @extschema@.agentmem_entities e
+         WHERE e.names_norm @> ARRAY[norm] AND e.tenant_id IS NULL
+         ORDER BY (@extschema@.agentmem__norm(e.name) = norm) DESC, e.id
+         LIMIT 1;
+        IF FOUND THEN
+            -- an overlay of g that the tenant already has (reached under
+            -- another of g's names), or a tenant entity with g's name
+            SELECT e.id INTO eid FROM @extschema@.agentmem_entities e
+             WHERE e.tenant_id = tenant_id
+               AND (e.global_id = g.id
+                    OR @extschema@.agentmem__norm(e.name) = @extschema@.agentmem__norm(g.name))
+             ORDER BY (e.global_id IS NOT DISTINCT FROM g.id) DESC, e.id
+             LIMIT 1;
+            IF eid IS NULL THEN
+                BEGIN
+                    INSERT INTO @extschema@.agentmem_entities AS e
+                           (tenant_id, kind, name, aliases, metadata, global_id)
+                    VALUES (tenant_id,
+                            CASE WHEN kind IS NOT NULL AND g.kind = 'entity' THEN kind ELSE g.kind END,
+                            g.name,
+                            ARRAY(SELECT DISTINCT x
+                                    FROM pg_catalog.unnest(g.aliases || pg_catalog.btrim(name)
+                                                           || COALESCE(aliases, '{}')) x
+                                   WHERE @extschema@.agentmem__norm(x) <> @extschema@.agentmem__norm(g.name)
+                                   ORDER BY x),
+                            g.metadata || COALESCE(metadata, '{}'), g.id)
+                    RETURNING e.id INTO eid;
+                    RETURN eid;
+                EXCEPTION WHEN unique_violation THEN
+                    -- created concurrently
+                    SELECT e.id INTO eid FROM @extschema@.agentmem_entities e
+                     WHERE e.tenant_id = tenant_id
+                       AND @extschema@.agentmem__norm(e.name) = @extschema@.agentmem__norm(g.name);
+                END;
+            END IF;
+            -- from now on the name resolves to the tenant's entity directly
+            extra := ARRAY[pg_catalog.btrim(name)];
+        END IF;
+    END IF;
     IF eid IS NULL THEN
         BEGIN
             INSERT INTO @extschema@.agentmem_entities AS e (tenant_id, kind, name, aliases, metadata)
@@ -299,23 +356,30 @@ BEGIN
         END;
         RETURN eid;
     END IF;
+    -- eid is an entity of the caller's own scope (never a global one for
+    -- a tenant call; the tenant_id condition makes sure)
     UPDATE @extschema@.agentmem_entities e
-       SET aliases = ARRAY(SELECT DISTINCT a FROM pg_catalog.unnest(e.aliases || COALESCE(aliases, '{}')) a
+       SET aliases = ARRAY(SELECT DISTINCT a
+                             FROM pg_catalog.unnest(e.aliases || COALESCE(aliases, '{}')
+                                                    || COALESCE(extra, '{}')) a
                             WHERE @extschema@.agentmem__norm(a) <> @extschema@.agentmem__norm(e.name)
                             ORDER BY a),
            kind = CASE WHEN kind IS NOT NULL AND e.kind = 'entity' THEN kind ELSE e.kind END,
            metadata = e.metadata || COALESCE(metadata, '{}')
-     WHERE e.id = eid
-       AND (aliases IS NOT NULL OR metadata IS NOT NULL OR (kind IS NOT NULL AND e.kind = 'entity'));
+     WHERE e.id = eid AND e.tenant_id IS NOT DISTINCT FROM tenant_id
+       AND (aliases IS NOT NULL OR metadata IS NOT NULL OR (kind IS NOT NULL AND e.kind = 'entity')
+            OR NOT (e.names_norm @> ARRAY[norm]));
     RETURN eid;
 END;
 $$;
 
 COMMENT ON FUNCTION @extschema@.agentmem_entity(text, text, text, text[], jsonb) IS
-'Resolve an entity by name or alias (tenant first, then global); create it when missing; merge aliases/metadata';
+'Resolve an entity by name or alias within the tenant (a global match gets a tenant overlay entity; global entities are never modified from a tenant); create it when missing; merge aliases/metadata';
 
--- Link two entities (created on demand).  Re-linking an existing current
--- relation with a different weight/metadata closes the old version.
+-- Link two entities (created on demand, in the tenant: see
+-- agentmem_entity()).  The relation name is trimmed.  Re-linking an
+-- existing current relation with a different weight/metadata closes the
+-- old version.
 CREATE FUNCTION @extschema@.agentmem_link(
     src        text,
     relation   text,
@@ -336,15 +400,16 @@ DECLARE
     b   bigint;
     cur @extschema@.agentmem_entity_relations;
     rid bigint;
+    rel text := pg_catalog.btrim(relation);
     vf  timestamptz := COALESCE(valid_from, pg_catalog.now());
 BEGIN
-    IF relation IS NULL OR pg_catalog.btrim(relation) = '' THEN
+    IF rel IS NULL OR rel = '' THEN
         RAISE EXCEPTION 'relation must not be empty';
     END IF;
     a := @extschema@.agentmem_entity(src, src_kind, tenant_id);
     b := @extschema@.agentmem_entity(dst, dst_kind, tenant_id);
     SELECT * INTO cur FROM @extschema@.agentmem_entity_relations r
-     WHERE r.src_id = a AND r.dst_id = b AND r.relation = relation AND r.valid_to IS NULL
+     WHERE r.src_id = a AND r.dst_id = b AND r.relation = rel AND r.valid_to IS NULL
      FOR UPDATE;
     IF FOUND THEN
         IF cur.weight = COALESCE(weight, 1) AND cur.metadata = COALESCE(metadata, cur.metadata) THEN
@@ -355,7 +420,7 @@ BEGIN
     END IF;
     INSERT INTO @extschema@.agentmem_entity_relations AS r
            (src_id, dst_id, relation, weight, metadata, source, valid_from)
-    VALUES (a, b, pg_catalog.btrim(relation), COALESCE(weight, 1),
+    VALUES (a, b, rel, COALESCE(weight, 1),
             COALESCE(metadata, cur.metadata, '{}'), COALESCE(source, '{}'),
             GREATEST(vf, COALESCE(cur.valid_from, vf)))
     RETURNING r.id INTO rid;
@@ -367,7 +432,8 @@ COMMENT ON FUNCTION @extschema@.agentmem_link(text, text, text, real, text, json
 'Relate two entities (src -relation-> dst) with a weight; versions are kept in time';
 
 -- Close the current relation(s) src -relation-> dst (all relations if
--- relation is NULL).  Returns the number of relations closed.
+-- relation is NULL) between entities of the tenant (global entities for
+-- tenant_id NULL).  Returns the number of relations closed.
 CREATE FUNCTION @extschema@.agentmem_unlink(
     src       text,
     relation  text,
@@ -378,17 +444,18 @@ LANGUAGE plpgsql
 AS $$
 #variable_conflict use_variable
 DECLARE
-    n bigint;
+    n   bigint;
+    rel text := pg_catalog.btrim(relation);
 BEGIN
     UPDATE @extschema@.agentmem_entity_relations r
        SET valid_to = GREATEST(pg_catalog.now(), r.valid_from)
       FROM @extschema@.agentmem_entities s, @extschema@.agentmem_entities d
      WHERE r.src_id = s.id AND r.dst_id = d.id AND r.valid_to IS NULL
-       AND (relation IS NULL OR r.relation = relation)
+       AND (rel IS NULL OR r.relation = rel)
        AND s.names_norm @> ARRAY[@extschema@.agentmem__norm(src)]
        AND d.names_norm @> ARRAY[@extschema@.agentmem__norm(dst)]
-       AND (s.tenant_id = tenant_id OR s.tenant_id IS NULL)
-       AND (d.tenant_id = tenant_id OR d.tenant_id IS NULL);
+       AND s.tenant_id IS NOT DISTINCT FROM tenant_id
+       AND d.tenant_id IS NOT DISTINCT FROM tenant_id;
     GET DIAGNOSTICS n = ROW_COUNT;
     RETURN n;
 END;
@@ -522,14 +589,28 @@ BEGIN
         END;
         IF mid IS NULL THEN
             mid := m.id;
-            PERFORM @extschema@.agentmem__link_entities(mid, t,
-                CASE WHEN entities IS NULL AND old.id IS NOT NULL
-                     THEN (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
-                                      'name', e.name, 'role', me.role))
-                             FROM @extschema@.agentmem_memory_entities me
-                             JOIN @extschema@.agentmem_entities e ON e.id = me.entity_id
-                            WHERE me.memory_id = old.id)
-                     ELSE entities END);
+            IF entities IS NULL AND old.id IS NOT NULL THEN
+                -- a new version keeps the entity links of the old one, by
+                -- id (re-resolving names could pick a different entity:
+                -- another one answering to the name, or one renamed);
+                -- entities of another tenant (the version moved to another
+                -- scope) are resolved by name in the new tenant instead
+                INSERT INTO @extschema@.agentmem_memory_entities (memory_id, entity_id, role)
+                SELECT mid, me.entity_id, me.role
+                  FROM @extschema@.agentmem_memory_entities me
+                  JOIN @extschema@.agentmem_entities e ON e.id = me.entity_id
+                 WHERE me.memory_id = old.id
+                   AND (e.tenant_id IS NOT DISTINCT FROM t OR e.tenant_id IS NULL)
+                ON CONFLICT DO NOTHING;
+                PERFORM @extschema@.agentmem__link_entities(mid, t,
+                    (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object('name', e.name, 'role', me.role))
+                       FROM @extschema@.agentmem_memory_entities me
+                       JOIN @extschema@.agentmem_entities e ON e.id = me.entity_id
+                      WHERE me.memory_id = old.id
+                        AND e.tenant_id IS DISTINCT FROM t AND e.tenant_id IS NOT NULL));
+            ELSE
+                PERFORM @extschema@.agentmem__link_entities(mid, t, entities);
+            END IF;
             IF old.id IS NOT NULL THEN
                 UPDATE @extschema@.agentmem_memories x
                    SET valid_to = GREATEST(vf, x.valid_from), superseded_by = mid
@@ -742,6 +823,11 @@ DECLARE
     qvec      vector := query_embedding;
     tq        tsquery;
     seeds     bigint[];
+    best_ids  bigint[] := '{}';   -- graph walk: best strength per entity
+    best_s    float8[] := '{}';
+    fr_ids    bigint[];           -- graph walk: entities improved in the last hop
+    fr_s      float8[];
+    ent_all   boolean;
     exact     boolean := false;
     kinds     text[];
     meta      jsonb;
@@ -782,6 +868,9 @@ BEGIN
     half_life := GREATEST((w ->> 'half_life_hours')::float8, 1e-6);
     hops := LEAST((w ->> 'graph_hops')::int, 10);
     decay := (w ->> 'graph_decay')::float8;
+    IF decay > 1 THEN
+        RAISE EXCEPTION 'weight "graph_decay" must be between 0 and 1';
+    END IF;
     pool := COALESCE((w ->> 'pool')::int, GREATEST(5 * kk, 50));
 
     -- filters
@@ -825,14 +914,69 @@ BEGIN
                 pg_catalog.plainto_tsquery('pg_catalog.english'::regconfig, query)::text, '&', '|')::tsquery;
         END IF;
     END IF;
+    -- Graph proximity.  Entities visible to the recall: the tenant's and
+    -- the global ones (every entity for tenant_id NULL with inherited
+    -- scope, global ones only for tenant_id NULL with exact scope).  A
+    -- tenant overlay and the global entity it refers to (global_id) are
+    -- one node, identified by the global id.  The walk is a breadth-first
+    -- relaxation that keeps only the best strength per node: after hop h,
+    -- best_s holds for every node the maximum over relation paths of at
+    -- most h hops of decay^hops * prod(min(weight, 1)); only nodes whose
+    -- strength improved are expanded in the next hop.  Every factor is at
+    -- most 1, so cycles never help and this equals the best simple path.
+    ent_all := tenant_id IS NULL AND NOT exact;
     IF w_graph > 0 AND (query IS NOT NULL OR f ? 'entities') THEN
-        SELECT pg_catalog.array_agg(e.id ORDER BY e.id) INTO seeds
+        SELECT pg_catalog.array_agg(DISTINCT COALESCE(e.global_id, e.id)) INTO seeds
           FROM @extschema@.agentmem_entities e
-         WHERE (e.tenant_id = tenant_id OR e.tenant_id IS NULL OR tenant_id IS NULL)
+         WHERE (ent_all OR e.tenant_id IS NOT DISTINCT FROM tenant_id OR e.tenant_id IS NULL)
            AND e.names_norm && (@extschema@.agentmem__ngrams(query)
                                 || ARRAY(SELECT @extschema@.agentmem__norm(x)
                                            FROM pg_catalog.jsonb_array_elements_text(
                                                     COALESCE(f -> 'entities', '[]')) x));
+        best_ids := COALESCE(seeds, '{}');
+        best_s := pg_catalog.array_fill(1.0::float8, ARRAY[pg_catalog.cardinality(best_ids)]);
+        fr_ids := best_ids;
+        fr_s := best_s;
+        FOR hop IN 1 .. hops LOOP
+            EXIT WHEN pg_catalog.cardinality(fr_ids) = 0 OR decay <= 0;
+            WITH fr AS (
+                SELECT x.eid, x.s FROM ROWS FROM (pg_catalog.unnest(fr_ids), pg_catalog.unnest(fr_s)) AS x(eid, s)
+            ),
+            fm AS (     -- frontier nodes and the visible overlays of them
+                SELECT fr.eid, fr.s FROM fr
+                UNION ALL
+                SELECT o.id, fr.s
+                  FROM fr JOIN @extschema@.agentmem_entities o ON o.global_id = fr.eid
+                 WHERE ent_all OR o.tenant_id IS NOT DISTINCT FROM tenant_id
+            ),
+            st AS (     -- one hop over relations valid at as_of, both directions
+                SELECT er.dst_id AS nb, fm.s * decay * LEAST(er.weight, 1)::float8 AS s
+                  FROM fm JOIN @extschema@.agentmem_entity_relations er ON er.src_id = fm.eid
+                 WHERE er.valid_from <= t_as_of AND (er.valid_to IS NULL OR er.valid_to > t_as_of)
+                UNION ALL
+                SELECT er.src_id, fm.s * decay * LEAST(er.weight, 1)::float8
+                  FROM fm JOIN @extschema@.agentmem_entity_relations er ON er.dst_id = fm.eid
+                 WHERE er.valid_from <= t_as_of AND (er.valid_to IS NULL OR er.valid_to > t_as_of)
+            ),
+            cd AS (
+                SELECT COALESCE(n.global_id, n.id) AS eid, max(st.s) AS s
+                  FROM st JOIN @extschema@.agentmem_entities n ON n.id = st.nb
+                 WHERE st.s > 0
+                   AND (ent_all OR n.tenant_id IS NOT DISTINCT FROM tenant_id OR n.tenant_id IS NULL)
+                 GROUP BY 1
+            )
+            SELECT COALESCE(pg_catalog.array_agg(cd.eid), '{}'), COALESCE(pg_catalog.array_agg(cd.s), '{}')
+              INTO fr_ids, fr_s
+              FROM cd LEFT JOIN ROWS FROM (pg_catalog.unnest(best_ids), pg_catalog.unnest(best_s)) AS b(eid, s) ON b.eid = cd.eid
+             WHERE b.eid IS NULL OR cd.s > b.s;
+            SELECT pg_catalog.array_agg(u.eid), pg_catalog.array_agg(u.s)
+              INTO best_ids, best_s
+              FROM (SELECT x.eid, max(x.s) AS s
+                      FROM (SELECT * FROM ROWS FROM (pg_catalog.unnest(best_ids), pg_catalog.unnest(best_s))
+                            UNION ALL
+                            SELECT * FROM ROWS FROM (pg_catalog.unnest(fr_ids), pg_catalog.unnest(fr_s))) AS x(eid, s)
+                     GROUP BY x.eid) u;
+        END LOOP;
     END IF;
     -- with an active query signal only memories it retrieves are ranked;
     -- otherwise every visible memory is (by recency and importance)
@@ -840,15 +984,22 @@ BEGIN
               OR (w_graph > 0 AND (query IS NOT NULL OR f ? 'entities'));
 
     FOR r IN
-        WITH RECURSIVE
+        WITH
         vis AS NOT MATERIALIZED (
             SELECT m.id, m.embedding, m.tsv, m.valid_from, m.importance
               FROM @extschema@.agentmem_memories m
              WHERE m.valid_from <= t_as_of AND (m.valid_to IS NULL OR m.valid_to > t_as_of)
-               AND (tenant_id IS NULL OR m.tenant_id = tenant_id OR (NOT exact AND m.tenant_id IS NULL))
-               AND (user_id IS NULL OR m.user_id = user_id OR (NOT exact AND m.user_id IS NULL))
-               AND (agent_id IS NULL OR m.agent_id = agent_id OR (NOT exact AND m.agent_id IS NULL))
-               AND (session_id IS NULL OR m.session_id = session_id OR (NOT exact AND m.session_id IS NULL))
+               -- inherit: a NULL argument matches every value, a memory with
+               -- a NULL level is shared with the whole broader level;
+               -- exact: every level must match exactly, NULL only NULL
+               AND (CASE WHEN exact THEN m.tenant_id IS NOT DISTINCT FROM tenant_id
+                         ELSE tenant_id IS NULL OR m.tenant_id = tenant_id OR m.tenant_id IS NULL END)
+               AND (CASE WHEN exact THEN m.user_id IS NOT DISTINCT FROM user_id
+                         ELSE user_id IS NULL OR m.user_id = user_id OR m.user_id IS NULL END)
+               AND (CASE WHEN exact THEN m.agent_id IS NOT DISTINCT FROM agent_id
+                         ELSE agent_id IS NULL OR m.agent_id = agent_id OR m.agent_id IS NULL END)
+               AND (CASE WHEN exact THEN m.session_id IS NOT DISTINCT FROM session_id
+                         ELSE session_id IS NULL OR m.session_id = session_id OR m.session_id IS NULL END)
                AND (kinds IS NULL OR m.kind = ANY (kinds))
                AND (meta IS NULL OR m.metadata @> meta)
                AND (t_from IS NULL OR m.valid_from >= t_from)
@@ -872,33 +1023,23 @@ BEGIN
                      ORDER BY 2 DESC, 1
                      LIMIT pool) x
         ),
-        rel AS (
-            SELECT er.src_id AS a, er.dst_id AS b, er.weight
-              FROM @extschema@.agentmem_entity_relations er
-             WHERE er.valid_from <= t_as_of AND (er.valid_to IS NULL OR er.valid_to > t_as_of)
-            UNION ALL
-            SELECT er.dst_id, er.src_id, er.weight
-              FROM @extschema@.agentmem_entity_relations er
-             WHERE er.valid_from <= t_as_of AND (er.valid_to IS NULL OR er.valid_to > t_as_of)
-        ),
-        walk(entity_id, hop, strength, path) AS (
-            SELECT s.id, 0, 1.0::float8, ARRAY[s.id]
-              FROM pg_catalog.unnest(seeds) AS s(id)
-            UNION ALL
-            SELECT rel.b, wk.hop + 1, wk.strength * decay * LEAST(rel.weight, 1)::float8, wk.path || rel.b
-              FROM walk wk JOIN rel ON rel.a = wk.entity_id
-             WHERE wk.hop < hops AND rel.b <> ALL (wk.path)
-        ),
         prox AS (
-            SELECT wk.entity_id, max(wk.strength) AS s FROM walk wk GROUP BY wk.entity_id
+            SELECT b.eid, b.s FROM ROWS FROM (pg_catalog.unnest(best_ids), pg_catalog.unnest(best_s)) AS b(eid, s) WHERE b.s > 0
+        ),
+        pe AS (         -- graph nodes with the entities (overlays) they stand for
+            SELECT p.eid AS node, p.eid AS entity_id, p.s FROM prox p
+            UNION
+            SELECT p.eid, o.id, p.s
+              FROM prox p JOIN @extschema@.agentmem_entities o ON o.global_id = p.eid
         ),
         gr AS (
             SELECT x.id, x.s, pg_catalog.row_number() OVER (ORDER BY x.s DESC, x.id) AS rk
-              FROM (SELECT me.memory_id AS id, sum(p.s)::float8 AS s
-                      FROM prox p
-                      JOIN @extschema@.agentmem_memory_entities me ON me.entity_id = p.entity_id
-                     WHERE me.memory_id IN (SELECT v.id FROM vis v) AND p.s > 0
-                     GROUP BY me.memory_id
+              FROM (SELECT mn.memory_id AS id, sum(mn.s)::float8 AS s
+                      FROM (SELECT DISTINCT me.memory_id, pe.node, pe.s
+                              FROM pe
+                              JOIN @extschema@.agentmem_memory_entities me ON me.entity_id = pe.entity_id
+                             WHERE me.memory_id IN (SELECT v.id FROM vis v)) mn
+                     GROUP BY mn.memory_id
                      ORDER BY 2 DESC, 1
                      LIMIT pool) x
         ),

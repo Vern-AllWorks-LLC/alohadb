@@ -63,11 +63,20 @@ SELECT agentmem_entity('a smith', tenant_id => 'acme') = :alice2 AS alias_match;
  t
 (1 row)
 
--- global entities are visible to every tenant
+-- global entities are visible to every tenant, through a tenant overlay
+-- entity that refers to the global one (the global row is never modified)
 SELECT agentmem_entity('Earth', 'planet') AS earth \gset
-SELECT agentmem_entity('earth', tenant_id => 'acme') = :earth AS global_visible;
- global_visible 
-----------------
+SELECT agentmem_entity('earth', tenant_id => 'acme') AS acme_earth \gset
+SELECT tenant_id, name, kind, global_id = :earth AS overlays_global
+  FROM agentmem_entities WHERE id = :acme_earth;
+ tenant_id | name  |  kind  | overlays_global 
+-----------+-------+--------+-----------------
+ acme      | Earth | planet | t
+(1 row)
+
+SELECT agentmem_entity('EARTH', tenant_id => 'acme') = :acme_earth AS stable;
+ stable 
+--------
  t
 (1 row)
 
@@ -188,7 +197,7 @@ SELECT (SELECT string_agg(content, ', ') FROM agentmem_recall(tenant_id => 'acme
 
 -- superseding a non-current version is an error
 SELECT agentmem_update(:v1, 'The launch is cancelled');
-ERROR:  memory 9 is not current (it was superseded by memory 11)
+ERROR:  memory 10 is not current (it was superseded by memory 12)
 HINT:  Supersede the current version (see agentmem_history()).
 CONTEXT:  PL/pgSQL function agentmem_remember(text,text,text,text,text,text,jsonb,jsonb,vector,real,bigint,jsonb,timestamp with time zone) line 28 at RAISE
 PL/pgSQL function agentmem_update(bigint,text,jsonb,vector,real,text,jsonb,jsonb) line 10 at RETURN

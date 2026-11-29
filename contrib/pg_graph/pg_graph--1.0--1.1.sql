@@ -13,18 +13,94 @@
 -- SQL references them schema-qualified.
 -- ================================================================
 
--- Ordering comparisons: values of different types are incomparable (null).
+-- Three-way comparison with Cypher comparability rules: numbers with
+-- numbers, strings with strings, booleans with booleans (false < true) and
+-- lists with lists; anything else (maps, nodes, relationships, mixed
+-- types, null) is incomparable and yields null.  Lists compare
+-- lexicographically element by element, a missing element sorting first
+-- ([1] < [1, 0], [2] > [1, 5]); a pair of elements that is incomparable
+-- (including null) before the first difference makes the lists
+-- incomparable ([1, 2] < [1, null] is null).
+CREATE FUNCTION @extschema@._graph_cypher_cmp(a jsonb, b jsonb)
+RETURNS integer LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
+AS $$
+DECLARE
+    ta text := pg_catalog.jsonb_typeof(a);
+    tb text := pg_catalog.jsonb_typeof(b);
+    na integer;
+    nb integer;
+    c  integer;
+BEGIN
+    IF ta IS NULL OR tb IS NULL OR ta <> tb THEN
+        RETURN NULL;
+    ELSIF ta IN ('number', 'string', 'boolean') THEN
+        RETURN CASE WHEN a < b THEN -1 WHEN a > b THEN 1 ELSE 0 END;
+    ELSIF ta <> 'array' THEN
+        RETURN NULL;
+    END IF;
+    na := pg_catalog.jsonb_array_length(a);
+    nb := pg_catalog.jsonb_array_length(b);
+    FOR i IN 0 .. LEAST(na, nb) - 1 LOOP
+        c := @extschema@._graph_cypher_cmp(a -> i, b -> i);
+        IF c IS NULL OR c <> 0 THEN
+            RETURN c;
+        END IF;
+    END LOOP;
+    RETURN pg_catalog.sign(na - nb)::integer;
+END;
+$$;
+
+-- Ordering comparisons (null when incomparable, see _graph_cypher_cmp).
 CREATE FUNCTION @extschema@._graph_cypher_lt(a jsonb, b jsonb)
 RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE
 AS $$ SELECT CASE WHEN pg_catalog.jsonb_typeof(a) = pg_catalog.jsonb_typeof(b)
-                       AND pg_catalog.jsonb_typeof(a) IN ('number', 'string', 'boolean', 'array')
-                  THEN a < b END $$;
+                       AND pg_catalog.jsonb_typeof(a) IN ('number', 'string', 'boolean')
+                  THEN a < b
+                  WHEN pg_catalog.jsonb_typeof(a) = 'array' AND pg_catalog.jsonb_typeof(b) = 'array'
+                  THEN @extschema@._graph_cypher_cmp(a, b) < 0 END $$;
 
 CREATE FUNCTION @extschema@._graph_cypher_le(a jsonb, b jsonb)
 RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE
 AS $$ SELECT CASE WHEN pg_catalog.jsonb_typeof(a) = pg_catalog.jsonb_typeof(b)
-                       AND pg_catalog.jsonb_typeof(a) IN ('number', 'string', 'boolean', 'array')
-                  THEN a <= b END $$;
+                       AND pg_catalog.jsonb_typeof(a) IN ('number', 'string', 'boolean')
+                  THEN a <= b
+                  WHEN pg_catalog.jsonb_typeof(a) = 'array' AND pg_catalog.jsonb_typeof(b) = 'array'
+                  THEN @extschema@._graph_cypher_cmp(a, b) <= 0 END $$;
+
+-- Sort key for ORDER BY, min() and max(): a jsonb value whose native jsonb
+-- ordering is Cypher's global sort order.  Every key is a two-element
+-- array [type rank, payload] (map 0, node 1, relationship 2, list 3,
+-- string 5, boolean 6, number 7, null element 9), so the rank decides
+-- between types and the payload within one type.  A list's payload is a
+-- cons chain [key(e1), [key(e2), ... []]] so that lists compare
+-- element by element with a shorter prefix first (plain jsonb arrays
+-- compare by length first).  Cypher null stays SQL NULL (sorted last).
+CREATE FUNCTION @extschema@._graph_cypher_sortkey_list(x jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
+AS $$
+DECLARE
+    k jsonb := '[]';
+BEGIN
+    FOR i IN REVERSE pg_catalog.jsonb_array_length(x) - 1 .. 0 LOOP
+        k := pg_catalog.jsonb_build_array(
+                 COALESCE(@extschema@._graph_cypher_sortkey(x -> i), '[9, null]'::jsonb), k);
+    END LOOP;
+    RETURN k;
+END;
+$$;
+
+CREATE FUNCTION @extschema@._graph_cypher_sortkey(x jsonb)
+RETURNS jsonb LANGUAGE sql IMMUTABLE PARALLEL SAFE
+AS $$ SELECT CASE pg_catalog.jsonb_typeof(x)
+                  WHEN 'number' THEN pg_catalog.jsonb_build_array(7, x)
+                  WHEN 'string' THEN pg_catalog.jsonb_build_array(5, x)
+                  WHEN 'boolean' THEN pg_catalog.jsonb_build_array(6, x)
+                  WHEN 'array' THEN pg_catalog.jsonb_build_array(3, @extschema@._graph_cypher_sortkey_list(x))
+                  WHEN 'object' THEN pg_catalog.jsonb_build_array(
+                      CASE WHEN x ? 'id' AND x ? 'properties' AND x ? 'label' THEN 1
+                           WHEN x ? 'id' AND x ? 'properties' AND x ? 'type' THEN 2
+                           ELSE 0 END, x)
+                  WHEN 'null' THEN '[9, null]'::jsonb END $$;
 
 -- Arithmetic.  Integers stay integers (integer division truncates);
 -- + also concatenates strings and lists.

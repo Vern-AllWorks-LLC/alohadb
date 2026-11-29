@@ -15,6 +15,8 @@ tests += {
       'agentmem',
       'agentmem_recall',
       'agentmem_integration',
+      'agentmem_tenancy',
+      'agentmem_graph_walk',
     ],
   },
 }
