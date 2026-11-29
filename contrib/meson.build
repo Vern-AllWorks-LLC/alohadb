@@ -50,6 +50,7 @@ if host_system != 'windows'
 endif
 subdir('pg_cache')
 subdir('pg_kv')
+subdir('pg_agenttrace')
 subdir('pg_cdc_arrow')
 subdir('pg_chart')
 subdir('pg_columnar')

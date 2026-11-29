@@ -44,6 +44,7 @@ SUBDIRS = \
 		pg_tsfunc \
 		pg_cache \
 		pg_kv \
+		pg_agenttrace \
 		pageinspect	\
 		passwordcheck	\
 		pg_buffercache	\

@@ -49,6 +49,62 @@ SELECT embedding_promote('docs', 'minilm@v2');
 
 **Use case:** Run RAG retrieval and model upgrades without a separate pipeline: change a row and its embedding is refreshed; roll out a new model version next to the old one, then switch over.
 
+### `pg_agenttrace` — AI agent traces (OpenTelemetry)
+
+A trace store for AI agents. Spans arrive as OTLP/JSON (from any OpenTelemetry SDK through the `pg_restapi` receiver, or by calling `agenttrace_ingest_otlp(jsonb)` from your own code) and land in `agenttrace.agenttrace_spans`, a table RANGE-partitioned by UTC day. Trace ids are stored as `uuid` and span ids as `bigint`, both lossless (`agenttrace_trace_id()/agenttrace_trace_hex()` and `agenttrace_span_id()/agenttrace_span_hex()` convert to and from the OTLP hex form). The OpenTelemetry GenAI semantic conventions are pulled out into columns: operation, provider (`gen_ai.provider.name`, falling back to `gen_ai.system`), request/response model, input/output/cache-read tokens, tool name and call id, conversation id (`gen_ai.conversation.id` or `session.id`), agent name/id and error type. Everything else is kept as plain `jsonb` (attributes, resource, events, links, flattened from OTLP `AnyValue`s), lz4-compressed when the server supports it. Ingest is set-based (about 5,000 spans in 0.7 s on a 2-core server) and idempotent: a re-sent batch adds nothing.
+
+Analysis is plain SQL: `agenttrace_tree(trace_id)` returns the span tree with depth, path, offsets and self time (span time not covered by its children); the `agenttrace_traces` view has one row per trace (root span, services, duration, span and error counts, tokens, estimated cost, models); `agenttrace_rollup(bucket, from, to)` gives per-bucket counts, error rate, p50/p95/p99 latency, tokens and cost per service, operation, model and tool. Costs come from `agenttrace_model_pricing`, which ships empty: add your own prices per 1M tokens, keyed by a `LIKE` pattern on the model name.
+
+```sql
+CREATE EXTENSION pg_agenttrace;                    -- creates schema agenttrace
+SET search_path = agenttrace, public;
+SELECT agenttrace_ingest_otlp(pg_read_file('/tmp/export.json')::jsonb);  -- or via HTTP, below
+INSERT INTO agenttrace_model_pricing (model_pattern, input_per_mtok, output_per_mtok, cache_read_per_mtok)
+VALUES ('my-model%', 1.00, 4.00, 0.10);            -- your prices, per 1M tokens
+SELECT trace_id, root_name, duration_ms, span_count, has_error, total_tokens, est_cost, models
+  FROM agenttrace_traces_between(now() - interval '1 hour', now()) ORDER BY est_cost DESC NULLS LAST;
+SELECT depth, name, duration_ms, self_time_ms FROM agenttrace_tree('5b8efff798038103d269b633813fc60c');
+SELECT * FROM agenttrace_rollup('5 minutes', now() - interval '1 day', now());
+SELECT agenttrace_ingest_span('5b8efff798038103d269b633813fc60c', '00f067aa0ba902b7', 'chat my-model',
+         now(), now() + interval '2 s', attributes => '{"gen_ai.usage.input_tokens": 812}');
+```
+
+**Receiving traces over HTTP.** With `pg_restapi` preloaded, `POST /v1/traces` accepts OTLP/HTTP with JSON bodies (gzip too) and calls the ingest function in its own transaction as `pg_restapi.default_role`. In `postgresql.conf`:
+
+```
+shared_preload_libraries = 'pg_restapi'
+pg_restapi.database = 'appdb'                  # where pg_agenttrace is installed
+pg_restapi.port = 4318                         # the usual OTLP/HTTP port
+pg_restapi.otlp_traces_function = 'agenttrace.agenttrace_ingest_otlp'
+pg_restapi.otlp_token = 'long-random-secret'   # requires Authorization: Bearer <token>
+pg_restapi.default_role = 'trace_writer'
+pg_restapi.max_body_size = '16MB'
+```
+
+Then point the agent framework's OpenTelemetry exporter at it (protobuf is not supported, so the protocol must be `http/json`):
+
+```
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://db-host:4318/v1/traces
+OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20long-random-secret
+OTEL_SERVICE_NAME=my-agent
+```
+
+(`%20` is how the OTel spec encodes the space in that header value; most SDKs also accept a literal space.)
+
+**Roles.** Nothing is granted to `PUBLIC`. `agenttrace_grant_writer(role)` allows ingest only (the ingest functions are `SECURITY DEFINER`, so writers never touch the table directly); `agenttrace_grant_reader(role)` allows querying spans, traces, pricing and the analysis functions.
+
+```sql
+CREATE ROLE trace_writer;  SELECT agenttrace.agenttrace_grant_writer('trace_writer');
+CREATE ROLE trace_reader;  SELECT agenttrace.agenttrace_grant_reader('trace_reader');
+```
+
+**Partitions and retention.** Ingest creates a missing day's partition on demand (`agenttrace_spans_pYYYYMMDD`; there is no DEFAULT partition, and `SET agenttrace.auto_partition = off` turns the on-demand creation off). Pre-create days and drop old ones on a schedule, e.g. with `pg_cronjobs`: `agenttrace_ensure_partitions(current_date, current_date + 7)` and `agenttrace_drop_partitions('30 days')`; `agenttrace_partitions` lists ranges and sizes. To let `pg_tsmanage` manage them instead, run `SELECT pg_tsmanage_manage('agenttrace.agenttrace_spans', 'start_time', '1 day', '30 days')`: it uses the same names and UTC day boundaries, and ingest skips days it already covers. With `pg_dump`/`pg_restore`, the restore reports harmless "multiple primary keys" / "already exists" errors for the partition indexes (the parent table belongs to the extension, so attaching a partition already builds them); the data and indexes are restored correctly.
+
+**Graph and cold storage (optional).** If `pg_graph` is installed, `agenttrace_register_graph('traces')` registers spans as vertices (label `span`) and parent-to-child links as edges (label `parent_of`) in side tables `agenttrace_span_vertices` / `agenttrace_span_edges`, which ingest then keeps up to date; map spans to vertex ids through `agenttrace_span_vertices`. If `pg_parquetio` is installed, `agenttrace_export_partition('agenttrace.agenttrace_spans_p20261128', '/tmp/spans_20261128.parquet')` writes a day to Parquet (the directory must be in `pg_parquetio.allowed_paths`); upload it with `pg_objectstore`, e.g. `objectstore_put('s3://bucket/spans/20261128.parquet', pg_read_binary_file('/tmp/spans_20261128.parquet'), 'prod')`, before dropping the partition.
+
+**Use case:** Keep every agent run (LLM calls, tool calls, sub-agents, errors) in the database next to your application data, then answer "which conversations are slow or expensive, and why" with SQL.
+
 ### `pg_gpu` — GPU-offloaded vector ops
 
 GPU-offloaded vector operations: batch distance, top-K, and matrix multiply for high-throughput embedding workloads.
@@ -414,15 +470,16 @@ SELECT graphql_schema();
 
 ### `pg_restapi` — Auto-generated REST API
 
-Auto-generated REST API served by a background-worker HTTP server, also callable from SQL.
+Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Note that the table API applies the role named in an `X-PG-Role` request header, so bind it to a trusted network.
 
 ```sql
 CREATE EXTENSION pg_restapi;
 SELECT pg_restapi_handle('GET', '/api/users');
 SELECT * FROM pg_restapi_endpoints();
+SELECT * FROM pg_restapi_status();
 ```
 
-**Use case:** Stand up a CRUD REST API over your schema with no application server.
+**Use case:** Stand up a CRUD REST API over your schema with no application server, or an OTLP endpoint that writes agent traces straight into the database.
 
 ### `pg_http` — HTTP client
 

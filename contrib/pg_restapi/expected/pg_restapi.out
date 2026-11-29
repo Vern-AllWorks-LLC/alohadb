@@ -1,0 +1,44 @@
+-- pg_restapi: settings and the SQL entry point (the HTTP server itself is
+-- exercised by test_otlp_http.sh against a server with pg_restapi preloaded)
+CREATE EXTENSION pg_restapi;
+SELECT * FROM pg_restapi_status();
+       setting        |  value   
+----------------------+----------
+ port                 | 8432
+ database             | postgres
+ schema               | public
+ default_role         | 
+ listen_address       | *
+ max_body_size        | 16384kB
+ otlp_traces_function | 
+ otlp_token           | 
+(8 rows)
+
+CREATE TABLE restapi_items (id int PRIMARY KEY, label text);
+INSERT INTO restapi_items VALUES (1, 'one'), (2, 'two');
+SELECT pg_restapi_handle('GET', '/api/restapi_items/2');
+   pg_restapi_handle    
+------------------------
+ {"id":2,"label":"two"}
+(1 row)
+
+SELECT pg_restapi_handle('GET', '/api/restapi_items/3');
+     pg_restapi_handle      
+----------------------------
+ {"error": "row not found"}
+(1 row)
+
+SELECT pg_restapi_handle('GET', '/api/no_such_table');
+      pg_restapi_handle       
+------------------------------
+ {"error": "table not found"}
+(1 row)
+
+SELECT pg_restapi_handle('GET', '/v1/traces');
+            pg_restapi_handle            
+-----------------------------------------
+ {"error": "path must start with /api/"}
+(1 row)
+
+DROP TABLE restapi_items;
+DROP EXTENSION pg_restapi;
