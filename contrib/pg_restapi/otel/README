@@ -1,0 +1,15 @@
+End-to-end checks of the OTLP receiver with the real OpenTelemetry Python SDK
+(run manually; not part of installcheck).
+
+  python3 -m venv venv && venv/bin/pip install opentelemetry-sdk opentelemetry-distro \
+      opentelemetry-exporter-otlp-json-http opentelemetry-exporter-otlp-proto-http
+  export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:<port>/v1/traces
+  export OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>
+
+  venv/bin/python otel_e2e.py json run1     # GenAI spans incl. an error; expect EXPORT SUCCESS,...
+  OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip venv/bin/python otel_e2e.py json run2
+  venv/bin/python otel_e2e.py proto run3    # protobuf: expect HTTP 415, EXPORT FAILURE
+  OTEL_BSP_MAX_QUEUE_SIZE=20000 OTEL_SERVICE_NAME=batch-app OTEL_TRACES_EXPORTER=otlp_json_http \
+      OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none \
+      venv/bin/opentelemetry-instrument venv/bin/python batch_app.py 5000
+      # expect 15000 spans / 5000 traces / sum(input_tokens)=514995 for service batch-app

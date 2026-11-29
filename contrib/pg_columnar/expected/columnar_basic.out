@@ -1,0 +1,310 @@
+--
+-- pg_columnar: basics, MVCC, savepoints, many stripes, projection
+--
+CREATE EXTENSION pg_columnar;
+SET pg_columnar.stripe_row_limit = 1000;
+SET pg_columnar.chunk_group_row_limit = 100;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE t (a int, b text, c float8) USING columnar;
+SELECT amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+WHERE c.oid = 't'::regclass;
+  amname  
+----------
+ columnar
+(1 row)
+
+-- empty table
+SELECT count(*) FROM t;
+ count 
+-------
+     0
+(1 row)
+
+SELECT * FROM pg_columnar_info('t');
+ stripes | chunk_groups | total_rows | deleted_rows | live_rows | data_bytes | raw_bytes | compression_ratio | relation_bytes 
+---------+--------------+------------+--------------+-----------+------------+-----------+-------------------+----------------
+       0 |            0 |          0 |            0 |         0 |          0 |         0 |                   |              0
+(1 row)
+
+INSERT INTO t SELECT g, 'v' || g, g * 1.5 FROM generate_series(1, 2500) g;
+SELECT count(*), sum(a), min(b), max(c) FROM t;
+ count |   sum   | min | max  
+-------+---------+-----+------
+  2500 | 3126250 | v1  | 3750
+(1 row)
+
+SELECT stripe_num, first_row_number, row_count, deleted_rows, chunk_group_count
+FROM pg_columnar_stripes('t') ORDER BY stripe_num;
+ stripe_num | first_row_number | row_count | deleted_rows | chunk_group_count 
+------------+------------------+-----------+--------------+-------------------
+          1 |                1 |      1000 |            0 |                10
+          2 |             1001 |      1000 |            0 |                10
+          3 |             2001 |       500 |            0 |                 5
+(3 rows)
+
+-- rows of an aborted transaction are invisible
+BEGIN;
+INSERT INTO t VALUES (-1, 'aborted', 0);
+SELECT count(*) FROM t WHERE a = -1;
+ count 
+-------
+     1
+(1 row)
+
+ROLLBACK;
+SELECT count(*) FROM t WHERE a = -1;
+ count 
+-------
+     0
+(1 row)
+
+-- read-your-own-writes and savepoints
+BEGIN;
+INSERT INTO t VALUES (-2, 'kept', 0);
+SAVEPOINT s1;
+INSERT INTO t VALUES (-3, 'rolled back', 0);
+SELECT a, b FROM t WHERE a < 0 ORDER BY a;
+ a  |      b      
+----+-------------
+ -3 | rolled back
+ -2 | kept
+(2 rows)
+
+ROLLBACK TO SAVEPOINT s1;
+SELECT a, b FROM t WHERE a < 0 ORDER BY a;
+ a  |  b   
+----+------
+ -2 | kept
+(1 row)
+
+SAVEPOINT s2;
+INSERT INTO t VALUES (-4, 'released', 0);
+RELEASE SAVEPOINT s2;
+COMMIT;
+SELECT a, b FROM t WHERE a < 0 ORDER BY a;
+ a  |    b     
+----+----------
+ -4 | released
+ -2 | kept
+(2 rows)
+
+-- a subtransaction that reads the table flushes rows buffered by its
+-- parent; they must survive when the subtransaction aborts
+CREATE FUNCTION insert_and_count(fail bool) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE n bigint;
+BEGIN
+  BEGIN
+    SELECT count(*) INTO n FROM t WHERE a < 0;
+    IF fail THEN RAISE EXCEPTION 'boom'; END IF;
+  EXCEPTION WHEN raise_exception THEN
+    RETURN -n;
+  END;
+  RETURN n;
+END $$;
+BEGIN;
+-- the second call's subtransaction flushes row -5 and then aborts
+INSERT INTO t SELECT g, 'parent', insert_and_count(g = -6)
+FROM generate_series(-5, -6, -1) g;
+SELECT a, b, c FROM t WHERE a < 0 ORDER BY a;
+ a  |    b     | c  
+----+----------+----
+ -6 | parent   | -3
+ -5 | parent   |  2
+ -4 | released |  0
+ -2 | kept     |  0
+(4 rows)
+
+-- same, but the subtransaction commits
+INSERT INTO t SELECT g, 'parent', insert_and_count(false)
+FROM generate_series(-7, -8, -1) g;
+SELECT a, b, c FROM t WHERE a < 0 ORDER BY a;
+ a  |    b     | c  
+----+----------+----
+ -8 | parent   |  5
+ -7 | parent   |  4
+ -6 | parent   | -3
+ -5 | parent   |  2
+ -4 | released |  0
+ -2 | kept     |  0
+(6 rows)
+
+COMMIT;
+SELECT a, b, c FROM t WHERE a < 0 ORDER BY a;
+ a  |    b     | c  
+----+----------+----
+ -8 | parent   |  5
+ -7 | parent   |  4
+ -6 | parent   | -3
+ -5 | parent   |  2
+ -4 | released |  0
+ -2 | kept     |  0
+(6 rows)
+
+DELETE FROM t WHERE a < 0;
+-- statement-level snapshot: INSERT ... SELECT from itself
+INSERT INTO t SELECT a + 10000, b, c FROM t WHERE a <= 10;
+SELECT count(*) FROM t;
+ count 
+-------
+  2510
+(1 row)
+
+-- cursors see a stable snapshot
+BEGIN;
+DECLARE cur CURSOR FOR SELECT a FROM t WHERE a > 10000 ORDER BY a;
+FETCH 2 FROM cur;
+   a   
+-------
+ 10001
+ 10002
+(2 rows)
+
+INSERT INTO t VALUES (20000, 'late', 0);
+FETCH ALL FROM cur;
+   a   
+-------
+ 10003
+ 10004
+ 10005
+ 10006
+ 10007
+ 10008
+ 10009
+ 10010
+(8 rows)
+
+COMMIT;
+DELETE FROM t WHERE a > 10000;
+-- many stripes (the 1.0 format was limited to ~200)
+CREATE TABLE many (x int) USING columnar;
+SELECT pg_columnar_set_options('many', stripe_row_limit => 100);
+ pg_columnar_set_options 
+-------------------------
+ 
+(1 row)
+
+INSERT INTO many SELECT generate_series(1, 25000);
+SELECT stripes, total_rows, live_rows FROM pg_columnar_info('many');
+ stripes | total_rows | live_rows 
+---------+------------+-----------
+     250 |      25000 |     25000
+(1 row)
+
+SELECT count(*), sum(x) FROM many;
+ count |    sum    
+-------+-----------
+ 25000 | 312512500
+(1 row)
+
+SELECT count(*) FROM pg_columnar_stripes('many') WHERE row_count = 100;
+ count 
+-------
+   250
+(1 row)
+
+-- projection: only referenced columns are decoded
+EXPLAIN (VERBOSE, COSTS OFF) SELECT a FROM t WHERE c > 10;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Custom Scan (ColumnarScan) on public.t
+   Output: a
+   Filter: (t.c > '10'::double precision)
+   Columnar Chunk Group Filters: (t.c > '10'::double precision)
+   Columnar Projected Columns: a, c
+(5 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM t;
+                  QUERY PLAN                  
+----------------------------------------------
+ Aggregate
+   Output: count(*)
+   ->  Custom Scan (ColumnarScan) on public.t
+         Columnar Projected Columns: <none>
+(4 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF) SELECT t FROM t;
+               QUERY PLAN               
+----------------------------------------
+ Custom Scan (ColumnarScan) on public.t
+   Output: t.*
+   Columnar Projected Columns: a, b, c
+(3 rows)
+
+SELECT sum(a) FROM t WHERE c > 3000;
+   sum   
+---------
+ 1125250
+(1 row)
+
+-- the custom scan can be disabled
+SET pg_columnar.enable_custom_scan = off;
+EXPLAIN (COSTS OFF) SELECT a FROM t WHERE c > 10;
+               QUERY PLAN               
+----------------------------------------
+ Seq Scan on t
+   Filter: (c > '10'::double precision)
+(2 rows)
+
+SELECT sum(a) FROM t WHERE c > 3000;
+   sum   
+---------
+ 1125250
+(1 row)
+
+RESET pg_columnar.enable_custom_scan;
+-- TID access
+SELECT ctid, a FROM t WHERE ctid = '(0,5)';
+ ctid  | a 
+-------+---
+ (0,5) | 4
+(1 row)
+
+SELECT a FROM t WHERE ctid = (SELECT ctid FROM t WHERE a = 77);
+ a  
+----
+ 77
+(1 row)
+
+-- TABLESAMPLE
+SELECT count(*) BETWEEN 1 AND 2500 FROM t TABLESAMPLE SYSTEM (50) REPEATABLE (1);
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT count(*) FROM t TABLESAMPLE BERNOULLI (100);
+ count 
+-------
+  2500
+(1 row)
+
+-- introspection
+SELECT relid, stripes, total_rows FROM pg_columnar_tables ORDER BY relid::text;
+ relid | stripes | total_rows 
+-------+---------+------------
+ many  |     250 |      25000
+ t     |      11 |       2517
+(2 rows)
+
+SELECT count(*) FROM pg_columnar_chunk_groups('t');
+ count 
+-------
+    33
+(1 row)
+
+SELECT attr_num, minimum_value, maximum_value, value_count
+FROM pg_columnar_chunks('t') WHERE stripe_num = 1 AND chunk_group_num = 0
+ORDER BY attr_num;
+ attr_num | minimum_value | maximum_value | value_count 
+----------+---------------+---------------+-------------
+        1 | 1             | 100           |         100
+        2 | v1            | v99           |         100
+        3 | 1.5           | 150           |         100
+(3 rows)
+
+-- not a columnar table
+CREATE TABLE plain (a int);
+SELECT * FROM pg_columnar_info('plain');
+ERROR:  "plain" is not a columnar table
+DROP TABLE t, many, plain;
+DROP FUNCTION insert_and_count(bool);

@@ -79,6 +79,9 @@ typedef struct LoadedGraph
 	int64	   *adj_edge;		/* index into edges */
 } LoadedGraph;
 
+/* pg_graph.c */
+extern int graph_cypher_max_hops;	/* defined in pg_graph.c, same DLL */
+
 /* graph_algo.c */
 extern void graph_build_index(LoadedGraph *g);
 extern void graph_build_adjacency(LoadedGraph *g, GraphDirection dir);

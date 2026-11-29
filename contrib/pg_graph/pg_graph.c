@@ -28,7 +28,8 @@
  *	  without replacement as published for GraphSAGE (Hamilton, Ying &
  *	  Leskovec, NeurIPS 2017).  Random-walk/visit-count based importance
  *	  neighborhoods (PinSage-style top-T selection) are deliberately NOT
- *	  implemented.  No SQL grammar (GRAPH_TABLE / MATCH) is added.
+ *	  implemented.  No SQL grammar (GRAPH_TABLE / MATCH) is added; a read-only
+ *	  OpenCypher subset is translated to SQL by graph_cypher() (cypher.c).
  *
  * Copyright (c) 2026, AlohaDB
  *
@@ -60,7 +61,7 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_graph",
-					.version = "1.0"
+					.version = "1.1"
 );
 
 PG_FUNCTION_INFO_V1(graph_neighbors);
@@ -76,6 +77,9 @@ PG_FUNCTION_INFO_V1(graph_node_features);
 /* GUC: upper bound on edges loaded into memory by one function call */
 static int	graph_max_edges = 10000000;
 
+/* GUC: hop limit for unbounded variable-length Cypher relationships */
+int			graph_cypher_max_hops = 10;
+
 #define GRAPH_FETCH_BATCH 10000
 
 void
@@ -88,6 +92,16 @@ _PG_init(void)
 							10000000,
 							1000,
 							INT_MAX,
+							PGC_USERSET,
+							0,
+							NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_graph.cypher_max_hops",
+							"Hop limit for unbounded variable-length relationships in graph_cypher().",
+							"Applies to patterns such as -[*]-> or -[*2..]->; explicit upper bounds are used as given.",
+							&graph_cypher_max_hops,
+							10,
+							1,
+							1000,
 							PGC_USERSET,
 							0,
 							NULL, NULL, NULL);

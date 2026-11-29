@@ -39,7 +39,6 @@ static bool validate_table_name(const char *name);
 static char *find_primary_key(const char *schema, const char *table);
 static bool table_exists_in_schema(const char *schema, const char *table);
 static RestApiResponse *make_response(int status_code, const char *body);
-static RestApiResponse *make_error(int status_code, const char *message);
 static RestApiResponse *restapi_table_select(const char *schema,
 											 const char *table,
 											 const char *id);
@@ -79,8 +78,9 @@ make_response(int status_code, const char *body)
 	return resp;
 }
 
-static RestApiResponse *
-make_error(int status_code, const char *message)
+/* {"error": message} response (also used by restapi_http.c) */
+RestApiResponse *
+restapi_error_response(int status_code, const char *message)
 {
 	StringInfoData buf;
 	RestApiResponse *resp;
@@ -258,7 +258,7 @@ restapi_table_select(const char *schema, const char *table, const char *id)
 
 		pk_col = find_primary_key(schema, table);
 		if (!pk_col)
-			return make_error(400, "table has no primary key");
+			return restapi_error_response(400, "table has no primary key");
 
 		appendStringInfo(&query,
 						 "SELECT row_to_json(t) FROM %s.%s t "
@@ -272,10 +272,10 @@ restapi_table_select(const char *schema, const char *table, const char *id)
 		pfree(query.data);
 
 		if (ret != SPI_OK_SELECT)
-			return make_error(500, "SELECT query failed");
+			return restapi_error_response(500, "SELECT query failed");
 
 		if (SPI_processed == 0)
-			return make_error(404, "row not found");
+			return restapi_error_response(404, "row not found");
 
 		json_result = SPI_getvalue(SPI_tuptable->vals[0],
 								   SPI_tuptable->tupdesc, 1);
@@ -295,7 +295,7 @@ restapi_table_select(const char *schema, const char *table, const char *id)
 		pfree(query.data);
 
 		if (ret != SPI_OK_SELECT)
-			return make_error(500, "SELECT query failed");
+			return restapi_error_response(500, "SELECT query failed");
 
 		if (SPI_processed == 0)
 			return make_response(200, "[]");
@@ -327,7 +327,7 @@ restapi_table_insert(const char *schema, const char *table, const char *body)
 	bool		first;
 
 	if (!body || body[0] == '\0')
-		return make_error(400, "request body is required for POST");
+		return restapi_error_response(400, "request body is required for POST");
 
 	/*
 	 * Extract column names from JSON body.  We insert only the
@@ -343,7 +343,7 @@ restapi_table_insert(const char *schema, const char *table, const char *body)
 	pfree(keys_query.data);
 
 	if (ret != SPI_OK_SELECT || SPI_processed == 0)
-		return make_error(400, "could not parse JSON body keys");
+		return restapi_error_response(400, "could not parse JSON body keys");
 
 	nkeys = SPI_processed;
 
@@ -396,10 +396,10 @@ restapi_table_insert(const char *schema, const char *table, const char *body)
 	pfree(query.data);
 
 	if (ret != SPI_OK_SELECT)
-		return make_error(500, "INSERT query failed");
+		return restapi_error_response(500, "INSERT query failed");
 
 	if (SPI_processed == 0)
-		return make_error(500, "INSERT returned no rows");
+		return restapi_error_response(500, "INSERT returned no rows");
 
 	json_result = SPI_getvalue(SPI_tuptable->vals[0],
 							   SPI_tuptable->tupdesc, 1);
@@ -431,14 +431,14 @@ restapi_table_update(const char *schema, const char *table,
 	bool		first;
 
 	if (!body || body[0] == '\0')
-		return make_error(400, "request body is required for PUT/PATCH");
+		return restapi_error_response(400, "request body is required for PUT/PATCH");
 
 	if (!id)
-		return make_error(400, "row ID is required for PUT/PATCH");
+		return restapi_error_response(400, "row ID is required for PUT/PATCH");
 
 	pk_col = find_primary_key(schema, table);
 	if (!pk_col)
-		return make_error(400, "table has no primary key");
+		return restapi_error_response(400, "table has no primary key");
 
 	/*
 	 * Extract the keys from the JSON body using json_object_keys().
@@ -453,7 +453,7 @@ restapi_table_update(const char *schema, const char *table,
 	pfree(keys_query.data);
 
 	if (keys_ret != SPI_OK_SELECT || SPI_processed == 0)
-		return make_error(400, "could not parse JSON body keys");
+		return restapi_error_response(400, "could not parse JSON body keys");
 
 	nkeys = SPI_processed;
 
@@ -498,7 +498,7 @@ restapi_table_update(const char *schema, const char *table,
 	if (first)
 	{
 		pfree(query.data);
-		return make_error(400, "no updatable columns in request body");
+		return restapi_error_response(400, "no updatable columns in request body");
 	}
 
 	appendStringInfo(&query, " WHERE %s = %s RETURNING row_to_json(%s.*)",
@@ -510,10 +510,10 @@ restapi_table_update(const char *schema, const char *table,
 	pfree(query.data);
 
 	if (ret != SPI_OK_UPDATE_RETURNING)
-		return make_error(500, "UPDATE query failed");
+		return restapi_error_response(500, "UPDATE query failed");
 
 	if (SPI_processed == 0)
-		return make_error(404, "row not found");
+		return restapi_error_response(404, "row not found");
 
 	json_result = SPI_getvalue(SPI_tuptable->vals[0],
 							   SPI_tuptable->tupdesc, 1);
@@ -535,11 +535,11 @@ restapi_table_delete(const char *schema, const char *table, const char *id)
 	char	   *pk_col;
 
 	if (!id)
-		return make_error(400, "row ID is required for DELETE");
+		return restapi_error_response(400, "row ID is required for DELETE");
 
 	pk_col = find_primary_key(schema, table);
 	if (!pk_col)
-		return make_error(400, "table has no primary key");
+		return restapi_error_response(400, "table has no primary key");
 
 	initStringInfo(&query);
 	appendStringInfo(&query,
@@ -553,10 +553,10 @@ restapi_table_delete(const char *schema, const char *table, const char *id)
 	pfree(query.data);
 
 	if (ret != SPI_OK_DELETE)
-		return make_error(500, "DELETE query failed");
+		return restapi_error_response(500, "DELETE query failed");
 
 	if (SPI_processed == 0)
-		return make_error(404, "row not found");
+		return restapi_error_response(404, "row not found");
 
 	return make_response(200, "{\"deleted\": true}");
 }
@@ -592,7 +592,7 @@ restapi_handle_request(RestApiRequest *req)
 	 * Check that path starts with /api/
 	 */
 	if (strncmp(path, RESTAPI_PATH_PREFIX, RESTAPI_PATH_PREFIX_LEN) != 0)
-		return make_error(404, "path must start with /api/");
+		return restapi_error_response(404, "path must start with /api/");
 
 	/*
 	 * Extract table name.
@@ -601,7 +601,7 @@ restapi_handle_request(RestApiRequest *req)
 	table_start = path + RESTAPI_PATH_PREFIX_LEN;
 
 	if (*table_start == '\0')
-		return make_error(400, "table name is required in path");
+		return restapi_error_response(400, "table name is required in path");
 
 	/* Find end of table name (next '/' or end of string) */
 	table_end = strchr(table_start, '/');
@@ -619,7 +619,7 @@ restapi_handle_request(RestApiRequest *req)
 	}
 
 	if (table_len <= 0 || table_len >= NAMEDATALEN)
-		return make_error(400, "invalid table name");
+		return restapi_error_response(400, "invalid table name");
 
 	memcpy(table_name, table_start, table_len);
 	table_name[table_len] = '\0';
@@ -645,13 +645,13 @@ restapi_handle_request(RestApiRequest *req)
 	 * SQL injection.
 	 */
 	if (!validate_table_name(table_name))
-		return make_error(400, "invalid table name: only alphanumeric and underscore allowed");
+		return restapi_error_response(400, "invalid table name: only alphanumeric and underscore allowed");
 
 	/*
 	 * Validate that the table exists in the configured schema.
 	 */
 	if (!table_exists_in_schema(schema, table_name))
-		return make_error(404, "table not found");
+		return restapi_error_response(404, "table not found");
 
 	/*
 	 * Role switching: if the request specifies an X-PG-Role, execute
@@ -669,7 +669,11 @@ restapi_handle_request(RestApiRequest *req)
 		pfree(role_cmd.data);
 
 		if (role_ret != SPI_OK_UTILITY)
-			return make_error(500, "failed to set role");
+			return restapi_error_response(500, "failed to set role");
+
+		/* Never serve requests with superuser rights. */
+		if (superuser())
+			return restapi_error_response(403, "refusing to serve REST requests as a superuser role");
 	}
 
 	/*
@@ -685,5 +689,5 @@ restapi_handle_request(RestApiRequest *req)
 	else if (strcmp(req->method, "DELETE") == 0)
 		return restapi_table_delete(schema, table_name, id);
 	else
-		return make_error(405, "method not allowed");
+		return restapi_error_response(405, "method not allowed");
 }

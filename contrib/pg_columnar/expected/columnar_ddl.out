@@ -1,0 +1,272 @@
+--
+-- pg_columnar: access method conversion, partitions, COPY, misc DDL
+--
+SET max_parallel_workers_per_gather = 0;
+-- heap -> columnar -> heap
+CREATE TABLE conv (id int PRIMARY KEY, t text);
+INSERT INTO conv SELECT g, 'v' || g FROM generate_series(1, 5000) g;
+ALTER TABLE conv SET ACCESS METHOD columnar;
+SELECT amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam WHERE c.oid = 'conv'::regclass;
+  amname  
+----------
+ columnar
+(1 row)
+
+SELECT count(*), sum(id) FROM conv;
+ count |   sum    
+-------+----------
+  5000 | 12502500
+(1 row)
+
+SET enable_seqscan = off;
+SET pg_columnar.enable_custom_scan = off;
+SELECT * FROM conv WHERE id = 4321;
+  id  |   t   
+------+-------
+ 4321 | v4321
+(1 row)
+
+RESET enable_seqscan;
+RESET pg_columnar.enable_custom_scan;
+DELETE FROM conv WHERE id % 2 = 0;
+ALTER TABLE conv SET ACCESS METHOD heap;
+SELECT amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam WHERE c.oid = 'conv'::regclass;
+ amname 
+--------
+ heap
+(1 row)
+
+SELECT count(*), sum(id) FROM conv;
+ count |   sum   
+-------+---------
+  2500 | 6250000
+(1 row)
+
+INSERT INTO conv VALUES (1, 'dup');
+ERROR:  duplicate key value violates unique constraint "conv_pkey"
+DETAIL:  Key (id)=(1) already exists.
+SELECT count(*) FROM aloha_columnar.stripe;
+ count 
+-------
+     0
+(1 row)
+
+-- CREATE TABLE AS, materialized views
+CREATE TABLE ctas USING columnar AS SELECT g AS x FROM generate_series(1, 100) g;
+SELECT count(*), sum(x) FROM ctas;
+ count | sum  
+-------+------
+   100 | 5050
+(1 row)
+
+CREATE MATERIALIZED VIEW mv USING columnar AS SELECT x, x * 2 AS y FROM ctas;
+SELECT sum(y) FROM mv;
+  sum  
+-------
+ 10100
+(1 row)
+
+INSERT INTO ctas VALUES (1000);
+REFRESH MATERIALIZED VIEW mv;
+SELECT sum(y) FROM mv;
+  sum  
+-------
+ 12100
+(1 row)
+
+-- temporary and unlogged tables
+CREATE TEMP TABLE tmp (a int) USING columnar;
+INSERT INTO tmp SELECT generate_series(1, 1000);
+DELETE FROM tmp WHERE a > 10;
+SELECT count(*), sum(a) FROM tmp;
+ count | sum 
+-------+-----
+    10 |  55
+(1 row)
+
+CREATE UNLOGGED TABLE unl (a int) USING columnar;
+INSERT INTO unl SELECT generate_series(1, 1000);
+SELECT count(*) FROM unl;
+ count 
+-------
+  1000
+(1 row)
+
+ALTER TABLE unl SET LOGGED;
+SELECT count(*) FROM unl;
+ count 
+-------
+  1000
+(1 row)
+
+-- partitions
+CREATE TABLE parted (ts date, v int) PARTITION BY RANGE (ts);
+CREATE TABLE parted_2023 PARTITION OF parted
+  FOR VALUES FROM ('2023-01-01') TO ('2024-01-01') USING columnar;
+CREATE TABLE parted_2024 PARTITION OF parted
+  FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+INSERT INTO parted SELECT '2023-06-01'::date + g, g FROM generate_series(0, 300) g;
+SELECT tableoid::regclass, count(*), sum(v) FROM parted GROUP BY 1 ORDER BY 1;
+  tableoid   | count |  sum  
+-------------+-------+-------
+ parted_2023 |   214 | 22791
+ parted_2024 |    87 | 22359
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM parted WHERE v > 250;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Aggregate
+   ->  Append
+         ->  Custom Scan (ColumnarScan) on parted_2023 parted_1
+               Filter: (v > 250)
+               Columnar Chunk Group Filters: (parted_1.v > 250)
+         ->  Seq Scan on parted_2024 parted_2
+               Filter: (v > 250)
+(7 rows)
+
+-- moving rows between partitions
+UPDATE parted SET ts = ts + 200 WHERE v BETWEEN 100 AND 110;
+SELECT tableoid::regclass, count(*), sum(v) FROM parted GROUP BY 1 ORDER BY 1;
+  tableoid   | count |  sum  
+-------------+-------+-------
+ parted_2023 |   203 | 21636
+ parted_2024 |    98 | 23514
+(2 rows)
+
+ALTER TABLE parted_2024 SET ACCESS METHOD columnar;
+SELECT tableoid::regclass, count(*), sum(v) FROM parted GROUP BY 1 ORDER BY 1;
+  tableoid   | count |  sum  
+-------------+-------+-------
+ parted_2023 |   203 | 21636
+ parted_2024 |    98 | 23514
+(2 rows)
+
+-- default access method for new partitions
+CREATE TABLE parted2 (id int, v text) PARTITION BY HASH (id) USING columnar;
+CREATE TABLE parted2_0 PARTITION OF parted2 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE parted2_1 PARTITION OF parted2 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO parted2 SELECT g, 'x' FROM generate_series(1, 1000) g;
+SELECT c.relname, am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+WHERE c.relname LIKE 'parted2_%' ORDER BY 1;
+  relname  |  amname  
+-----------+----------
+ parted2_0 | columnar
+ parted2_1 | columnar
+(2 rows)
+
+SELECT count(*) FROM parted2;
+ count 
+-------
+  1000
+(1 row)
+
+-- detach / drop a partition
+ALTER TABLE parted DETACH PARTITION parted_2023;
+SELECT count(*) FROM parted_2023;
+ count 
+-------
+   203
+(1 row)
+
+DROP TABLE parted_2023;
+-- inheritance
+CREATE TABLE inh_parent (a int);
+CREATE TABLE inh_child () INHERITS (inh_parent) USING columnar;
+INSERT INTO inh_parent VALUES (1);
+INSERT INTO inh_child VALUES (2), (3);
+SELECT a FROM inh_parent ORDER BY a;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+-- COPY
+CREATE TABLE cp (id int, t text, n numeric) USING columnar;
+COPY cp FROM stdin;
+SELECT * FROM cp ORDER BY id;
+ id |  t  |  n   
+----+-----+------
+  1 | one |  1.5
+  2 | two |     
+  3 |     | 3.25
+(3 rows)
+
+COPY cp TO stdout WITH (FORMAT csv);
+1,one,1.5
+2,two,
+3,,3.25
+CREATE TABLE cp_src AS SELECT g AS id, 'r' || g AS t, g / 4.0 AS n FROM generate_series(4, 30000) g;
+COPY cp_src TO '/dev/null';
+INSERT INTO cp SELECT * FROM cp_src;
+SELECT count(*), sum(id), sum(n) FROM cp;
+ count |    sum    |              sum               
+-------+-----------+--------------------------------
+ 30000 | 450015000 | 112503753.25000000000000000000
+(1 row)
+
+\copy (SELECT * FROM cp_src WHERE id < 10) TO stdout
+4	r4	1.00000000000000000000
+5	r5	1.2500000000000000
+6	r6	1.5000000000000000
+7	r7	1.7500000000000000
+8	r8	2.0000000000000000
+9	r9	2.2500000000000000
+-- largest allowed chunk group
+SELECT pg_columnar_set_options('cp', chunk_group_row_limit => 50000);
+ pg_columnar_set_options 
+-------------------------
+ 
+(1 row)
+
+SELECT * FROM pg_columnar_get_options('cp');
+ compression | compression_level | stripe_row_limit | chunk_group_row_limit 
+-------------+-------------------+------------------+-----------------------
+ zstd        |                 3 |           150000 |                 50000
+(1 row)
+
+DROP TABLE conv, ctas, unl, parted, parted2, inh_parent, inh_child, cp, cp_src CASCADE;
+NOTICE:  drop cascades to materialized view mv
+DROP TABLE tmp;
+SELECT (SELECT count(*) FROM aloha_columnar.stripe) AS stripes,
+       (SELECT count(*) FROM aloha_columnar.options) AS options;
+ stripes | options 
+---------+---------
+       0 |       0
+(1 row)
+
+-- DROP EXTENSION refuses while columnar tables exist
+CREATE TABLE last (a int) USING columnar;
+DROP EXTENSION pg_columnar;
+ERROR:  cannot drop extension pg_columnar because other objects depend on it
+DETAIL:  table last depends on access method columnar
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP TABLE last;
+-- upgrade from 1.0
+DROP EXTENSION pg_columnar;
+CREATE EXTENSION pg_columnar VERSION '1.0';
+CREATE TABLE old_format (a int) USING columnar;
+\set VERBOSITY terse
+ALTER EXTENSION pg_columnar UPDATE TO '2.0';
+ERROR:  cannot upgrade pg_columnar: 1 table(s) still use the 1.0 columnar storage format
+\set VERBOSITY default
+DROP TABLE old_format;
+ALTER EXTENSION pg_columnar UPDATE TO '2.0';
+SELECT extversion FROM pg_extension WHERE extname = 'pg_columnar';
+ extversion 
+------------
+ 2.0
+(1 row)
+
+CREATE TABLE upgraded (a int) USING columnar;
+INSERT INTO upgraded VALUES (1), (2);
+SELECT * FROM upgraded;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+DROP TABLE upgraded;

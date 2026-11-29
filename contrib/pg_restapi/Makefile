@@ -1,0 +1,31 @@
+# contrib/pg_restapi/Makefile
+
+MODULE_big = pg_restapi
+OBJS = \
+	$(WIN32RES) \
+	pg_restapi.o \
+	restapi_handler.o \
+	restapi_http.o \
+	restapi_otlp.o
+
+EXTENSION = pg_restapi
+DATA = pg_restapi--1.0.sql
+PGFILEDESC = "pg_restapi - auto-generated REST API with HTTP background worker"
+
+REGRESS = pg_restapi
+
+ifdef USE_PGXS
+PG_CONFIG = pg_config
+PGXS := $(shell $(PG_CONFIG) --pgxs)
+include $(PGXS)
+else
+subdir = contrib/pg_restapi
+top_builddir = ../..
+include $(top_builddir)/src/Makefile.global
+include $(top_srcdir)/contrib/contrib-global.mk
+endif
+
+# zlib (optional) lets the OTLP receiver accept gzip-compressed bodies
+ifeq ($(with_zlib),yes)
+SHLIB_LINK += -lz
+endif

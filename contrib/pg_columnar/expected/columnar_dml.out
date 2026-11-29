@@ -1,0 +1,551 @@
+--
+-- pg_columnar: DELETE, UPDATE, indexes, constraints, VACUUM
+--
+SET pg_columnar.stripe_row_limit = 1000;
+SET pg_columnar.chunk_group_row_limit = 100;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE d (id int, g int, t text) USING columnar;
+INSERT INTO d SELECT g, g % 10, 'row ' || g FROM generate_series(1, 3000) g;
+DELETE FROM d WHERE id <= 3 RETURNING *;
+ id | g |   t   
+----+---+-------
+  1 | 1 | row 1
+  2 | 2 | row 2
+  3 | 3 | row 3
+(3 rows)
+
+DELETE FROM d WHERE g = 0;
+SELECT count(*), sum(id) FROM d;
+ count |   sum   
+-------+---------
+  2697 | 4049994
+(1 row)
+
+UPDATE d SET t = 'updated', g = -g WHERE id BETWEEN 4 AND 6 RETURNING *;
+ id | g  |    t    
+----+----+---------
+  4 | -4 | updated
+  5 | -5 | updated
+  6 | -6 | updated
+(3 rows)
+
+SELECT id, g, t FROM d WHERE id < 12 ORDER BY id;
+ id | g  |    t    
+----+----+---------
+  4 | -4 | updated
+  5 | -5 | updated
+  6 | -6 | updated
+  7 |  7 | row 7
+  8 |  8 | row 8
+  9 |  9 | row 9
+ 11 |  1 | row 11
+(7 rows)
+
+SELECT count(*), sum(id) FROM d;
+ count |   sum   
+-------+---------
+  2697 | 4049994
+(1 row)
+
+-- deleted rows per stripe and chunk group
+SELECT stripe_num, row_count, deleted_rows FROM pg_columnar_stripes('d') ORDER BY stripe_num;
+ stripe_num | row_count | deleted_rows 
+------------+-----------+--------------
+          1 |      1000 |          106
+          2 |      1000 |          100
+          3 |      1000 |          100
+          4 |         3 |            0
+(4 rows)
+
+SELECT stripes, total_rows, deleted_rows, live_rows FROM pg_columnar_info('d');
+ stripes | total_rows | deleted_rows | live_rows 
+---------+------------+--------------+-----------
+       4 |       3003 |          306 |      2697
+(1 row)
+
+SELECT chunk_group_num, row_count, deleted_rows FROM pg_columnar_chunk_groups('d')
+WHERE stripe_num = 1 ORDER BY chunk_group_num LIMIT 3;
+ chunk_group_num | row_count | deleted_rows 
+-----------------+-----------+--------------
+               0 |       100 |           16
+               1 |       100 |           10
+               2 |       100 |           10
+(3 rows)
+
+-- delete and update inside a transaction; rollback restores the rows
+BEGIN;
+DELETE FROM d WHERE id BETWEEN 100 AND 199;
+UPDATE d SET t = 'tx' WHERE id BETWEEN 200 AND 209;
+SELECT count(*) FROM d WHERE id BETWEEN 100 AND 209;
+ count 
+-------
+     9
+(1 row)
+
+SELECT count(*) FROM d WHERE t = 'tx';
+ count 
+-------
+     9
+(1 row)
+
+ROLLBACK;
+SELECT count(*) FROM d WHERE id BETWEEN 100 AND 209;
+ count 
+-------
+    99
+(1 row)
+
+SELECT count(*) FROM d WHERE t = 'tx';
+ count 
+-------
+     0
+(1 row)
+
+-- savepoint rollback of a delete
+BEGIN;
+DELETE FROM d WHERE id = 500;
+SAVEPOINT a;
+DELETE FROM d WHERE id = 501;
+UPDATE d SET t = 'sp' WHERE id = 502;
+ROLLBACK TO a;
+SELECT id, t FROM d WHERE id BETWEEN 500 AND 502 ORDER BY id;
+ id  |    t    
+-----+---------
+ 501 | row 501
+ 502 | row 502
+(2 rows)
+
+COMMIT;
+SELECT id, t FROM d WHERE id BETWEEN 500 AND 502 ORDER BY id;
+ id  |    t    
+-----+---------
+ 501 | row 501
+ 502 | row 502
+(2 rows)
+
+-- a row deleted twice in one statement (join duplicates)
+DELETE FROM d USING (VALUES (700), (700)) v(x) WHERE d.id = v.x;
+SELECT count(*) FROM d WHERE id = 700;
+ count 
+-------
+     0
+(1 row)
+
+-- UPDATE of rows inserted in the same transaction
+BEGIN;
+INSERT INTO d VALUES (5000, 1, 'new');
+UPDATE d SET t = 'newer' WHERE id = 5000;
+UPDATE d SET t = 'newest' WHERE id = 5000;
+SELECT * FROM d WHERE id = 5000;
+  id  | g |   t    
+------+---+--------
+ 5000 | 1 | newest
+(1 row)
+
+COMMIT;
+SELECT * FROM d WHERE id = 5000;
+  id  | g |   t    
+------+---+--------
+ 5000 | 1 | newest
+(1 row)
+
+-- btree index
+CREATE INDEX d_id ON d (id);
+SET enable_seqscan = off;
+SET pg_columnar.enable_custom_scan = off;
+SET enable_bitmapscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM d WHERE id = 42;
+         QUERY PLAN         
+----------------------------
+ Index Scan using d_id on d
+   Index Cond: (id = 42)
+(2 rows)
+
+SELECT * FROM d WHERE id = 42;
+ id | g |   t    
+----+---+--------
+ 42 | 2 | row 42
+(1 row)
+
+SELECT * FROM d WHERE id = 1;
+ id | g | t 
+----+---+---
+(0 rows)
+
+SELECT id FROM d WHERE id BETWEEN 95 AND 105 ORDER BY id;
+ id  
+-----
+  95
+  96
+  97
+  98
+  99
+ 101
+ 102
+ 103
+ 104
+ 105
+(10 rows)
+
+SELECT id FROM d WHERE id > 2995 ORDER BY id DESC;
+  id  
+------
+ 5000
+ 2999
+ 2998
+ 2997
+ 2996
+(5 rows)
+
+-- bitmap scans
+SET enable_indexscan = off;
+SET enable_bitmapscan = on;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM d WHERE id < 50;
+              QUERY PLAN               
+---------------------------------------
+ Aggregate
+   ->  Bitmap Heap Scan on d
+         Recheck Cond: (id < 50)
+         ->  Bitmap Index Scan on d_id
+               Index Cond: (id < 50)
+(5 rows)
+
+SELECT count(*) FROM d WHERE id < 50;
+ count 
+-------
+    42
+(1 row)
+
+RESET enable_indexscan;
+SET enable_bitmapscan = off;
+-- the index is maintained by DML
+DELETE FROM d WHERE id = 42;
+SELECT * FROM d WHERE id = 42;
+ id | g | t 
+----+---+---
+(0 rows)
+
+UPDATE d SET id = 42 WHERE id = 43;
+SELECT * FROM d WHERE id IN (42, 43);
+ id | g |   t    
+----+---+--------
+ 42 | 3 | row 43
+(1 row)
+
+-- hash index
+CREATE INDEX d_t ON d USING hash (t);
+EXPLAIN (COSTS OFF) SELECT id FROM d WHERE t = 'row 1234';
+              QUERY PLAN              
+--------------------------------------
+ Index Scan using d_t on d
+   Index Cond: (t = 'row 1234'::text)
+(2 rows)
+
+SELECT id FROM d WHERE t = 'row 1234';
+  id  
+------
+ 1234
+(1 row)
+
+RESET enable_seqscan;
+RESET pg_columnar.enable_custom_scan;
+RESET enable_bitmapscan;
+-- BRIN is not supported
+CREATE INDEX ON d USING brin (id);
+ERROR:  BRIN indexes are not supported on columnar tables
+-- primary key and unique constraints
+CREATE TABLE pk (id int PRIMARY KEY, u text UNIQUE, v int) USING columnar;
+INSERT INTO pk VALUES (1, 'a', 1), (2, 'b', 2);
+INSERT INTO pk VALUES (1, 'c', 3);
+ERROR:  duplicate key value violates unique constraint "pk_pkey"
+DETAIL:  Key (id)=(1) already exists.
+INSERT INTO pk VALUES (3, 'b', 3);
+ERROR:  duplicate key value violates unique constraint "pk_u_key"
+DETAIL:  Key (u)=(b) already exists.
+INSERT INTO pk VALUES (4, 'd', 4), (4, 'e', 5);
+ERROR:  duplicate key value violates unique constraint "pk_pkey"
+DETAIL:  Key (id)=(4) already exists.
+BEGIN;
+INSERT INTO pk VALUES (5, 'e', 5);
+INSERT INTO pk VALUES (5, 'f', 6);
+ERROR:  duplicate key value violates unique constraint "pk_pkey"
+DETAIL:  Key (id)=(5) already exists.
+ROLLBACK;
+INSERT INTO pk VALUES (5, 'e', 5);
+DELETE FROM pk WHERE id = 1;
+INSERT INTO pk VALUES (1, 'a2', 1);
+UPDATE pk SET id = 2 WHERE id = 1;
+ERROR:  duplicate key value violates unique constraint "pk_pkey"
+DETAIL:  Key (id)=(2) already exists.
+-- ON CONFLICT
+INSERT INTO pk VALUES (2, 'b', 20) ON CONFLICT (id) DO UPDATE SET v = excluded.v;
+INSERT INTO pk VALUES (6, 'x', 6) ON CONFLICT DO NOTHING;
+INSERT INTO pk VALUES (6, 'y', 7) ON CONFLICT DO NOTHING;
+INSERT INTO pk VALUES (7, 'z', 1), (7, 'z', 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v;
+ERROR:  command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+INSERT INTO pk VALUES (8, 'w', 1), (8, 'w', 2) ON CONFLICT DO NOTHING;
+SELECT * FROM pk ORDER BY id;
+ id | u  | v  
+----+----+----
+  1 | a2 |  1
+  2 | b  | 20
+  5 | e  |  5
+  6 | x  |  6
+  8 | w  |  1
+(5 rows)
+
+-- foreign key referencing a columnar table
+CREATE TABLE fk (pid int REFERENCES pk (id), note text);
+INSERT INTO fk VALUES (2, 'ok');
+INSERT INTO fk VALUES (99, 'missing');
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_pid_fkey"
+DETAIL:  Key (pid)=(99) is not present in table "pk".
+DELETE FROM pk WHERE id = 2;
+ERROR:  update or delete on table "pk" violates foreign key constraint "fk_pid_fkey" on table "fk"
+DETAIL:  Key (id)=(2) is still referenced from table "fk".
+SELECT * FROM fk;
+ pid | note 
+-----+------
+   2 | ok
+(1 row)
+
+-- SELECT FOR UPDATE / SHARE
+BEGIN;
+SELECT id FROM pk WHERE id = 5 FOR UPDATE;
+ id 
+----
+  5
+(1 row)
+
+SELECT id FROM pk WHERE id = 6 FOR KEY SHARE;
+ id 
+----
+  6
+(1 row)
+
+COMMIT;
+-- deferred unique constraint
+CREATE TABLE du (id int UNIQUE DEFERRABLE INITIALLY DEFERRED) USING columnar;
+BEGIN;
+INSERT INTO du VALUES (1), (1);
+DELETE FROM du WHERE ctid = (SELECT max(ctid) FROM du);
+COMMIT;
+BEGIN;
+INSERT INTO du VALUES (1);
+COMMIT;
+ERROR:  duplicate key value violates unique constraint "du_id_key"
+DETAIL:  Key (id)=(1) already exists.
+SELECT * FROM du;
+ id 
+----
+  1
+(1 row)
+
+-- per-row state: deleted rows have row_state records until VACUUM folds
+-- them into the chunk group bitmaps; the result is the same
+SELECT count(*) AS rs_before FROM aloha_columnar.row_state \gset
+SELECT stripes, total_rows, deleted_rows FROM pg_columnar_info('d');
+ stripes | total_rows | deleted_rows 
+---------+------------+--------------
+       8 |       3007 |          310
+(1 row)
+
+SELECT count(*), sum(id) FROM d;
+ count |   sum   
+-------+---------
+  2697 | 4054951
+(1 row)
+
+-- VACUUM: statistics, folding; VACUUM FULL compacts away deleted rows
+VACUUM d;
+SELECT count(*) < :rs_before AS folded FROM aloha_columnar.row_state;
+ folded 
+--------
+ t
+(1 row)
+
+SELECT stripes, total_rows, deleted_rows FROM pg_columnar_info('d');
+ stripes | total_rows | deleted_rows 
+---------+------------+--------------
+       8 |       3007 |          310
+(1 row)
+
+SELECT count(*), sum(id) FROM d;
+ count |   sum   
+-------+---------
+  2697 | 4054951
+(1 row)
+
+SELECT sum(deleted_rows) FROM pg_columnar_chunk_groups('d');
+ sum 
+-----
+ 310
+(1 row)
+
+-- planner estimates come from metapage counters, not from stripe metadata
+CREATE FUNCTION plan_rows(q text) RETURNS float8 LANGUAGE plpgsql AS $$
+DECLARE j json;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO j;
+  RETURN (j->0->'Plan'->>'Plan Rows')::float8;
+END $$;
+SELECT plan_rows('SELECT * FROM d') = (SELECT count(*) FROM d) AS estimate_after_vacuum;
+ estimate_after_vacuum 
+-----------------------
+ t
+(1 row)
+
+CREATE TABLE est (x int) USING columnar;
+SELECT plan_rows('SELECT * FROM est');
+ plan_rows 
+-----------
+         1
+(1 row)
+
+INSERT INTO est SELECT g FROM generate_series(1, 5000) g;
+SELECT plan_rows('SELECT * FROM est');
+ plan_rows 
+-----------
+      5000
+(1 row)
+
+DROP TABLE est;
+DROP FUNCTION plan_rows(text);
+SELECT relpages > 0, reltuples FROM pg_class WHERE relname = 'd';
+ ?column? | reltuples 
+----------+-----------
+ t        |      2697
+(1 row)
+
+ANALYZE d;
+SELECT reltuples FROM pg_class WHERE relname = 'd';
+ reltuples 
+-----------
+      2697
+(1 row)
+
+SELECT attname, null_frac, n_distinct FROM pg_stats WHERE tablename = 'd' ORDER BY attname;
+ attname | null_frac | n_distinct  
+---------+-----------+-------------
+ g       |         0 |          12
+ id      |         0 |          -1
+ t       |         0 | -0.99925846
+(3 rows)
+
+SELECT stripes, total_rows, deleted_rows FROM pg_columnar_info('d');
+ stripes | total_rows | deleted_rows 
+---------+------------+--------------
+       8 |       3007 |          310
+(1 row)
+
+SELECT md5(string_agg(id || t, ',' ORDER BY id)) AS before FROM d \gset
+VACUUM FULL d;
+SELECT stripes, total_rows, deleted_rows FROM pg_columnar_info('d');
+ stripes | total_rows | deleted_rows 
+---------+------------+--------------
+       3 |       2697 |            0
+(1 row)
+
+SELECT md5(string_agg(id || t, ',' ORDER BY id)) = :'before' AS same FROM d;
+ same 
+------
+ t
+(1 row)
+
+SET enable_seqscan = off;
+SET pg_columnar.enable_custom_scan = off;
+SELECT * FROM d WHERE id = 1001;
+  id  | g |    t     
+------+---+----------
+ 1001 | 1 | row 1001
+(1 row)
+
+RESET enable_seqscan;
+RESET pg_columnar.enable_custom_scan;
+-- CLUSTER orders the rows by an index
+CREATE TABLE cl (id int, v text) USING columnar;
+SELECT pg_columnar_set_options('cl', chunk_group_row_limit => 100);
+ pg_columnar_set_options 
+-------------------------
+ 
+(1 row)
+
+INSERT INTO cl SELECT (g * 7919) % 1000, 'v' FROM generate_series(1, 1000) g;
+CREATE INDEX cl_id ON cl (id);
+CLUSTER cl USING cl_id;
+SELECT chunk_group_num, minimum_value, maximum_value
+FROM pg_columnar_chunks('cl') WHERE attr_num = 1 ORDER BY chunk_group_num LIMIT 3;
+ chunk_group_num | minimum_value | maximum_value 
+-----------------+---------------+---------------
+               0 | 0             | 99
+               1 | 100           | 199
+               2 | 200           | 299
+(3 rows)
+
+-- plain VACUUM truncates space left behind by aborted inserts
+CREATE TABLE ab (x int, y text) USING columnar;
+INSERT INTO ab VALUES (1, 'keep');
+BEGIN;
+INSERT INTO ab SELECT g, md5(g::text) FROM generate_series(1, 20000) g;
+ROLLBACK;
+SELECT pg_relation_size('ab') > 8192 * 10 AS grew;
+ grew 
+------
+ t
+(1 row)
+
+VACUUM ab;
+SELECT pg_relation_size('ab') <= 8192 * 2 AS truncated;
+ truncated 
+-----------
+ t
+(1 row)
+
+SELECT * FROM ab;
+ x |  y   
+---+------
+ 1 | keep
+(1 row)
+
+INSERT INTO ab VALUES (2, 'after vacuum');
+SELECT * FROM ab ORDER BY x;
+ x |      y       
+---+--------------
+ 1 | keep
+ 2 | after vacuum
+(2 rows)
+
+-- metadata is removed together with the table
+TRUNCATE d;
+SELECT count(*) FROM d;
+ count 
+-------
+     0
+(1 row)
+
+INSERT INTO d VALUES (1, 1, 'after truncate');
+SELECT * FROM d;
+ id | g |       t        
+----+---+----------------
+  1 | 1 | after truncate
+(1 row)
+
+BEGIN;
+TRUNCATE d;
+ROLLBACK;
+SELECT * FROM d;
+ id | g |       t        
+----+---+----------------
+  1 | 1 | after truncate
+(1 row)
+
+DROP TABLE d, fk, pk, du, cl, ab;
+SELECT (SELECT count(*) FROM aloha_columnar.stripe) AS stripes,
+       (SELECT count(*) FROM aloha_columnar.chunk_group) AS chunk_groups,
+       (SELECT count(*) FROM aloha_columnar.chunk) AS chunks;
+ stripes | chunk_groups | chunks 
+---------+--------------+--------
+       0 |            0 |      0
+(1 row)
+

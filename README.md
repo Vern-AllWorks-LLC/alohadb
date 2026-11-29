@@ -49,6 +49,72 @@ SELECT embedding_promote('docs', 'minilm@v2');
 
 **Use case:** Run RAG retrieval and model upgrades without a separate pipeline: change a row and its embedding is refreshed; roll out a new model version next to the old one, then switch over.
 
+### `pg_agenttrace` — AI agent traces (OpenTelemetry)
+
+A trace store for AI agents. Spans arrive as OTLP/JSON (from any OpenTelemetry SDK through the `pg_restapi` receiver, or by calling `agenttrace_ingest_otlp(jsonb)` from your own code) and land in `agenttrace.agenttrace_spans`, a table RANGE-partitioned by UTC day. Trace ids are stored as `uuid` and span ids as `bigint`, both lossless (`agenttrace_trace_id()/agenttrace_trace_hex()` and `agenttrace_span_id()/agenttrace_span_hex()` convert to and from the OTLP hex form). The OpenTelemetry GenAI semantic conventions are pulled out into columns: operation, provider (`gen_ai.provider.name`, falling back to `gen_ai.system`), request/response model, input/output/cache-read tokens, tool name and call id, conversation id (`gen_ai.conversation.id` or `session.id`), agent name/id and error type. Everything else is kept as plain `jsonb` (attributes, resource, events, links, flattened from OTLP `AnyValue`s), lz4-compressed when the server supports it. Ingest is set-based (about 5,000 spans in 0.7 s on a 2-core server) and idempotent: a re-sent batch adds nothing.
+
+Analysis is plain SQL: `agenttrace_tree(trace_id)` returns the span tree with depth, path, offsets and self time (span time not covered by its children); the `agenttrace_traces` view has one row per trace (root span, services, duration, span and error counts, tokens, estimated cost, models); `agenttrace_rollup(bucket, from, to)` gives per-bucket counts, error rate, p50/p95/p99 latency, tokens and cost per service, operation, model and tool. Costs come from `agenttrace_model_pricing`, which ships empty: add your own prices per 1M tokens, keyed by a `LIKE` pattern on the model name.
+
+```sql
+CREATE EXTENSION pg_agenttrace;                    -- creates schema agenttrace
+SET search_path = agenttrace, public;
+SELECT agenttrace_ingest_otlp(pg_read_file('/tmp/export.json')::jsonb);  -- or via HTTP, below
+INSERT INTO agenttrace_model_pricing (model_pattern, input_per_mtok, output_per_mtok, cache_read_per_mtok)
+VALUES ('my-model%', 1.00, 4.00, 0.10);            -- your prices, per 1M tokens
+SELECT trace_id, root_name, duration_ms, span_count, has_error, total_tokens, est_cost, models
+  FROM agenttrace_traces_between(now() - interval '1 hour', now()) ORDER BY est_cost DESC NULLS LAST;
+SELECT depth, name, duration_ms, self_time_ms FROM agenttrace_tree('5b8efff798038103d269b633813fc60c');
+SELECT * FROM agenttrace_rollup('5 minutes', now() - interval '1 day', now());
+SELECT agenttrace_ingest_span('5b8efff798038103d269b633813fc60c', '00f067aa0ba902b7', 'chat my-model',
+         now(), now() + interval '2 s', attributes => '{"gen_ai.usage.input_tokens": 812}');
+```
+
+**Receiving traces over HTTP.** With `pg_restapi` preloaded, `POST /v1/traces` accepts OTLP/HTTP with JSON bodies (gzip too) and calls the ingest function in its own transaction as `pg_restapi.default_role`. That setting is required, and it must not be a superuser role; otherwise the endpoint answers 403. In `postgresql.conf`:
+
+```
+shared_preload_libraries = 'pg_restapi'
+pg_restapi.database = 'appdb'                  # where pg_agenttrace is installed
+pg_restapi.port = 4318                         # the usual OTLP/HTTP port
+pg_restapi.otlp_traces_function = 'agenttrace.agenttrace_ingest_otlp'
+pg_restapi.otlp_token = 'long-random-secret'   # requires Authorization: Bearer <token>
+pg_restapi.default_role = 'trace_writer'
+pg_restapi.max_body_size = '16MB'
+```
+
+Then point the agent framework's OpenTelemetry exporter at it (protobuf is not supported, so the protocol must be `http/json`):
+
+```
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://db-host:4318/v1/traces
+OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20long-random-secret
+OTEL_SERVICE_NAME=my-agent
+```
+
+(`%20` is how the OTel spec encodes the space in that header value; most SDKs also accept a literal space.)
+
+**Python SDK.** The Python `otlp` exporter always sends protobuf and ignores `OTEL_EXPORTER_OTLP_PROTOCOL`. Install the JSON exporter and select it instead (tested with SDK 1.45 / exporter 0.66b2, including `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip`):
+
+```
+pip install opentelemetry-sdk opentelemetry-exporter-otlp-json-http
+OTEL_TRACES_EXPORTER=otlp_json_http opentelemetry-instrument python my_agent.py
+# or in code: from opentelemetry.exporter.otlp.json.http.trace_exporter import OTLPSpanExporter
+```
+
+Agents that emit spans in bursts may need a larger SDK buffer (`OTEL_BSP_MAX_QUEUE_SIZE`, default 2048). Otherwise the SDK drops spans before sending them and logs "Queue full, dropping Span".
+
+**Roles.** Nothing is granted to `PUBLIC`. `agenttrace_grant_writer(role)` allows ingest only (the ingest functions are `SECURITY DEFINER`, so writers never touch the table directly); `agenttrace_grant_reader(role)` allows querying spans, traces, pricing and the analysis functions.
+
+```sql
+CREATE ROLE trace_writer;  SELECT agenttrace.agenttrace_grant_writer('trace_writer');
+CREATE ROLE trace_reader;  SELECT agenttrace.agenttrace_grant_reader('trace_reader');
+```
+
+**Partitions and retention.** Ingest creates a missing day's partition on demand (`agenttrace_spans_pYYYYMMDD`; there is no DEFAULT partition, and `SET agenttrace.auto_partition = off` turns the on-demand creation off). Pre-create days and drop old ones on a schedule, e.g. with `pg_cronjobs`: `agenttrace_ensure_partitions(current_date, current_date + 7)` and `agenttrace_drop_partitions('30 days')`; `agenttrace_partitions` lists ranges and sizes. To let `pg_tsmanage` manage them instead, run `SELECT pg_tsmanage_manage('agenttrace.agenttrace_spans', 'start_time', '1 day', '30 days')`: it uses the same names and UTC day boundaries, and ingest skips days it already covers. If another partition covers only part of a day, ingest creates partitions for just the uncovered hours (`agenttrace_spans_pYYYYMMDD_HH24MISS`). Because OTLP clients choose span timestamps, on-demand creation is limited. It only happens for days within `agenttrace.auto_partition_past_days` (default 31) before and `agenttrace.auto_partition_future_days` (default 2) after today, UTC, and for at most `agenttrace.auto_partition_max_new` (default 4) new days per batch. Batches outside those limits are rejected with HTTP 400; pre-create such days with `agenttrace_ensure_partitions()` (set the limits per role with `ALTER ROLE ... SET`). With `pg_dump`/`pg_restore`, the restore reports harmless "multiple primary keys" / "already exists" errors for the partition indexes (the parent table belongs to the extension, so attaching a partition already builds them); the data and indexes are restored correctly.
+
+**Graph and cold storage (optional).** If `pg_graph` is installed, `agenttrace_register_graph('traces')` registers spans as vertices (label `span`) and parent-to-child links as edges (label `parent_of`) in side tables `agenttrace_span_vertices` / `agenttrace_span_edges`, which ingest then keeps up to date; map spans to vertex ids through `agenttrace_span_vertices`. If `pg_parquetio` is installed, `agenttrace_export_partition('agenttrace.agenttrace_spans_p20261128', '/tmp/spans_20261128.parquet')` writes a day to Parquet (the directory must be in `pg_parquetio.allowed_paths`); upload it with `pg_objectstore`, e.g. `objectstore_put('s3://bucket/spans/20261128.parquet', pg_read_binary_file('/tmp/spans_20261128.parquet'), 'prod')`, before dropping the partition.
+
+**Use case:** Keep every agent run (LLM calls, tool calls, sub-agents, errors) in the database next to your application data, then answer "which conversations are slow or expensive, and why" with SQL.
+
 ### `pg_gpu` — GPU-offloaded vector ops
 
 GPU-offloaded vector operations: batch distance, top-K, and matrix multiply for high-throughput embedding workloads.
@@ -166,6 +232,37 @@ SELECT * FROM graph_sample_neighbors('social', ARRAY[42, 7], ARRAY[10, 5],
 
 **Use case:** Fraud rings, recommendation and supply-chain graphs kept in normal tables, queried with SQL, and sampled at a point in time to build leak-free GNN training sets.
 
+**OpenCypher (read-only subset, `pg_graph` 1.1).** `graph_cypher(graph, query, params jsonb DEFAULT '{}', as_of timestamptz DEFAULT NULL)` parses a Cypher query (hand-written C parser) and translates it into one SQL statement over the graph's registered vertex and edge tables; each result row is a `jsonb` object keyed by the `RETURN` aliases. `graph_cypher_sql(graph, query, params)` shows the generated SQL. Parameters are bound, never interpolated (`$name` becomes `$1->'name'` on the params `jsonb`), table and column names come from the pg_graph catalog and labels are checked against it, so queries are injection-safe; errors report the position in the query. With `as_of`, edge labels that have `valid_from`/`valid_to` columns only contribute edges valid at that time, as in `graph_bfs(..., as_of)`. Write clauses (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`, ...) are rejected as not supported.
+
+```sql
+SELECT * FROM graph_cypher('social',
+  'MATCH (a:person {name: $who})-[:follows*1..3]->(b:person)
+   WHERE b.city STARTS WITH $prefix AND NOT b.name IN $exclude
+   RETURN b.name AS name, count(*) AS paths ORDER BY paths DESC, name LIMIT 10',
+  '{"who": "Ada", "prefix": "San", "exclude": ["Bob"]}', as_of => '2025-06-01');
+--  {"name": "Grace", "paths": 3}
+--  ...
+SELECT * FROM graph_cypher('social', 'MATCH (p:person) OPTIONAL MATCH (p)-[f:follows]->(q)
+                                      WITH p, count(q) AS out WHERE out > 10 RETURN p, out');
+SELECT graph_cypher_sql('social', 'MATCH (a)-[:follows]->(b) RETURN a.name AS a, b.name AS b');
+```
+
+| Construct | Supported |
+|---|---|
+| Clauses | `MATCH` (comma-separated patterns), `OPTIONAL MATCH`, `WHERE`, `WITH` (projection, aggregation, `DISTINCT`, `ORDER BY`/`SKIP`/`LIMIT`, `WHERE`), `UNWIND`, `RETURN`, `UNION` / `UNION ALL` |
+| Node patterns | `(n)`, `(n:Label)`, `(:Label {prop: value})`, `{prop: $param}`; unlabeled nodes match every vertex label |
+| Relationships | `-[r:TYPE]->`, `<-[r]-`, undirected `-[r]-`, `-->`, `--`, several types `[:A\|B]`, inline `{prop: value}`; undirected edge labels match either arrow |
+| Variable length | `-[:T*]->`, `*2`, `*1..3`, `*..3`, `*2..`, `*0..2`; recursive CTE in which a relationship is never used twice (cycle-safe); unbounded upper limits are capped by `pg_graph.cypher_max_hops` (default 10); `r` is bound to the list of relationships |
+| Uniqueness | relationships matched by one `MATCH` are pairwise distinct (Cypher relationship isomorphism) |
+| Predicates | `=`, `<>`/`!=`, `<`, `<=`, `>`, `>=` (chainable: `a < b <= c` means `a < b AND b <= c`), `AND`, `OR`, `XOR`, `NOT`, `IS [NOT] NULL`, `IN` list or `$param`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` (whole-string POSIX regex), label tests `n:Label` / `r:TYPE`; openCypher precedence: `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` and `IS [NOT] NULL` bind tighter than comparisons (`x IN $l = false` is `(x IN $l) = false`), which bind tighter than `NOT`, `AND`, `XOR`, `OR` |
+| Expressions | literals (numbers, strings, booleans, `null`, lists, maps), `$params`, property access, `x[i]` / `m['key']`, `+ - * / % ^`, string and list `+`, `CASE` (simple and generic) |
+| Functions | `id`, `labels`, `type`, `properties`, `keys`, `coalesce`, `size`, `length`, `toLower`, `toUpper`, `toString`, `toInteger`, `toFloat`, `toBoolean`, `abs`, `trim`, `head`, `last`, `exists` |
+| Aggregates | `count(*)`, `count(x)`, `collect`, `sum`, `avg`, `min`, `max` (with `DISTINCT`), implicit grouping by the non-aggregated items |
+| Results | nodes as `{"id", "label", "properties"}`, relationships as `{"id", "type", "start", "end", "properties"}`; columns without `AS` are named by their expression text |
+| Not supported | write clauses, named paths `p = (...)`, `shortestPath()`, pattern expressions and `EXISTS {}` subqueries, list comprehensions, list slices, `CALL` procedures, map projections |
+
+Values follow Cypher semantics: comparing values of different types yields `null`, integer division truncates. Numbers, strings, booleans and lists are orderable; lists compare lexicographically element by element (`[2] < [1, 5]` is false, `[1] < [1, 0]` is true) and are incomparable (`null`) when an element pair before the first difference is (`[1, 2] < [1, null]`); maps, nodes and relationships are incomparable. `ORDER BY`, `min()` and `max()` use Cypher's global sort order (maps, nodes, relationships, lists, strings, booleans, numbers, then `null`). Every vertex a pattern matches is read as the calling user: an anonymous node such as `()` in `(p)-[:WORKS_AT]->()` is not joined when foreign keys guarantee it exists, but still probed with `EXISTS` on its vertex table, so table privileges and row-level security on that table apply. Inline property filters run on each row's JSON properties, so very large vertex tables are best entered through a selective `id(n) = $id` or a pattern that starts from an already-bound node.
+
 ### `pg_context` — Entity disambiguation & reranking
 
 Entity disambiguation and context-aware search reranking. A term can have several registered senses; the surrounding text picks one by counting each sense's context cues (domain, type, keywords, and its `pg_ontology` neighbours). Requires `pg_ontology`.
@@ -180,6 +277,50 @@ SELECT * FROM context_rerank(:candidates, 'Apple invoice status');    -- boosts/
 ```
 
 **Use case:** Disambiguate homonyms and rerank search results based on contextual intent.
+
+### `pg_agentmem` — Long-term agent memory with hybrid recall
+
+Long-term memory for AI agents. Memories are scoped by `tenant_id`, `user_id`, `agent_id` and `session_id` (a NULL level means "shared at the broader level", so a session sees its user's and tenant's memories), deduplicated by normalized content, and versioned in time: `agentmem_update()` (or `supersedes =>`) closes the old version instead of deleting it, so `agentmem_history()` lists every version and every recall can run `as_of` any past time. Entities mentioned by memories and weighted, time-versioned relations between them form a context graph. `agentmem_recall()` fuses five signals with weighted Reciprocal Rank Fusion — vector cosine similarity, keyword (`ts_rank_cd`, any query word may match), graph proximity (entities named in the query, found by name or alias, expanded N hops over the relations), recency (exponential half-life) and importance — and returns every per-signal score. `agentmem_context()` turns the top memories into one prompt-ready text block within an approximate token budget. Pure SQL/PL/pgSQL with no required dependencies; optional integrations: `agentmem_register_graph()` registers the memory graph with `pg_graph` (query it with `graph_cypher()`), and `agentmem_configure(embedding_model => 'name@version')` makes memories and queries that come without a vector get embedded through `pg_embeddings`.
+
+```sql
+CREATE EXTENSION pg_agentmem;
+SELECT agentmem_remember(tenant_id => 'acme', user_id => 'u42', content => 'Ada prefers morning meetings',
+                         kind => 'preference', entities => '["Ada"]', embedding => :vec, importance => 0.8);
+SELECT agentmem_link('Ada', 'works_on', 'Apollo', tenant_id => 'acme');
+SELECT agentmem_update(17, 'Ada prefers afternoon meetings');        -- supersede: v1 is kept as history
+SELECT * FROM agentmem_history(17);
+SELECT id, content, score, semantic, keyword, graph, recency, importance
+  FROM agentmem_recall(tenant_id => 'acme', user_id => 'u42', query => 'When should I meet Ada?',
+                       query_embedding => :qvec, k => 5,
+                       filters => '{"kinds": ["preference", "fact"], "metadata": {"project": "apollo"}}',
+                       weights => '{"graph": 1.5, "half_life_hours": 72}');
+SELECT agentmem_context(tenant_id => 'acme', user_id => 'u42', query => 'Ada', token_budget => 500);
+SELECT * FROM agentmem_recall(user_id => 'u42', query => 'Ada', as_of => '2026-01-01');   -- what was known then
+SELECT agentmem_forget(17);                     -- soft: closes the version; hard => true deletes all versions
+SELECT agentmem_configure(notify => true);      -- pg_notify('agentmem', '{"op": "remember", "id": .., "scope": {..}}')
+SELECT agentmem_register_graph('memory');       -- needs pg_graph
+SELECT * FROM graph_cypher('memory', 'MATCH (m:Memory)-[:MENTIONS]->(:Entity {name: $e})
+                                      WHERE m.valid_to IS NULL RETURN m.content AS memory', '{"e": "Ada"}');
+```
+
+| Function | Purpose |
+|---|---|
+| `agentmem_remember(tenant_id, user_id, agent_id, session_id, content, kind, metadata, entities, embedding, importance, supersedes, source, observed_at)` | store a memory; identical normalized content in the same scope returns the existing id and bumps it (access count, highest importance, merged metadata); `entities` is a jsonb array of names or `{"name", "kind", "aliases", "role"}` objects; `source` holds provenance such as OTel `trace_id`/`span_id`; `observed_at` back-dates `valid_from` |
+| `agentmem_update(id, content, ...)` | new version; omitted fields, scope and entity links are carried over (links by entity id, with their roles) |
+| `agentmem_forget(id, hard DEFAULT false)` | soft: close the current version (still visible `as_of` earlier); hard: delete every version |
+| `agentmem_history(id)` | all versions, oldest first |
+| `agentmem_entity(name, kind, tenant_id, aliases, metadata)`, `agentmem_link(src, relation, dst, weight, tenant_id, ...)`, `agentmem_unlink(src, relation, dst, tenant_id)` | entities (resolved by name or alias, case and punctuation insensitive) and versioned relations (relation names are trimmed); see **Tenancy** |
+| `agentmem_recall(tenant_id, user_id, agent_id, session_id, query, query_embedding, k, filters, as_of, weights, read_only)` | hybrid recall; updates `access_count`/`last_accessed` of the returned memories unless `read_only` |
+| `agentmem_context(tenant_id, user_id, agent_id, session_id, query, token_budget, k, ...)` | prompt-ready text block (about chars/4 tokens) |
+| `agentmem_configure(notify, embedding_model)`, `agentmem_register_graph(graph_name)`, `agentmem_default_weights()` | settings and integrations |
+
+**Tenancy.** Calls with a `tenant_id` only read and write that tenant's entities and relations; global entities (`tenant_id` NULL, created by calls without a tenant) are never modified from a tenant. When a name is unknown in the tenant but matches a global entity, the tenant gets its own *overlay* entity (`global_id` = the global entity) that starts as a copy of the global entity's name, kind, aliases and metadata; the tenant's aliases, metadata, mentions and relations go to the overlay, so they never show up in other tenants' entity resolution, recall or the `agentmem_register_graph()` graph. Recall treats an overlay and its global entity as one node, so relations between global entities (world knowledge) still connect a tenant's memories. `agentmem_unlink()` closes only relations between entities of the caller's scope.
+
+**Scoring.** For each memory, `score = Σ wₛ / (rrf_k + rankₛ)` over the signals that ranked it. Semantic, keyword and graph each rank their own top candidates (`pool`, default `max(5k, 50)`); when any of them is active only the memories they retrieve are ranked, otherwise (no query) every visible memory is, by recency and importance. Recency is `0.5 ^ (age_hours / half_life_hours)` with the age measured from `valid_from` to `as_of`. The graph score of a memory is the sum, over its entities, of `graph_decay ^ hops × Π min(weight, 1)` along the strongest relation path (at most `graph_hops` hops) from an entity named in the query (or listed in `filters.entities`); relations are followed in both directions, only if valid at `as_of` and only between entities visible to the recall (the tenant's and global ones). The walk is a breadth-first relaxation that keeps the best strength per entity, so its cost grows with hops × relations, not with the number of paths; `graph_decay` must be between 0 and 1. Defaults (`agentmem_default_weights()`): `semantic` 1.0, `keyword` 1.0, `graph` 0.8, `recency` 0.3, `importance` 0.2, `rrf_k` 60, `half_life_hours` 168, `graph_hops` 2, `graph_decay` 0.5; a weight of 0 switches a signal off. `filters` keys: `metadata` (jsonb containment), `kinds`/`kind`, `from`/`to` (on `valid_from`), `min_importance`, `entities`, `scope` (`inherit`, the default: a NULL argument level matches every value and memories with a NULL level are inherited; `exact`: every level must match exactly, a NULL argument matching only NULL, so `exact` without `tenant_id` sees only global memories).
+
+**Indexes and embeddings.** GIN indexes cover the `tsvector` column and `metadata`, B-trees the scope columns and validity ranges, and a GIN index on normalized entity names finds the entities named in a query. The `embedding` column is a dimension-agnostic `vector` (semantic recall only compares vectors of the query's dimension); once an installation settles on one model, fix the dimension and add an HNSW index: `ALTER TABLE agentmem_memories ALTER COLUMN embedding TYPE vector(1536); CREATE INDEX ON agentmem_memories USING hnsw (embedding vector_cosine_ops);`. Keyword search uses the `english` text search configuration. Notifications (`agentmem_configure(notify => true)`) carry ids and scope only, never content, and are sent at commit; no HTTP is done from the database.
+
+**Use case:** Give agents durable per-user memory that knows what was true when, and retrieves by meaning, words, related people and projects, and freshness at once — explorable as a graph with Cypher.
 
 ### `pg_intent` — Intent classification & why-indexing
 
@@ -277,15 +418,31 @@ SELECT unified_flush('clicks');
 
 ### `pg_columnar` — Columnar table storage
 
-Columnar storage table access method with per-column zstd compression for analytical workloads.
+Columnar table access method (`USING columnar`) for analytical tables. Rows are stored in stripes (default 150,000 rows) split into chunk groups (default 10,000 rows); inside a chunk group every column is an independently compressed chunk (`none`, `pglz`, `lz4` or `zstd` with a level — lz4/zstd when the server is built with them), so a scan reads and decompresses only the columns it references. Per-chunk min/max values let the `ColumnarScan` custom scan skip chunk groups that cannot satisfy simple `column <op> constant` quals (`EXPLAIN ANALYZE` shows `Columnar Chunk Groups Removed by Filter`), and the scan runs in parallel over stripes.
+
+Stripe, chunk-group and chunk metadata live in ordinary heap tables (schema `aloha_columnar`), so columnar tables are fully transactional: rows of aborted transactions and rolled-back savepoints are invisible, and a transaction sees its own uncommitted rows. Per-chunk min/max values are tagged with the type and collation they were computed with and are ignored after an `ALTER COLUMN ... TYPE` that doesn't rewrite the table (binary-coercible type or collation-only changes), so skipping never hides rows.
+
+**Row-level DML and locking.** `DELETE`, `UPDATE` (delete + insert of a new row version, with `RETURNING`) and row locks are recorded per row in `aloha_columnar.row_state` and use heap's own tuple locking on those records, so they behave like heap: operations on different rows never block each other or deadlock (also within one chunk group); `SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE` follow heap's conflict rules, including `NOWAIT` and `SKIP LOCKED` at row granularity; foreign key checks (`FOR KEY SHARE`) block only deleting the referenced row. A writer that meets a row being changed by another transaction waits for it; if that transaction deleted the row it is skipped, and if it updated the row, `READ COMMITTED` follows the update chain to the new version and re-checks it (EvalPlanQual), while `REPEATABLE READ`/`SERIALIZABLE` raise a serialization failure; a row moved to another partition raises the usual error. Unique checks wait for in-progress inserters and deleters. Deletions whose transaction is visible to every snapshot are folded into compact per-chunk-group bitmaps by `VACUUM` (autovacuum does this too), which also removes unused lock records; until then each deleted row costs about 90 bytes of `row_state` and scans read those records (deleting 1M of 2M rows takes ~3.3 s and ~90 MB of `row_state`, scans run ~1.5x slower until the next `VACUUM` folds them, ~0.5 s). btree, hash, GiST and GIN indexes work (index, index-only and bitmap scans), including `PRIMARY KEY`/`UNIQUE` constraints that see other sessions' uncommitted inserts, `ON CONFLICT`, foreign keys and `CREATE INDEX CONCURRENTLY`; BRIN is not supported. Also supported: `COPY`, `CREATE TABLE AS`, materialized views, partitions and inheritance children, temporary/unlogged tables, `ALTER TABLE ... SET ACCESS METHOD columnar|heap`, `ADD/DROP COLUMN`, rewrites, `TABLESAMPLE`, `ANALYZE` and crash-safe WAL logging of all data pages.
+
+Plain `VACUUM` folds deletions, updates statistics, freezes preserved transaction ids and truncates space left behind by aborted writes; `VACUUM FULL` (or `CLUSTER ... USING index`) rewrites the table and is the way to reclaim the space of deleted rows and compact small stripes. Like heap's, the rewrite is MVCC-safe: rows still visible to some snapshot are kept, and their original inserting and deleting transactions are preserved, so a snapshot taken before the rewrite sees exactly the same rows afterwards. Settings: `pg_columnar.compression`, `pg_columnar.compression_level`, `pg_columnar.stripe_row_limit` and `pg_columnar.chunk_group_row_limit` (defaults for newly written stripes), `pg_columnar.enable_custom_scan`, `pg_columnar.enable_chunk_group_filtering` and `pg_columnar.enable_parallel_scan`. Functions: `pg_columnar_set_options()`, `pg_columnar_reset_options()` and `pg_columnar_get_options()` for per-table overrides, `pg_columnar_info()`, `pg_columnar_stripes()`, `pg_columnar_chunk_groups()`, `pg_columnar_chunks()` and the `pg_columnar_tables` view for introspection.
+
+Limitations: each `INSERT` statement (and each `UPDATE` statement, for the new row versions) writes at least one stripe, so load data in batches (`COPY`, `INSERT ... SELECT`, multi-row `VALUES`) and use `VACUUM FULL` to compact tables built by many small statements. An `UPDATE` always takes the strongest row lock on the old row (heap takes a weaker one when no key column changes), so it waits for concurrent foreign key checks on that row. Deleted rows' data stays in the file until `VACUUM FULL`. `TRUNCATE` and `ALTER TABLE` rewrites are not MVCC-safe (as with heap). Serializable transactions get no row-level predicate locks on columnar tables. Logical replication of columnar tables is not supported. Version 2.0 changes the on-disk format: tables written by 1.0 must be converted to heap with 1.0 before `ALTER EXTENSION pg_columnar UPDATE`.
 
 ```sql
 CREATE EXTENSION pg_columnar;
-CREATE TABLE events_col (id bigint, ts timestamptz, payload jsonb) USING columnar;
-SELECT * FROM pg_columnar_info('events_col');
+CREATE TABLE events_col (id bigint PRIMARY KEY, ts timestamptz, payload jsonb) USING columnar;
+SELECT pg_columnar_set_options('events_col', compression => 'zstd', compression_level => 9);
+COPY events_col FROM '/data/events.csv' WITH (FORMAT csv);
+SELECT count(*) FROM events_col WHERE ts >= now() - interval '1 day';  -- skips old chunk groups
+DELETE FROM events_col WHERE payload->>'status' = 'test';
+SELECT * FROM pg_columnar_info('events_col');      -- stripes, rows, deleted rows, compression ratio
+SELECT * FROM pg_columnar_stripes('events_col');
+VACUUM events_col;                                  -- fold deletions into bitmaps
+VACUUM FULL events_col;                             -- reclaim space, compact stripes
+ALTER TABLE legacy_events SET ACCESS METHOD columnar;
 ```
 
-**Use case:** Store large analytical tables compressed and scan only the columns a query needs.
+**Use case:** Store large analytical tables compressed, scan only the columns and chunk groups a query needs, and still correct, index and constrain them like ordinary tables.
 
 ### `pg_ndarray` — Chunked N-d arrays with server-side math
 
@@ -414,15 +571,16 @@ SELECT graphql_schema();
 
 ### `pg_restapi` — Auto-generated REST API
 
-Auto-generated REST API served by a background-worker HTTP server, also callable from SQL.
+Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
 
 ```sql
 CREATE EXTENSION pg_restapi;
 SELECT pg_restapi_handle('GET', '/api/users');
 SELECT * FROM pg_restapi_endpoints();
+SELECT * FROM pg_restapi_status();
 ```
 
-**Use case:** Stand up a CRUD REST API over your schema with no application server.
+**Use case:** Stand up a CRUD REST API over your schema with no application server, or an OTLP endpoint that writes agent traces straight into the database.
 
 ### `pg_http` — HTTP client
 
@@ -957,6 +1115,28 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### 21.2.0 — November 2026
+
+- **AI agent traces.** New `pg_agenttrace` stores OpenTelemetry spans in daily partitions, with the GenAI semantic-convention fields (model, provider, token counts, tool, conversation, agent) in their own columns. Trace ids are stored as `uuid` and span ids as `bigint`, without loss. It provides span trees with self time, per-trace summaries, latency/token/cost rollups (from a pricing table you fill in), retention, Parquet export and optional `pg_graph` registration.
+- **OTLP receiver** (Linux and macOS; `pg_restapi` is not built on Windows, where traces can be ingested through SQL). `pg_restapi` accepts `POST /v1/traces` (OTLP/HTTP with JSON bodies, optionally gzip), behind an optional bearer token. Tested with the OpenTelemetry Python SDK; see the `pg_agenttrace` section for exporter settings. The HTTP layer also got chunked bodies, `Expect: 100-continue`, a configurable body limit (`pg_restapi.max_body_size`), `pg_restapi.listen_address`, and fixes for a use-after-free, connection bookkeeping and silent drops of large requests.
+- **`pg_restapi` security fix.** The table API used to switch to any role named in the client's `X-PG-Role` header from a superuser worker, so any client could act as any role, superuser included. Now the header only selects roles listed in the new `pg_restapi.allowed_roles`. Superuser roles are refused, and the table API and the OTLP receiver are disabled until `pg_restapi.default_role` is set. The new `pg_restapi.api_token` can require a bearer token on `/api/`.
+- **`pg_columnar` 2.0 — a new columnar engine.**
+  - Transactional, MVCC-correct storage with metadata in heap tables. The old ~200-stripe limit is gone.
+  - Per-column compression (none, pglz, lz4 or zstd, with levels); scans read only the columns they need and skip chunk groups by min/max (shown in EXPLAIN).
+  - UPDATE, DELETE and ON CONFLICT, with row-level locks (all four modes, NOWAIT, SKIP LOCKED) and READ COMMITTED update chains like heap.
+  - btree, hash, GiST and GIN indexes (primary keys, unique constraints and foreign keys work).
+  - Parallel scans; VACUUM FULL / CLUSTER compaction that keeps old snapshots consistent.
+  - Introspection functions and views.
+- **`pg_graph` 1.1 — Cypher.** `graph_cypher(graph, query, params)` runs a read-only subset of openCypher (MATCH / OPTIONAL MATCH, variable-length paths, WHERE, WITH, UNWIND, aggregates, ORDER BY / SKIP / LIMIT, UNION) as SQL over the graph's tables, with parameters bound safely and privileges and RLS applied. `graph_cypher_sql()` shows the generated SQL.
+- **New `pg_agentmem`: agent memory.**
+  - Scoped memories (tenant / user / agent / session) with version history queryable as of any time, plus deduplication and an entity graph.
+  - `agentmem_recall()` combines vector similarity, keyword match, graph proximity, recency and importance with reciprocal-rank fusion; `agentmem_context()` fills a prompt within a token budget.
+  - Optional `pg_embeddings` and `pg_graph` integration, and `pg_notify` events.
+- **Upgrade note:**
+  - **Upgrading:** there is no catalog change, so 21.1 clusters run on the 21.2 binaries as they are. Run `ALTER EXTENSION pg_graph UPDATE` in databases that use `pg_graph`.
+  - **`pg_columnar`:** `ALTER EXTENSION pg_columnar UPDATE` (1.0 → 2.0) refuses while columnar tables exist. Convert them with `ALTER TABLE ... SET ACCESS METHOD heap` first, then convert back after the update.
+  - **`pg_restapi`:** set `pg_restapi.default_role` (and `pg_restapi.allowed_roles` if clients use `X-PG-Role`) before upgrading.
 
 ### 21.1.0 — November 2026
 

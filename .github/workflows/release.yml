@@ -259,6 +259,19 @@ jobs:
             -c "CREATE EXTENSION pg_compat19" \
             -c "CREATE EXTENSION pg_vector" \
             -c "SELECT '[3,4]'::vector <-> '[0,0]'::vector AS l2" \
+            -c "CREATE EXTENSION pg_columnar" \
+            -c "CREATE TABLE smoke_col (id int PRIMARY KEY, v text) USING columnar" \
+            -c "INSERT INTO smoke_col SELECT g, repeat('x', g % 50) FROM generate_series(1, 50000) g" \
+            -c "DELETE FROM smoke_col WHERE id % 2 = 0" \
+            -c "UPDATE smoke_col SET v = 'u' WHERE id = 1" \
+            -c "SELECT count(*) AS columnar_rows, sum(id) AS columnar_sum FROM smoke_col" \
+            -c "SELECT v FROM smoke_col WHERE id = 1" \
+            -c "VACUUM FULL smoke_col" \
+            -c "CREATE EXTENSION pg_graph" \
+            -c "CREATE EXTENSION pg_agenttrace" \
+            -c "SELECT agenttrace.agenttrace_ingest_span('5b8efff798038103d269b633813fc60c', '0000000000000001', 'smoke', now()) AS span_ingested" \
+            -c "CREATE EXTENSION pg_agentmem" \
+            -c "SELECT agentmem_remember(content => 'smoke test memory') > 0 AS memory_saved" \
             -c "CREATE EXTENSION pg_python CASCADE" \
             -c "SELECT python_eval('import sys, ssl, sqlite3, json; return [sys.version.split()[0], sys.prefix]')" \
             -c "SELECT python_eval('return {\"sum\": args[\"a\"] + args[\"b\"]}', '{\"a\":2,\"b\":3}')" \
@@ -349,6 +362,19 @@ jobs:
             -c "CREATE EXTENSION pg_compat19" \
             -c "CREATE EXTENSION pg_vector" \
             -c "SELECT '[3,4]'::vector <-> '[0,0]'::vector AS l2" \
+            -c "CREATE EXTENSION pg_columnar" \
+            -c "CREATE TABLE smoke_col (id int PRIMARY KEY, v text) USING columnar" \
+            -c "INSERT INTO smoke_col SELECT g, repeat('x', g % 50) FROM generate_series(1, 50000) g" \
+            -c "DELETE FROM smoke_col WHERE id % 2 = 0" \
+            -c "UPDATE smoke_col SET v = 'u' WHERE id = 1" \
+            -c "SELECT count(*) AS columnar_rows, sum(id) AS columnar_sum FROM smoke_col" \
+            -c "SELECT v FROM smoke_col WHERE id = 1" \
+            -c "VACUUM FULL smoke_col" \
+            -c "CREATE EXTENSION pg_graph" \
+            -c "CREATE EXTENSION pg_agenttrace" \
+            -c "SELECT agenttrace.agenttrace_ingest_span('5b8efff798038103d269b633813fc60c', '0000000000000001', 'smoke', now()) AS span_ingested" \
+            -c "CREATE EXTENSION pg_agentmem" \
+            -c "SELECT agentmem_remember(content => 'smoke test memory') > 0 AS memory_saved" \
             -c "CREATE EXTENSION pg_python CASCADE" \
             -c "SELECT python_eval('import sys, ssl, sqlite3, json; return [sys.version.split()[0], sys.prefix]')" \
             -c "SELECT python_eval('return {\"sum\": args[\"a\"] + args[\"b\"]}', '{\"a\":2,\"b\":3}')" \

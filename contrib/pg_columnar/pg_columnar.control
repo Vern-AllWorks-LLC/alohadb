@@ -1,5 +1,5 @@
 # pg_columnar extension
-comment = 'Columnar storage table access method with per-column zstd compression'
-default_version = '1.0'
+comment = 'Columnar table access method: compressed column chunks, chunk-group skipping, MVCC deletes/updates, indexes'
+default_version = '2.0'
 module_pathname = '$libdir/pg_columnar'
-relocatable = true
+relocatable = false

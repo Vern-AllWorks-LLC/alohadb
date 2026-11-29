@@ -4,6 +4,7 @@ pg_restapi_sources = files(
   'pg_restapi.c',
   'restapi_http.c',
   'restapi_handler.c',
+  'restapi_otlp.c',
 )
 
 if host_system == 'windows'
@@ -12,10 +13,18 @@ if host_system == 'windows'
     '--FILEDESC', 'pg_restapi - auto-generated REST API with HTTP background worker',])
 endif
 
+# zlib (optional) lets the OTLP receiver accept gzip-compressed bodies
+pg_restapi_deps = []
+if zlib.found()
+  pg_restapi_deps += zlib
+endif
+
 pg_restapi = shared_module('pg_restapi',
   pg_restapi_sources,
   c_pch: pch_postgres_h,
-  kwargs: contrib_mod_args,
+  kwargs: contrib_mod_args + {
+    'dependencies': contrib_mod_args['dependencies'] + pg_restapi_deps,
+  },
 )
 contrib_targets += pg_restapi
 
@@ -24,3 +33,14 @@ install_data(
   'pg_restapi--1.0.sql',
   kwargs: contrib_data_args,
 )
+
+tests += {
+  'name': 'pg_restapi',
+  'sd': meson.current_source_dir(),
+  'bd': meson.current_build_dir(),
+  'regress': {
+    'sql': [
+      'pg_restapi',
+    ],
+  },
+}

@@ -5,7 +5,8 @@
  *
  *	  Provides an auto-generated REST API for PostgreSQL tables,
  *	  served by a background worker running a TCP HTTP server.
- *	  Supports GET/POST/PUT/DELETE mapped to SELECT/INSERT/UPDATE/DELETE.
+ *	  Supports GET/POST/PUT/DELETE mapped to SELECT/INSERT/UPDATE/DELETE,
+ *	  plus an optional OTLP/HTTP (JSON) trace receiver at /v1/traces.
  *
  *	  Patent note: PostgREST (MIT, 2014) is extensive prior art.
  *
@@ -27,16 +28,19 @@
  * ---------------------------------------------------------------- */
 
 #define RESTAPI_DEFAULT_PORT		8432
-#define RESTAPI_MAX_REQUEST_SIZE	(1024 * 1024)	/* 1 MB */
 #define RESTAPI_MAX_CONNECTIONS		64
 #define RESTAPI_PATH_PREFIX			"/api/"
 #define RESTAPI_PATH_PREFIX_LEN		5
-#define RESTAPI_MAX_BODY_SIZE		RESTAPI_MAX_REQUEST_SIZE
+#define RESTAPI_MAX_HEADER_SIZE		(64 * 1024)		/* request line + headers */
+#define RESTAPI_CHUNK_OVERHEAD		(64 * 1024)		/* allowance for chunk framing */
+#define RESTAPI_DEFAULT_MAX_BODY_KB	16384			/* pg_restapi.max_body_size */
+#define RESTAPI_MAX_MAX_BODY_KB		(512 * 1024)	/* stays below MaxAllocSize */
 #define RESTAPI_READ_BUF_SIZE		8192
 #define RESTAPI_WRITE_BUF_SIZE		(1024 * 1024)
 #define RESTAPI_LISTEN_BACKLOG		16
 #define RESTAPI_POLL_TIMEOUT_MS		1000
 #define RESTAPI_DEFAULT_LIMIT		100
+#define RESTAPI_OTLP_TRACES_PATH	"/v1/traces"
 
 /* ----------------------------------------------------------------
  * Connection state machine
@@ -58,10 +62,15 @@ typedef struct RestApiRequest
 {
 	char		method[8];			/* GET, POST, PUT, DELETE */
 	char		path[256];			/* e.g., /api/users/42 */
-	char	   *body;				/* request body (JSON), palloc'd */
+	char	   *body;				/* request body, palloc'd and NUL-terminated
+									 * (binary bodies may contain NULs) */
 	int			body_len;			/* length of body */
 	char		role[NAMEDATALEN];	/* from X-PG-Role header */
 	int			content_length;		/* from Content-Length header */
+	bool		chunked;			/* Transfer-Encoding: chunked */
+	char		content_type[128];	/* Content-Type header */
+	char		content_encoding[64];	/* Content-Encoding header */
+	char		authorization[1024];	/* Authorization header */
 } RestApiRequest;
 
 /* ----------------------------------------------------------------
@@ -89,6 +98,11 @@ typedef struct RestApiConn
 	char		   *write_buf;		/* outgoing data buffer */
 	int				write_len;		/* bytes in write_buf */
 	int				write_pos;		/* bytes already sent */
+	int				header_len;		/* bytes up to and including the blank
+									 * line; 0 while headers are incomplete */
+	int				content_length;	/* declared body length */
+	bool			chunked;		/* Transfer-Encoding: chunked */
+	int				error_status;	/* early error (400/411/413/431), or 0 */
 } RestApiConn;
 
 /* ----------------------------------------------------------------
@@ -99,6 +113,21 @@ extern int	restapi_port;
 extern char *restapi_database;
 extern char *restapi_default_role;
 extern char *restapi_schema;
+extern char *restapi_listen_address;
+extern int	restapi_max_body_size;	/* kB */
+extern char *restapi_otlp_traces_function;
+extern char *restapi_otlp_token;
+extern char *restapi_api_token;
+extern char *restapi_allowed_roles;
+
+/* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
+extern bool restapi_bearer_ok(const char *authorization, const char *token);
+
+/* {"error": message} response for the table API (restapi_handler.c) */
+extern RestApiResponse *restapi_error_response(int status_code, const char *message);
+
+/* pg_restapi.max_body_size in bytes */
+#define RESTAPI_MAX_BODY_BYTES()	((int) ((int64) restapi_max_body_size * 1024))
 
 /* ----------------------------------------------------------------
  * Background worker entry point (exported for postmaster)
@@ -127,5 +156,14 @@ extern char *http_format_response(RestApiResponse *resp, int *out_len);
  * ---------------------------------------------------------------- */
 
 extern RestApiResponse *restapi_handle_request(RestApiRequest *req);
+
+/* ----------------------------------------------------------------
+ * OTLP/HTTP receiver (restapi_otlp.c)
+ * ---------------------------------------------------------------- */
+
+extern RestApiResponse *restapi_otlp_error(int status_code, int grpc_code,
+										   const char *message);
+extern RestApiResponse *restapi_handle_otlp(RestApiRequest *req,
+											MemoryContext resp_cxt);
 
 #endif							/* ALOHADB_RESTAPI_H */
