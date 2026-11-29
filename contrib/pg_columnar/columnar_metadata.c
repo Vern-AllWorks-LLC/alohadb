@@ -320,7 +320,9 @@ columnar_deserialize_datum(bytea *bytes, Form_pg_attribute attr)
 	{
 		char		buf[sizeof(Datum)];
 
-		Assert(len == attr->attlen);
+		if (len != (Size) attr->attlen || len > sizeof(Datum))
+			elog(ERROR, "columnar: corrupt min/max value for column \"%s\" (%zu bytes, expected %d)",
+				 NameStr(attr->attname), len, attr->attlen);
 		memcpy(buf, VARDATA_ANY(bytes), len);
 		return fetch_att(buf, true, attr->attlen);
 	}
