@@ -1116,6 +1116,28 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
+### 21.2.0 — November 2026
+
+- **AI agent traces.** New `pg_agenttrace` stores OpenTelemetry spans in daily partitions, with the GenAI semantic-convention fields (model, provider, token counts, tool, conversation, agent) in their own columns. Trace ids are stored as `uuid` and span ids as `bigint`, without loss. It provides span trees with self time, per-trace summaries, latency/token/cost rollups (from a pricing table you fill in), retention, Parquet export and optional `pg_graph` registration.
+- **OTLP receiver.** `pg_restapi` accepts `POST /v1/traces` (OTLP/HTTP with JSON bodies, optionally gzip), behind an optional bearer token. Tested with the OpenTelemetry Python SDK; see the `pg_agenttrace` section for exporter settings. The HTTP layer also got chunked bodies, `Expect: 100-continue`, a configurable body limit (`pg_restapi.max_body_size`), `pg_restapi.listen_address`, and fixes for a use-after-free, connection bookkeeping and silent drops of large requests.
+- **`pg_restapi` security fix.** The table API used to switch to any role named in the client's `X-PG-Role` header from a superuser worker, so any client could act as any role, superuser included. Now the header only selects roles listed in the new `pg_restapi.allowed_roles`. Superuser roles are refused, and the table API and the OTLP receiver are disabled until `pg_restapi.default_role` is set. The new `pg_restapi.api_token` can require a bearer token on `/api/`.
+- **`pg_columnar` 2.0 — a new columnar engine.**
+  - Transactional, MVCC-correct storage with metadata in heap tables. The old ~200-stripe limit is gone.
+  - Per-column compression (none, pglz, lz4 or zstd, with levels); scans read only the columns they need and skip chunk groups by min/max (shown in EXPLAIN).
+  - UPDATE, DELETE and ON CONFLICT, with row-level locks (all four modes, NOWAIT, SKIP LOCKED) and READ COMMITTED update chains like heap.
+  - btree, hash, GiST and GIN indexes (primary keys, unique constraints and foreign keys work).
+  - Parallel scans; VACUUM FULL / CLUSTER compaction that keeps old snapshots consistent.
+  - Introspection functions and views.
+- **`pg_graph` 1.1 — Cypher.** `graph_cypher(graph, query, params)` runs a read-only subset of openCypher (MATCH / OPTIONAL MATCH, variable-length paths, WHERE, WITH, UNWIND, aggregates, ORDER BY / SKIP / LIMIT, UNION) as SQL over the graph's tables, with parameters bound safely and privileges and RLS applied. `graph_cypher_sql()` shows the generated SQL.
+- **New `pg_agentmem`: agent memory.**
+  - Scoped memories (tenant / user / agent / session) with version history queryable as of any time, plus deduplication and an entity graph.
+  - `agentmem_recall()` combines vector similarity, keyword match, graph proximity, recency and importance with reciprocal-rank fusion; `agentmem_context()` fills a prompt within a token budget.
+  - Optional `pg_embeddings` and `pg_graph` integration, and `pg_notify` events.
+- **Upgrade note:**
+  - **Upgrading:** there is no catalog change, so 21.1 clusters run on the 21.2 binaries as they are. Run `ALTER EXTENSION pg_graph UPDATE` in databases that use `pg_graph`.
+  - **`pg_columnar`:** `ALTER EXTENSION pg_columnar UPDATE` (1.0 → 2.0) refuses while columnar tables exist. Convert them with `ALTER TABLE ... SET ACCESS METHOD heap` first, then convert back after the update.
+  - **`pg_restapi`:** set `pg_restapi.default_role` (and `pg_restapi.allowed_roles` if clients use `X-PG-Role`) before upgrading.
+
 ### 21.1.0 — November 2026
 
 - **Xue is the bundled Python runtime.** PL/Python and `pg_python` in the prebuilt packages now run on [Xue](https://vernallworks.com/docs-xue.php) 1.2.0 — CPython **3.15.2** (standard build, with the GIL) plus the `xue` library — on every platform. It replaces CPython 3.12 (Linux/macOS) and the MinGW CPython (Windows). On Windows, PL/Python now uses the standard MSVC-built CPython, so binary wheels from PyPI install with `pip`.
