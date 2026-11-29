@@ -1,0 +1,156 @@
+--
+-- pg_agentmem: optional integrations (pg_graph / graph_cypher, pg_embeddings)
+--
+CREATE EXTENSION IF NOT EXISTS pg_agentmem;
+NOTICE:  extension "pg_agentmem" already exists, skipping
+SET timezone = 'UTC';
+-- without pg_graph
+SELECT agentmem_register_graph('mem');
+ERROR:  agentmem_register_graph requires the pg_graph extension
+HINT:  CREATE EXTENSION pg_graph;
+CONTEXT:  PL/pgSQL function agentmem_register_graph(text) line 9 at RAISE
+-- ---------------- pg_graph ----------------
+CREATE EXTENSION pg_graph;
+SELECT agentmem_register_graph('mem');
+ agentmem_register_graph 
+-------------------------
+ mem
+(1 row)
+
+SELECT kind, label, table_name FROM graph_describe('mem') ORDER BY kind DESC, label;
+  kind  |     label     |        table_name         
+--------+---------------+---------------------------
+ vertex | Entity        | agentmem_entities
+ vertex | Memory        | agentmem_memories
+ edge   | MENTIONS      | agentmem_memory_entities
+ edge   | RELATED       | agentmem_entity_relations
+ edge   | SUPERSEDED_BY | agentmem_memories
+(5 rows)
+
+SELECT agentmem_remember(tenant_id => 'g', content => 'Erin leads the Apollo project',
+                         entities => '["Erin", "Apollo"]') AS g1 \gset
+SELECT agentmem_remember(tenant_id => 'g', content => 'Apollo ships in March',
+                         entities => '["Apollo"]') AS g2 \gset
+SELECT agentmem_update(:g2, 'Apollo ships in April') AS g3 \gset
+SELECT agentmem_link('Erin', 'leads', 'Apollo', tenant_id => 'g', valid_from => '2025-01-01') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT agentmem_link('Apollo', 'depends_on', 'Zeus', tenant_id => 'g', valid_from => '2025-06-01') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+-- current memories mentioning Apollo
+SELECT * FROM graph_cypher('mem',
+  'MATCH (m:Memory)-[:MENTIONS]->(e:Entity {name: $name}) WHERE m.valid_to IS NULL
+   RETURN m.content AS memory ORDER BY memory', '{"name": "Apollo"}');
+                graph_cypher                 
+---------------------------------------------
+ {"memory": "Apollo ships in April"}
+ {"memory": "Erin leads the Apollo project"}
+(2 rows)
+
+-- entities related to what Erin leads, with relation type and weight
+SELECT * FROM graph_cypher('mem',
+  'MATCH (a:Entity {name: ''Erin''})-[:RELATED*1..2]->(x:Entity) RETURN x.name AS reachable ORDER BY reachable');
+      graph_cypher       
+-------------------------
+ {"reachable": "Apollo"}
+ {"reachable": "Zeus"}
+(2 rows)
+
+SELECT * FROM graph_cypher('mem',
+  'MATCH (a:Entity)-[r:RELATED]->(b:Entity) WHERE a.tenant_id = ''g''
+   RETURN a.name AS src, r.relation AS rel, b.name AS dst, r.weight AS w ORDER BY src');
+                         graph_cypher                          
+---------------------------------------------------------------
+ {"w": 1, "dst": "Zeus", "rel": "depends_on", "src": "Apollo"}
+ {"w": 1, "dst": "Apollo", "rel": "leads", "src": "Erin"}
+(2 rows)
+
+-- as of before the depends_on relation started
+SELECT * FROM graph_cypher('mem',
+  'MATCH (a:Entity)-[r:RELATED]->(b:Entity) WHERE a.tenant_id = $t RETURN a.name AS src, r.relation AS rel, b.name AS dst
+   ORDER BY src', '{"t": "g"}', '2025-03-01');
+                   graph_cypher                   
+--------------------------------------------------
+ {"dst": "Apollo", "rel": "leads", "src": "Erin"}
+(1 row)
+
+-- version chain
+SELECT * FROM graph_cypher('mem',
+  'MATCH (old:Memory)-[:SUPERSEDED_BY]->(new:Memory) RETURN old.content AS old, new.content AS new');
+                           graph_cypher                           
+------------------------------------------------------------------
+ {"new": "Apollo ships in April", "old": "Apollo ships in March"}
+(1 row)
+
+-- registering twice is an error from pg_graph
+SELECT agentmem_register_graph('mem');
+ERROR:  graph "mem" already exists
+CONTEXT:  PL/pgSQL function graph_create(text) line 7 at RAISE
+SQL statement "SELECT public.graph_create($1)"
+PL/pgSQL function agentmem_register_graph(text) line 12 at EXECUTE
+-- ---------------- pg_embeddings ----------------
+SELECT agentmem_configure(embedding_model => 'toy@1');   -- pg_embeddings not installed yet
+ERROR:  embedding_model requires the pg_embeddings extension
+CONTEXT:  PL/pgSQL function agentmem_configure(boolean,text) line 12 at RAISE
+CREATE EXTENSION pg_embeddings;
+-- a deterministic toy embedding: counts of three keywords
+CREATE FUNCTION toy_embed(t text) RETURNS vector LANGUAGE sql IMMUTABLE AS $$
+    SELECT ARRAY[(lower(t) ~ 'coffee')::int + 0.01, (lower(t) ~ 'train')::int + 0.01,
+                 (lower(t) ~ 'cat')::int + 0.01]::float4[]::vector
+$$;
+SELECT embedding_model_register('toy', '1', 3, 'cosine', 'toy_embed(text)'::regprocedure) > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT agentmem_configure(embedding_model => 'toy');
+ERROR:  embedding_model must be given as name@version
+CONTEXT:  PL/pgSQL function agentmem_configure(boolean,text) line 15 at RAISE
+SELECT agentmem_configure(embedding_model => 'toy@1');
+              agentmem_configure               
+-----------------------------------------------
+ {"notify": "off", "embedding_model": "toy@1"}
+(1 row)
+
+SELECT agentmem_remember(tenant_id => 'emb', content => 'Frank drinks coffee every morning') AS e1 \gset
+SELECT agentmem_remember(tenant_id => 'emb', content => 'Frank commutes by train') AS e2 \gset
+SELECT agentmem_remember(tenant_id => 'emb', content => 'Frank has a cat named Miso') AS e3 \gset
+-- memories were embedded automatically
+SELECT content, embedding FROM agentmem_memories WHERE tenant_id = 'emb' ORDER BY id;
+              content              |    embedding     
+-----------------------------------+------------------
+ Frank drinks coffee every morning | [1.01,0.01,0.01]
+ Frank commutes by train           | [0.01,1.01,0.01]
+ Frank has a cat named Miso        | [0.01,0.01,1.01]
+(3 rows)
+
+-- the query text is embedded too: semantic-only recall finds the coffee memory
+SELECT content, round(semantic::numeric, 3) AS semantic
+  FROM agentmem_recall(tenant_id => 'emb', query => 'espresso or coffee?', k => 1,
+       weights => '{"keyword": 0, "graph": 0, "recency": 0, "importance": 0}', read_only => true);
+              content              | semantic 
+-----------------------------------+----------
+ Frank drinks coffee every morning |    1.000
+(1 row)
+
+SELECT agentmem_configure(embedding_model => '');
+             agentmem_configure             
+--------------------------------------------
+ {"notify": "off", "embedding_model": null}
+(1 row)
+
+SELECT agentmem_remember(tenant_id => 'emb', content => 'No embedding for this one') AS e4 \gset
+SELECT embedding IS NULL AS not_embedded FROM agentmem_memories WHERE id = :e4;
+ not_embedded 
+--------------
+ t
+(1 row)
+

@@ -1,0 +1,20 @@
+# contrib/pg_agentmem/Makefile
+
+EXTENSION = pg_agentmem
+DATA = pg_agentmem--1.0.sql
+PGFILEDESC = "pg_agentmem - long-term agent memory with temporal versions, a context graph and hybrid recall"
+
+REGRESS = agentmem agentmem_recall agentmem_integration
+# the integration test also uses these (both optional at run time)
+EXTRA_INSTALL = contrib/pg_graph contrib/pg_embeddings
+
+ifdef USE_PGXS
+PG_CONFIG = pg_config
+PGXS := $(shell $(PG_CONFIG) --pgxs)
+include $(PGXS)
+else
+subdir = contrib/pg_agentmem
+top_builddir = ../..
+include $(top_builddir)/src/Makefile.global
+include $(top_srcdir)/contrib/contrib-global.mk
+endif
