@@ -2161,7 +2161,7 @@ add_label_once(List *labels, char *label)
  * pattern can bind to, from the src/dst labels of its edge labels.
  */
 static List *
-endpoint_labels(CyCtx *cx, RelPat *r, bool far)
+endpoint_labels(CyCtx *cx, RelPat *r, bool far_end)
 {
 	List	   *types = validate_types(cx, r);
 	List	   *res = NIL;
@@ -2178,7 +2178,7 @@ endpoint_labels(CyCtx *cx, RelPat *r, bool far)
 			res = add_label_once(res, e->src_label);
 			res = add_label_once(res, e->dst_label);
 		}
-		else if ((r->dir == DIR_OUT) == far)
+		else if ((r->dir == DIR_OUT) == far_end)
 			res = add_label_once(res, e->dst_label);
 		else
 			res = add_label_once(res, e->src_label);
@@ -2331,10 +2331,10 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 						 r->var);
 			if (!r->varlen)
 			{
-				const char *near = (r->dir == DIR_IN) ? "d" : "s";
-				const char *far = (r->dir == DIR_IN) ? "s" : "d";
-				char	   *nearx = psprintf("%s.%s", al, near);
-				char	   *farx = psprintf("%s.%s", al, far);
+				const char *near_col = (r->dir == DIR_IN) ? "d" : "s";
+				const char *far_col = (r->dir == DIR_IN) ? "s" : "d";
+				char	   *nearx = psprintf("%s.%s", al, near_col);
+				char	   *farx = psprintf("%s.%s", al, far_col);
 				RelUse	   *u = palloc0(sizeof(RelUse));
 
 				st->from = lappend(st->from, psprintf("%s %s", edge_rel(cx, types, r->dir == DIR_BOTH), al));
