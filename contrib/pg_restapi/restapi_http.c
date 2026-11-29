@@ -47,6 +47,7 @@
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/varlena.h"
 
 #include "pg_restapi.h"
 
@@ -759,16 +760,62 @@ simple_error(int status, const char *json)
 	return resp;
 }
 
+/* Is name listed in pg_restapi.allowed_roles? (default_role always is) */
+static bool
+role_is_allowed(const char *name)
+{
+	char	   *raw;
+	List	   *names;
+	ListCell   *lc;
+	bool		found = false;
+
+	if (restapi_default_role && strcmp(name, restapi_default_role) == 0)
+		return true;
+	if (restapi_allowed_roles == NULL || restapi_allowed_roles[0] == '\0')
+		return false;
+
+	raw = pstrdup(restapi_allowed_roles);
+	if (!SplitGUCList(raw, ',', &names))
+		return false;
+	foreach(lc, names)
+	{
+		if (strcmp((char *) lfirst(lc), name) == 0)
+		{
+			found = true;
+			break;
+		}
+	}
+	list_free(names);
+	pfree(raw);
+	return found;
+}
+
 /* Run the table REST handler in its own transaction. */
 static RestApiResponse *
 restapi_run_table_request(RestApiRequest *req, MemoryContext work_cxt)
 {
 	RestApiResponse *volatile resp = NULL;
 
-	/* Use default role if no X-PG-Role header */
-	if (req->role[0] == '\0' && restapi_default_role &&
-		restapi_default_role[0] != '\0')
+	/*
+	 * The worker connects as a superuser, so every request must switch to
+	 * an unprivileged role: the X-PG-Role header only selects among
+	 * pg_restapi.allowed_roles, otherwise pg_restapi.default_role is used,
+	 * and with neither the table API is disabled.  restapi_handle_request
+	 * refuses superuser roles.
+	 */
+	if (restapi_api_token && restapi_api_token[0] != '\0' &&
+		!restapi_bearer_ok(req->authorization, restapi_api_token))
+		return simple_error(401, "{\"error\": \"missing or invalid bearer token\"}");
+
+	if (req->role[0] != '\0')
+	{
+		if (!role_is_allowed(req->role))
+			return simple_error(403, "{\"error\": \"role not allowed (see pg_restapi.allowed_roles)\"}");
+	}
+	else if (restapi_default_role && restapi_default_role[0] != '\0')
 		strlcpy(req->role, restapi_default_role, NAMEDATALEN);
+	else
+		return simple_error(403, "{\"error\": \"table API disabled: set pg_restapi.default_role\"}");
 
 	PG_TRY();
 	{

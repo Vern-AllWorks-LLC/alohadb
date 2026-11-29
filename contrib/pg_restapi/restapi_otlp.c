@@ -101,6 +101,29 @@ token_matches(const char *given, const char *expected)
 	return diff == 0;
 }
 
+/*
+ * restapi_bearer_ok
+ *		Does an Authorization header carry "Bearer <token>"?
+ *
+ * Also accepts "Bearer%20<token>", which some OTLP exporters send when
+ * OTEL_EXPORTER_OTLP_HEADERS is not URL-decoded.
+ */
+bool
+restapi_bearer_ok(const char *authorization, const char *token)
+{
+	const char *auth = authorization;
+
+	if (pg_strncasecmp(auth, "Bearer ", 7) == 0)
+		auth += 7;
+	else if (pg_strncasecmp(auth, "Bearer%20", 9) == 0)
+		auth += 9;
+	else
+		return false;
+	while (*auth == ' ')
+		auth++;
+	return token_matches(auth, token);
+}
+
 /* Media type without parameters, lower-cased: "application/json". */
 static char *
 media_type(const char *content_type)
@@ -220,24 +243,10 @@ restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
 		return restapi_otlp_error(405, GRPC_UNIMPLEMENTED, "use POST for /v1/traces");
 
 	/* Bearer token */
-	if (restapi_otlp_token && restapi_otlp_token[0] != '\0')
-	{
-		const char *auth = req->authorization;
-		bool		ok = false;
-
-		/* "Bearer%20" too: exporters that do not decode OTEL_EXPORTER_OTLP_HEADERS */
-		if (pg_strncasecmp(auth, "Bearer ", 7) == 0 ||
-			pg_strncasecmp(auth, "Bearer%20", 9) == 0)
-		{
-			auth += (auth[6] == ' ') ? 7 : 9;
-			while (*auth == ' ')
-				auth++;
-			ok = token_matches(auth, restapi_otlp_token);
-		}
-		if (!ok)
-			return restapi_otlp_error(401, GRPC_UNAUTHENTICATED,
-									  "missing or invalid bearer token");
-	}
+	if (restapi_otlp_token && restapi_otlp_token[0] != '\0' &&
+		!restapi_bearer_ok(req->authorization, restapi_otlp_token))
+		return restapi_otlp_error(401, GRPC_UNAUTHENTICATED,
+								  "missing or invalid bearer token");
 
 	/* Content type: JSON only */
 	mt = media_type(req->content_type);

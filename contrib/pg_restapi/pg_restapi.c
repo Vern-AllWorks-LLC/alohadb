@@ -63,6 +63,8 @@ char	   *restapi_listen_address = NULL;
 int			restapi_max_body_size = RESTAPI_DEFAULT_MAX_BODY_KB;
 char	   *restapi_otlp_traces_function = NULL;
 char	   *restapi_otlp_token = NULL;
+char	   *restapi_api_token = NULL;
+char	   *restapi_allowed_roles = NULL;
 
 /* ----------------------------------------------------------------
  * _PG_init
@@ -149,6 +151,25 @@ _PG_init(void)
 							   "",
 							   PGC_SIGHUP,
 							   GUC_SUPERUSER_ONLY,
+							   NULL, NULL, NULL);
+
+	DefineCustomStringVariable("pg_restapi.api_token",
+							   "Bearer token required on the /api/ table endpoints; empty means no authentication.",
+							   NULL,
+							   &restapi_api_token,
+							   "",
+							   PGC_SIGHUP,
+							   GUC_SUPERUSER_ONLY,
+							   NULL, NULL, NULL);
+
+	DefineCustomStringVariable("pg_restapi.allowed_roles",
+							   "Roles a client may select with the X-PG-Role header (comma-separated).",
+							   "Empty means the header is rejected and every request runs as "
+							   "pg_restapi.default_role.  Superuser roles are always refused.",
+							   &restapi_allowed_roles,
+							   "",
+							   PGC_SIGHUP,
+							   GUC_LIST_INPUT,
 							   NULL, NULL, NULL);
 
 	if (!process_shared_preload_libraries_in_progress)
@@ -323,17 +344,19 @@ pg_restapi_status(PG_FUNCTION_ARGS)
 
 	/* listen_address, max_body_size, OTLP receiver (token value hidden) */
 	{
-		const char *names[4] = {"listen_address", "max_body_size",
-		"otlp_traces_function", "otlp_token"};
-		const char *vals[4];
+		const char *names[6] = {"listen_address", "max_body_size",
+			"otlp_traces_function", "otlp_token", "api_token", "allowed_roles"};
+		const char *vals[6];
 		int			k;
 
 		vals[0] = restapi_listen_address ? restapi_listen_address : "*";
 		vals[1] = psprintf("%dkB", restapi_max_body_size);
 		vals[2] = restapi_otlp_traces_function ? restapi_otlp_traces_function : "";
 		vals[3] = (restapi_otlp_token && restapi_otlp_token[0]) ? "(set)" : "";
+		vals[4] = (restapi_api_token && restapi_api_token[0]) ? "(set)" : "";
+		vals[5] = restapi_allowed_roles ? restapi_allowed_roles : "";
 
-		for (k = 0; k < 4; k++)
+		for (k = 0; k < 6; k++)
 		{
 			Datum		values[2];
 			bool		nulls[2] = {false, false};

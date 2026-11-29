@@ -9,7 +9,8 @@
 #   pg_restapi.listen_address = '127.0.0.1'
 #   pg_restapi.otlp_traces_function = 'agenttrace.agenttrace_ingest_otlp'
 #   pg_restapi.otlp_token = '<token>'
-#   pg_restapi.default_role = 'otlp_writer'
+#   pg_restapi.default_role = 'otlp_writer'   (set on the command line or in
+#   postgresql.conf; the script changes it later with ALTER SYSTEM and resets it)
 #   pg_restapi.max_body_size = '8MB'
 # PGHOST/PGPORT/PGUSER must reach it as a superuser; DB defaults to postgres
 # (= pg_restapi.database).  Uses curl, gzip and psql.
@@ -121,6 +122,22 @@ q "DROP TABLE IF EXISTS public.http_items; CREATE TABLE public.http_items (id in
 check "REST GET by id" 200 "$(curl -s -o "$tmp/out" -w '%{http_code}' "$BASE/api/http_items/1")"
 check "REST body" '{"id":1,"label":"one"}' "$(cat "$tmp/out")"
 check "REST 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/http_items/2")"
+
+# ---- X-PG-Role is restricted to pg_restapi.allowed_roles; never superuser
+code() { curl -s -o "$tmp/out" -w '%{http_code}' "$@"; }
+check "X-PG-Role superuser refused" 403 "$(code -H "X-PG-Role: $(q 'SELECT current_user')" "$BASE/api/http_items/1")"
+check "X-PG-Role unlisted refused" 403 "$(code -H 'X-PG-Role: pg_read_all_data' "$BASE/api/http_items/1")"
+check "X-PG-Role = default_role ok" 200 "$(code -H 'X-PG-Role: otlp_writer' "$BASE/api/http_items/1")"
+q "DO \$\$BEGIN CREATE ROLE rest_reader; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$; GRANT SELECT ON public.http_items TO rest_reader"
+q "ALTER SYSTEM SET pg_restapi.allowed_roles = 'rest_reader'" ; q "SELECT pg_reload_conf()" >/dev/null; sleep 1
+check "X-PG-Role listed ok" 200 "$(code -H 'X-PG-Role: rest_reader' "$BASE/api/http_items/1")"
+q "ALTER SYSTEM SET pg_restapi.api_token = 'tbl'" ; q "SELECT pg_reload_conf()" >/dev/null; sleep 1
+check "api_token required" 401 "$(code "$BASE/api/http_items/1")"
+check "api_token accepted" 200 "$(code -H 'Authorization: Bearer tbl' "$BASE/api/http_items/1")"
+check "OTLP unaffected by api_token" 200 "$(post "${auth[@]}" "${json[@]}" --data '{"resourceSpans":[]}' "$URL")"
+q "ALTER SYSTEM SET pg_restapi.default_role = ''" ; q "SELECT pg_reload_conf()" >/dev/null; sleep 1
+check "no default_role disables table API" 403 "$(code -H 'Authorization: Bearer tbl' "$BASE/api/http_items/1")"
+q "ALTER SYSTEM RESET pg_restapi.allowed_roles"; q "ALTER SYSTEM RESET pg_restapi.api_token"; q "ALTER SYSTEM RESET pg_restapi.default_role"; q "SELECT pg_reload_conf()" >/dev/null; sleep 1
 q "DROP TABLE public.http_items"
 
 check "server alive" 1 "$(q 'SELECT 1')"

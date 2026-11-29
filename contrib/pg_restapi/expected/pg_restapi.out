@@ -12,7 +12,9 @@ SELECT * FROM pg_restapi_status();
  max_body_size        | 16384kB
  otlp_traces_function | 
  otlp_token           | 
-(8 rows)
+ api_token            | 
+ allowed_roles        | 
+(10 rows)
 
 CREATE TABLE restapi_items (id int PRIMARY KEY, label text);
 INSERT INTO restapi_items VALUES (1, 'one'), (2, 'two');

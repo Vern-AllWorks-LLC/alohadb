@@ -116,6 +116,11 @@ extern char *restapi_listen_address;
 extern int	restapi_max_body_size;	/* kB */
 extern char *restapi_otlp_traces_function;
 extern char *restapi_otlp_token;
+extern char *restapi_api_token;
+extern char *restapi_allowed_roles;
+
+/* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
+extern bool restapi_bearer_ok(const char *authorization, const char *token);
 
 /* pg_restapi.max_body_size in bytes */
 #define RESTAPI_MAX_BODY_BYTES()	((int) ((int64) restapi_max_body_size * 1024))

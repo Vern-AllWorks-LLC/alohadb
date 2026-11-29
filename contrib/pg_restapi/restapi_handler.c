@@ -670,6 +670,10 @@ restapi_handle_request(RestApiRequest *req)
 
 		if (role_ret != SPI_OK_UTILITY)
 			return make_error(500, "failed to set role");
+
+		/* Never serve requests with superuser rights. */
+		if (superuser())
+			return make_error(403, "refusing to serve REST requests as a superuser role");
 	}
 
 	/*
