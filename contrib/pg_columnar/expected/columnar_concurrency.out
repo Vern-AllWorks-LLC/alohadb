@@ -1,0 +1,239 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1del s2del s1c s2sel
+step s1b: BEGIN;
+step s1del: DELETE FROM ct WHERE id = 1;
+step s2del: DELETE FROM ct WHERE id = 1; <waiting ...>
+step s1c: COMMIT;
+step s2del: <... completed>
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+id|v
+--+-
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+ 6|0
+ 7|0
+ 8|0
+ 9|0
+10|0
+(9 rows)
+
+
+starting permutation: s1b s1del s2upd s1c s2sel
+step s1b: BEGIN;
+step s1del: DELETE FROM ct WHERE id = 1;
+step s2upd: UPDATE ct SET v = v + 1 WHERE id = 1; <waiting ...>
+step s1c: COMMIT;
+step s2upd: <... completed>
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+id|v
+--+-
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+ 6|0
+ 7|0
+ 8|0
+ 9|0
+10|0
+(9 rows)
+
+
+starting permutation: s1b s1upd s2upd s1c s2sel
+step s1b: BEGIN;
+step s1upd: UPDATE ct SET v = v + 1 WHERE id = 1;
+step s2upd: UPDATE ct SET v = v + 1 WHERE id = 1; <waiting ...>
+step s1c: COMMIT;
+step s2upd: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+id|v
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+ 6|0
+ 7|0
+ 8|0
+ 9|0
+10|0
+(10 rows)
+
+
+starting permutation: s1b s1upd s2del s1c s2sel
+step s1b: BEGIN;
+step s1upd: UPDATE ct SET v = v + 1 WHERE id = 1;
+step s2del: DELETE FROM ct WHERE id = 1; <waiting ...>
+step s1c: COMMIT;
+step s2del: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+id|v
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+ 6|0
+ 7|0
+ 8|0
+ 9|0
+10|0
+(10 rows)
+
+
+starting permutation: s1b s1upd s2upd s1a s2sel
+step s1b: BEGIN;
+step s1upd: UPDATE ct SET v = v + 1 WHERE id = 1;
+step s2upd: UPDATE ct SET v = v + 1 WHERE id = 1; <waiting ...>
+step s1a: ROLLBACK;
+step s2upd: <... completed>
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+id|v
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+ 6|0
+ 7|0
+ 8|0
+ 9|0
+10|0
+(10 rows)
+
+
+starting permutation: s1b s1upd2 s2upd3 s1c s2sel
+step s1b: BEGIN;
+step s1upd2: UPDATE ct SET v = v + 10 WHERE id = 2;
+step s2upd3: UPDATE ct SET v = v + 100 WHERE id = 3; <waiting ...>
+step s1c: COMMIT;
+step s2upd3: <... completed>
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+id|  v
+--+---
+ 1|  0
+ 2| 10
+ 3|100
+ 4|  0
+ 5|  0
+ 6|  0
+ 7|  0
+ 8|  0
+ 9|  0
+10|  0
+(10 rows)
+
+
+starting permutation: s1b s1del s2lock s1c
+step s1b: BEGIN;
+step s1del: DELETE FROM ct WHERE id = 1;
+step s2lock: SELECT id, v FROM ct WHERE id = 1 FOR UPDATE; <waiting ...>
+step s1c: COMMIT;
+step s2lock: <... completed>
+id|v
+--+-
+(0 rows)
+
+
+starting permutation: s1b s1ins s2ins s1c s2sel
+step s1b: BEGIN;
+step s1ins: INSERT INTO ct VALUES (100, 1);
+step s2ins: INSERT INTO ct VALUES (100, 2); <waiting ...>
+step s1c: COMMIT;
+step s2ins: <... completed>
+ERROR:  duplicate key value violates unique constraint "ct_pkey"
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+ id|v
+---+-
+  1|0
+  2|0
+  3|0
+  4|0
+  5|0
+  6|0
+  7|0
+  8|0
+  9|0
+ 10|0
+100|1
+(11 rows)
+
+
+starting permutation: s1b s1ins s2ins s1a s2sel
+step s1b: BEGIN;
+step s1ins: INSERT INTO ct VALUES (100, 1);
+step s2ins: INSERT INTO ct VALUES (100, 2); <waiting ...>
+step s1a: ROLLBACK;
+step s2ins: <... completed>
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+ id|v
+---+-
+  1|0
+  2|0
+  3|0
+  4|0
+  5|0
+  6|0
+  7|0
+  8|0
+  9|0
+ 10|0
+100|2
+(11 rows)
+
+
+starting permutation: s2b s2sel s1del s2sel s2c s2sel
+step s2b: BEGIN;
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+ 6|0
+ 7|0
+ 8|0
+ 9|0
+10|0
+(10 rows)
+
+step s1del: DELETE FROM ct WHERE id = 1;
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+id|v
+--+-
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+ 6|0
+ 7|0
+ 8|0
+ 9|0
+10|0
+(9 rows)
+
+step s2c: COMMIT;
+step s2sel: SELECT id, v FROM ct ORDER BY id;
+id|v
+--+-
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+ 6|0
+ 7|0
+ 8|0
+ 9|0
+10|0
+(9 rows)
+
