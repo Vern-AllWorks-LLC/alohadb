@@ -32,6 +32,7 @@
 #define RESTAPI_PATH_PREFIX			"/api/"
 #define RESTAPI_PATH_PREFIX_LEN		5
 #define RESTAPI_MAX_HEADER_SIZE		(64 * 1024)		/* request line + headers */
+#define RESTAPI_CHUNK_OVERHEAD		(64 * 1024)		/* allowance for chunk framing */
 #define RESTAPI_DEFAULT_MAX_BODY_KB	16384			/* pg_restapi.max_body_size */
 #define RESTAPI_MAX_MAX_BODY_KB		(512 * 1024)	/* stays below MaxAllocSize */
 #define RESTAPI_READ_BUF_SIZE		8192
@@ -121,6 +122,9 @@ extern char *restapi_allowed_roles;
 
 /* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
 extern bool restapi_bearer_ok(const char *authorization, const char *token);
+
+/* {"error": message} response for the table API (restapi_handler.c) */
+extern RestApiResponse *restapi_error_response(int status_code, const char *message);
 
 /* pg_restapi.max_body_size in bytes */
 #define RESTAPI_MAX_BODY_BYTES()	((int) ((int64) restapi_max_body_size * 1024))

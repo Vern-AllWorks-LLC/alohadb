@@ -78,6 +78,13 @@ check "invalid JSON" 400 "$(post "${auth[@]}" "${json[@]}" --data-binary '{"reso
 check "invalid trace id" 400 "$(post "${auth[@]}" "${json[@]}" --data-binary \
   '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"zz","spanId":"0000000000000001","name":"x","startTimeUnixNano":"1795860000000000000"}]}]}]}' "$URL")"
 check "empty body" 400 "$(post "${auth[@]}" "${json[@]}" --data-binary '' "$URL")"
+# integrity errors (here: NOT NULL on span_id) are client errors too
+check "missing spanId is 400" 400 "$(post "${auth[@]}" "${json[@]}" --data-binary \
+  '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"5b8efff798038103d269b633813fc60c","name":"x","startTimeUnixNano":"1795860000000000000"}]}]}]}' "$URL")"
+# only plain "chunked" is a supported transfer coding
+check "Transfer-Encoding gzip, chunked" 501 "$(post "${auth[@]}" "${json[@]}" -H 'Transfer-Encoding: gzip, chunked' --data-binary '{}' "$URL")"
+check "501 is UNIMPLEMENTED" '"code": 12' "$(grep -o '"code": [0-9]*' "$tmp/out")"
+check "Transfer-Encoding xchunked" 501 "$(post "${auth[@]}" "${json[@]}" -H 'Transfer-Encoding: xchunked' --data-binary '{}' "$URL")"
 
 # ---- ingest
 check "small batch" 200 "$(post "${auth[@]}" "${json[@]}" --data-binary @"$tmp/small.json" "$URL")"
@@ -98,12 +105,16 @@ check "chunked spans stored" 5120 "$(count)"
 # ---- limits
 head -c 9000000 /dev/zero | tr '\0' ' ' > "$tmp/huge.json"
 check "body over max_body_size" 413 "$(post "${auth[@]}" "${json[@]}" --data-binary @"$tmp/huge.json" "$URL")"
+check "413 is RESOURCE_EXHAUSTED" '"code": 8' "$(grep -o '"code": [0-9]*' "$tmp/out")"
+check "chunked body over max_body_size" 413 "$(post "${auth[@]}" "${json[@]}" -H 'Transfer-Encoding: chunked' --data-binary @"$tmp/huge.json" "$URL")"
+check "table API 413 uses its own error shape" 413 "$(post -H 'Content-Type: application/json' --data-binary @"$tmp/huge.json" "$BASE/api/http_items")"
+check "table API error body" 1 "$(grep -c '^{"error": ' "$tmp/out")"
 gzip -c "$tmp/huge.json" > "$tmp/huge.json.gz"
 check "gzip bomb over max_body_size" 413 "$(post "${auth[@]}" "${json[@]}" -H 'Content-Encoding: gzip' --data-binary @"$tmp/huge.json.gz" "$URL")"
 
 # ---- runs as pg_restapi.default_role
 q "REVOKE EXECUTE ON FUNCTION agenttrace.agenttrace_ingest_otlp(jsonb) FROM otlp_writer"
-check "default_role without EXECUTE" 500 "$(post "${auth[@]}" "${json[@]}" --data-binary @"$tmp/small.json" "$URL")"
+check "default_role without EXECUTE" 403 "$(post "${auth[@]}" "${json[@]}" --data-binary @"$tmp/small.json" "$URL")"
 q "SELECT agenttrace.agenttrace_grant_writer('otlp_writer')" >/dev/null
 
 # ---- concurrency
@@ -137,6 +148,10 @@ check "api_token accepted" 200 "$(code -H 'Authorization: Bearer tbl' "$BASE/api
 check "OTLP unaffected by api_token" 200 "$(post "${auth[@]}" "${json[@]}" --data '{"resourceSpans":[]}' "$URL")"
 q "ALTER SYSTEM SET pg_restapi.default_role = ''" ; q "SELECT pg_reload_conf()" >/dev/null; sleep 1
 check "no default_role disables table API" 403 "$(code -H 'Authorization: Bearer tbl' "$BASE/api/http_items/1")"
+check "no default_role disables OTLP" 403 "$(post "${auth[@]}" "${json[@]}" --data-binary @"$tmp/small.json" "$URL")"
+q "ALTER SYSTEM SET pg_restapi.default_role = '$(q 'SELECT current_user')'" ; q "SELECT pg_reload_conf()" >/dev/null; sleep 1
+check "superuser default_role refused (OTLP)" 403 "$(post "${auth[@]}" "${json[@]}" --data-binary @"$tmp/small.json" "$URL")"
+check "superuser default_role refused (table API)" 403 "$(code -H 'Authorization: Bearer tbl' "$BASE/api/http_items/1")"
 q "ALTER SYSTEM RESET pg_restapi.allowed_roles"; q "ALTER SYSTEM RESET pg_restapi.api_token"; q "ALTER SYSTEM RESET pg_restapi.default_role"; q "SELECT pg_reload_conf()" >/dev/null; sleep 1
 q "DROP TABLE public.http_items"
 

@@ -49,6 +49,7 @@
 /* google.rpc.Code values used in error bodies */
 #define GRPC_INVALID_ARGUMENT	3
 #define GRPC_NOT_FOUND			5
+#define GRPC_PERMISSION_DENIED	7
 #define GRPC_RESOURCE_EXHAUSTED	8
 #define GRPC_UNIMPLEMENTED		12
 #define GRPC_INTERNAL			13
@@ -79,29 +80,6 @@ restapi_otlp_error(int status_code, int grpc_code, const char *message)
 }
 
 /*
- * Constant-time comparison (the loop length depends only on the longer
- * input, not on where the first difference is).
- */
-static bool
-token_matches(const char *given, const char *expected)
-{
-	size_t		glen = strlen(given);
-	size_t		elen = strlen(expected);
-	size_t		n = Max(glen, elen);
-	volatile unsigned char diff = (glen != elen);
-	size_t		i;
-
-	for (i = 0; i < n; i++)
-	{
-		unsigned char a = i < glen ? (unsigned char) given[i] : 0;
-		unsigned char b = i < elen ? (unsigned char) expected[i] : 0;
-
-		diff |= a ^ b;
-	}
-	return diff == 0;
-}
-
-/*
  * restapi_bearer_ok
  *		Does an Authorization header carry "Bearer <token>"?
  *
@@ -121,7 +99,9 @@ restapi_bearer_ok(const char *authorization, const char *token)
 		return false;
 	while (*auth == ' ')
 		auth++;
-	return token_matches(auth, token);
+	/* constant time for equal lengths; the length itself may leak */
+	return strlen(auth) == strlen(token) &&
+		timingsafe_bcmp(auth, token, strlen(token)) == 0;
 }
 
 /* Media type without parameters, lower-cased: "application/json". */
@@ -195,10 +175,16 @@ classify_error(int sqlerrcode, int *status, int *grpc)
 {
 	const char *state = unpack_sql_state(sqlerrcode);
 
-	if (strncmp(state, "22", 2) == 0)	/* data exception: bad payload */
+	if (strncmp(state, "22", 2) == 0 ||	/* data exception: bad payload */
+		strncmp(state, "23", 2) == 0)	/* integrity: NOT NULL, CHECK, no partition */
 	{
 		*status = 400;
 		*grpc = GRPC_INVALID_ARGUMENT;
+	}
+	else if (strcmp(state, "42501") == 0)	/* insufficient privilege */
+	{
+		*status = 403;
+		*grpc = GRPC_PERMISSION_DENIED;
 	}
 	else if (strncmp(state, "40", 2) == 0 ||	/* serialization/deadlock */
 			 strncmp(state, "53", 2) == 0 ||	/* insufficient resources */
@@ -238,6 +224,14 @@ restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
 	if (func == NULL || func[0] == '\0')
 		return restapi_otlp_error(404, GRPC_NOT_FOUND,
 								  "OTLP receiver is disabled; set pg_restapi.otlp_traces_function");
+
+	/*
+	 * The worker is connected as a superuser; never run the ingest function
+	 * with those rights.
+	 */
+	if (restapi_default_role == NULL || restapi_default_role[0] == '\0')
+		return restapi_otlp_error(403, GRPC_PERMISSION_DENIED,
+								  "OTLP receiver disabled: set pg_restapi.default_role");
 
 	if (strcmp(req->method, "POST") != 0)
 		return restapi_otlp_error(405, GRPC_UNIMPLEMENTED, "use POST for /v1/traces");
@@ -324,7 +318,6 @@ restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
 		PushActiveSnapshot(GetTransactionSnapshot());
 		pgstat_report_activity(STATE_RUNNING, "pg_restapi: OTLP traces export");
 
-		if (restapi_default_role && restapi_default_role[0] != '\0')
 		{
 			char	   *setrole = psprintf("SET LOCAL ROLE %s",
 										   quote_identifier(restapi_default_role));
@@ -332,6 +325,10 @@ restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
 			if (SPI_execute(setrole, false, 0) != SPI_OK_UTILITY)
 				elog(ERROR, "pg_restapi: could not set role \"%s\"",
 					 restapi_default_role);
+			if (superuser())
+				ereport(ERROR,
+						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						 errmsg("pg_restapi.default_role must not be a superuser role")));
 		}
 
 		values[0] = PointerGetDatum(cstring_to_text_with_len(body, body_len));

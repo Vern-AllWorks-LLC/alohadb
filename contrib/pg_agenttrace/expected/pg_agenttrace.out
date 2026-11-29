@@ -3,6 +3,10 @@ CREATE EXTENSION pg_agenttrace;
 SET TimeZone = 'UTC';
 SET search_path = agenttrace, public;
 \set VERBOSITY terse
+-- the fixtures use fixed dates; lift the automatic-partitioning window
+-- (tested separately below) so the test does not depend on today's date
+SET agenttrace.auto_partition_past_days = 1000000;
+SET agenttrace.auto_partition_future_days = 1000000;
 -- ---------------------------------------------------------------
 -- Id helpers
 -- ---------------------------------------------------------------
@@ -532,6 +536,75 @@ SELECT p.name AS parent, c.name AS child
 (1 row)
 
 -- ---------------------------------------------------------------
+-- Bounded automatic partitioning (untrusted OTLP clients)
+-- ---------------------------------------------------------------
+RESET agenttrace.auto_partition_past_days;
+RESET agenttrace.auto_partition_future_days;
+CREATE FUNCTION pg_temp.sqlstate_of(cmd text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN EXECUTE cmd; RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE; END $$;
+-- far in the past / future: rejected with 22023 (HTTP 400 at the receiver)
+SELECT pg_temp.sqlstate_of(format($q$SELECT agenttrace_ingest_span('44444444444444444444444444444444',
+         '0000000000000001', 'ancient', %L)$q$, now() - interval '400 days')) AS too_old,
+       pg_temp.sqlstate_of(format($q$SELECT agenttrace_ingest_span('44444444444444444444444444444444',
+         '0000000000000002', 'future', %L)$q$, now() + interval '30 days')) AS too_new;
+ too_old | too_new 
+---------+---------
+ 22023   | 22023
+(1 row)
+
+-- one batch may not create more than auto_partition_max_new (4) days
+CREATE FUNCTION pg_temp.days_payload(ndays int) RETURNS jsonb LANGUAGE sql AS $$
+SELECT jsonb_build_object('resourceSpans', jsonb_build_array(jsonb_build_object('scopeSpans',
+       jsonb_build_array(jsonb_build_object('spans', jsonb_agg(jsonb_build_object(
+         'traceId', lpad(to_hex(1000 + i), 32, '0'), 'spanId', lpad(to_hex(i + 1), 16, '0'),
+         'name', 'd' || i,
+         'startTimeUnixNano', ((extract(epoch FROM now() - (i + 2) * interval '1 day') * 1e9)::bigint)::text)))))))
+  FROM generate_series(1, ndays) i $$;
+SELECT pg_temp.sqlstate_of(format('SELECT agenttrace_ingest_otlp(%L)', pg_temp.days_payload(6))) AS six_new_days;
+ six_new_days 
+--------------
+ 22023
+(1 row)
+
+SELECT count(*) AS spans_from_rejected_batch FROM agenttrace_spans WHERE name ~ '^d[0-9]+$';
+ spans_from_rejected_batch 
+---------------------------
+                         0
+(1 row)
+
+SET agenttrace.auto_partition_max_new = 10;
+SELECT agenttrace_ingest_otlp(pg_temp.days_payload(6)) AS six_days_allowed;
+ six_days_allowed 
+------------------
+                6
+(1 row)
+
+RESET agenttrace.auto_partition_max_new;
+-- a day partly covered by a foreign partition gets its gaps filled
+SET agenttrace.auto_partition_past_days = 1000000;
+SET agenttrace.auto_partition_future_days = 1000000;
+CREATE TABLE agenttrace.foreign_half PARTITION OF agenttrace.agenttrace_spans
+  FOR VALUES FROM ('2030-01-05 06:00+00') TO ('2030-01-05 12:00+00');
+SELECT agenttrace_ingest_span('55555555555555555555555555555555', '0000000000000001', 'evening',
+         '2030-01-05 18:00+00') AS gap_ingest,
+       agenttrace_ingest_span('55555555555555555555555555555555', '0000000000000002', 'night',
+         '2030-01-05 01:00+00') AS gap_ingest_early;
+ gap_ingest | gap_ingest_early 
+------------+------------------
+ t          | t
+(1 row)
+
+SELECT partition, range_start, range_end FROM agenttrace_partitions
+ WHERE range_start >= '2030-01-05' AND range_start < '2030-01-06' ORDER BY range_start;
+             partition             |         range_start          |          range_end           
+-----------------------------------+------------------------------+------------------------------
+ agenttrace_spans_p20300105_000000 | Sat Jan 05 00:00:00 2030 UTC | Sat Jan 05 06:00:00 2030 UTC
+ foreign_half                      | Sat Jan 05 06:00:00 2030 UTC | Sat Jan 05 12:00:00 2030 UTC
+ agenttrace_spans_p20300105_120000 | Sat Jan 05 12:00:00 2030 UTC | Sun Jan 06 00:00:00 2030 UTC
+(3 rows)
+
+-- ---------------------------------------------------------------
 -- Privileges: nothing for PUBLIC; writer and reader roles
 -- ---------------------------------------------------------------
 CREATE ROLE regress_agenttrace_writer;
@@ -570,13 +643,13 @@ SET ROLE regress_agenttrace_reader;
 SELECT count(*) AS reader_sees FROM agenttrace.agenttrace_spans;
  reader_sees 
 -------------
-          11
+          19
 (1 row)
 
 SELECT count(*) AS traces FROM agenttrace.agenttrace_traces;
  traces 
 --------
-      3
+     10
 (1 row)
 
 SELECT count(*) AS tree_rows FROM agenttrace.agenttrace_tree('5b8efff798038103d269b633813fc60c');
@@ -588,6 +661,34 @@ SELECT count(*) AS tree_rows FROM agenttrace.agenttrace_tree('5b8efff798038103d2
 SELECT agenttrace.agenttrace_ingest_otlp('{}');
 ERROR:  permission denied for function agenttrace_ingest_otlp
 RESET ROLE;
+-- (runs last: it also drops the fixture partitions)
+-- retention keeps the vertices of spans whose partition is kept, even
+-- when they are older than the cutoff
+-- span at today 00:00:01 UTC, cutoff at today 00:00:02 UTC: today's
+-- partition is kept (it ends tomorrow) although the span is older
+SELECT agenttrace_ingest_span('33333333333333333333333333333333', '0000000000000001', 'recent',
+         date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' + interval '1 second') AS recent_ingest;
+ recent_ingest 
+---------------
+ t
+(1 row)
+
+SELECT count(*) AS dropped_today
+  FROM agenttrace_drop_partitions(now() - (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                                           + interval '2 seconds'))
+ WHERE agenttrace_drop_partitions = agenttrace_partition_name((now() AT TIME ZONE 'UTC')::date);
+ dropped_today 
+---------------
+             0
+(1 row)
+
+SELECT count(*) AS recent_vertex_kept FROM agenttrace_span_vertices
+ WHERE trace_id = '33333333-3333-3333-3333-333333333333';
+ recent_vertex_kept 
+--------------------
+                  1
+(1 row)
+
 -- cleanup
 DROP EXTENSION pg_graph;
 DROP EXTENSION pg_agenttrace;

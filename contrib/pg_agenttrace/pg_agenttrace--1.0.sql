@@ -421,32 +421,109 @@ SELECT c.oid::regclass AS partition,
 COMMENT ON VIEW @extschema@.agenttrace_partitions IS
 'Partitions of agenttrace_spans with their time range and size';
 
--- Create the partition for one UTC day unless that day is already
--- (partly) covered, e.g. by partitions created by pg_tsmanage.
--- Returns true if a partition was created.
+-- Make sure every instant of one UTC day is covered by a partition.
+-- Normally that is a single daily partition; if other partitions already
+-- cover part of the day (e.g. created by pg_tsmanage with other bounds),
+-- only the uncovered gaps get partitions (named ..._pYYYYMMDD_HH24MISS).
+-- Returns true if anything was created.
 CREATE FUNCTION @extschema@._ensure_partition(day date)
 RETURNS boolean
 LANGUAGE plpgsql
 SET search_path = @extschema@, pg_catalog, pg_temp
 AS $$
 DECLARE
-    pname text := agenttrace_partition_name(day);
-    lo    timestamptz := day::timestamp AT TIME ZONE 'UTC';
-    hi    timestamptz := (day + 1)::timestamp AT TIME ZONE 'UTC';
+    pname   text := agenttrace_partition_name(day);
+    lo      timestamptz := day::timestamp AT TIME ZONE 'UTC';
+    hi      timestamptz := (day + 1)::timestamp AT TIME ZONE 'UTC';
+    cur     timestamptz;
+    r       record;
+    created boolean := false;
 BEGIN
     IF to_regclass(format('%I.%I', '@extschema@', pname)) IS NOT NULL THEN
         RETURN false;
     END IF;
     -- serialize creators; recheck after the lock
     PERFORM pg_advisory_xact_lock(hashtext('pg_agenttrace partition'));
-    IF to_regclass(format('%I.%I', '@extschema@', pname)) IS NOT NULL
-       OR EXISTS (SELECT 1 FROM agenttrace_partitions p
-                   WHERE p.range_start < hi AND p.range_end > lo) THEN
+    IF to_regclass(format('%I.%I', '@extschema@', pname)) IS NOT NULL THEN
         RETURN false;
     END IF;
-    EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.agenttrace_spans FOR VALUES FROM (%L) TO (%L)',
-                   '@extschema@', pname, '@extschema@', lo, hi);
-    RETURN true;
+    IF NOT EXISTS (SELECT 1 FROM agenttrace_partitions p
+                    WHERE p.range_start < hi AND p.range_end > lo) THEN
+        EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.agenttrace_spans FOR VALUES FROM (%L) TO (%L)',
+                       '@extschema@', pname, '@extschema@', lo, hi);
+        RETURN true;
+    END IF;
+    -- partly covered: create partitions for the gaps only
+    cur := lo;
+    FOR r IN SELECT p.range_start, p.range_end FROM agenttrace_partitions p
+              WHERE p.range_start < hi AND p.range_end > lo
+              ORDER BY p.range_start LOOP
+        IF r.range_start > cur THEN
+            EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.agenttrace_spans FOR VALUES FROM (%L) TO (%L)',
+                           '@extschema@', pname || '_' || to_char(cur AT TIME ZONE 'UTC', 'HH24MISS'),
+                           '@extschema@', cur, least(r.range_start, hi));
+            created := true;
+        END IF;
+        cur := greatest(cur, r.range_end);
+    END LOOP;
+    IF cur < hi THEN
+        EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.agenttrace_spans FOR VALUES FROM (%L) TO (%L)',
+                       '@extschema@', pname || '_' || to_char(cur AT TIME ZONE 'UTC', 'HH24MISS'),
+                       '@extschema@', cur, hi);
+        created := true;
+    END IF;
+    RETURN created;
+END;
+$$;
+
+-- Automatic partition creation at ingest time, bounded so that a client
+-- cannot make the server create unlimited tables: only days within
+-- agenttrace.auto_partition_past_days (default 31) before and
+-- agenttrace.auto_partition_future_days (default 2) after today (UTC), and
+-- at most agenttrace.auto_partition_max_new (default 4) new days per batch.
+-- Spans outside those limits are rejected (SQLSTATE 22023, HTTP 400) unless
+-- their partitions were created beforehand with agenttrace_ensure_partitions().
+CREATE FUNCTION @extschema@._auto_partitions(days date[])
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = @extschema@, pg_catalog, pg_temp
+AS $$
+DECLARE
+    today   date := (now() AT TIME ZONE 'UTC')::date;
+    past    int := coalesce(nullif(current_setting('agenttrace.auto_partition_past_days', true), '')::int, 31);
+    future  int := coalesce(nullif(current_setting('agenttrace.auto_partition_future_days', true), '')::int, 2);
+    max_new int := coalesce(nullif(current_setting('agenttrace.auto_partition_max_new', true), '')::int, 4);
+    missing date[];
+    d       date;
+BEGIN
+    -- days with no partition at all covering their start
+    missing := ARRAY(
+        SELECT x FROM unnest(days) AS x
+         WHERE to_regclass(format('%I.%I', '@extschema@', agenttrace_partition_name(x))) IS NULL
+           AND NOT EXISTS (SELECT 1 FROM agenttrace_partitions p
+                            WHERE p.range_start <= (x::timestamp AT TIME ZONE 'UTC')
+                              AND p.range_end >= ((x + 1)::timestamp AT TIME ZONE 'UTC'))
+         ORDER BY x);
+    IF cardinality(missing) = 0 THEN
+        RETURN;
+    END IF;
+    IF missing[1] < today - past OR missing[cardinality(missing)] > today + future THEN
+        RAISE EXCEPTION 'span start day % is outside the automatic partitioning window (% .. %)',
+                        CASE WHEN missing[1] < today - past THEN missing[1]
+                             ELSE missing[cardinality(missing)] END,
+                        today - past, today + future
+            USING ERRCODE = 'invalid_parameter_value',
+                  HINT = 'Create the partitions first with agenttrace_ensure_partitions(), or widen agenttrace.auto_partition_past_days / auto_partition_future_days.';
+    END IF;
+    IF cardinality(missing) > max_new THEN
+        RAISE EXCEPTION 'batch needs % new daily partitions, more than agenttrace.auto_partition_max_new (%)',
+                        cardinality(missing), max_new
+            USING ERRCODE = 'invalid_parameter_value',
+                  HINT = 'Create the partitions first with agenttrace_ensure_partitions().';
+    END IF;
+    FOREACH d IN ARRAY missing LOOP
+        PERFORM _ensure_partition(d);
+    END LOOP;
 END;
 $$;
 
@@ -495,8 +572,14 @@ BEGIN
         EXECUTE format('DROP TABLE %s', p.pname);
         RETURN NEXT p.pname;
     END LOOP;
-    -- keep the graph side tables in step
-    WITH gone AS (DELETE FROM agenttrace_span_vertices WHERE start_time < cutoff
+    -- keep the graph side tables in step: drop vertices of spans that no
+    -- longer have a partition (a kept, partly expired day keeps its vertices)
+    WITH kept AS MATERIALIZED (SELECT range_start, range_end FROM agenttrace_partitions),
+         gone AS (DELETE FROM agenttrace_span_vertices v
+                   WHERE v.start_time < cutoff
+                     AND NOT EXISTS (SELECT 1 FROM kept k
+                                      WHERE v.start_time >= k.range_start
+                                        AND v.start_time < k.range_end)
                   RETURNING vertex_id)
     DELETE FROM agenttrace_span_edges e
      USING gone g WHERE e.child_vertex = g.vertex_id OR e.parent_vertex = g.vertex_id;
@@ -599,6 +682,7 @@ DECLARE
     tids    uuid[];
     auto_on boolean := coalesce(current_setting('agenttrace.auto_partition', true), 'on')
                        NOT IN ('off', 'false', '0', 'no');
+    days    date[];
 BEGIN
     IF payload IS NULL THEN
         RETURN 0;
@@ -610,20 +694,18 @@ BEGIN
     END IF;
 
     -- make sure every day in the batch has a partition
-    FOR d IN
+    days := ARRAY(
         SELECT DISTINCT _nanos_day(_int8(sp -> 'startTimeUnixNano'))
           FROM jsonb_array_elements(_arr(payload -> 'resourceSpans')) AS r,
                jsonb_array_elements(_arr(coalesce(r -> 'scopeSpans', r -> 'instrumentationLibrarySpans'))) AS s,
-               jsonb_array_elements(_arr(s -> 'spans')) AS sp
-    LOOP
-        IF d IS NULL THEN
-            RAISE EXCEPTION 'span without a valid startTimeUnixNano'
-                USING ERRCODE = 'invalid_parameter_value';
-        END IF;
-        IF auto_on THEN
-            PERFORM _ensure_partition(d);
-        END IF;
-    END LOOP;
+               jsonb_array_elements(_arr(s -> 'spans')) AS sp);
+    IF array_position(days, NULL) IS NOT NULL THEN
+        RAISE EXCEPTION 'span without a valid startTimeUnixNano'
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    IF auto_on THEN
+        PERFORM _auto_partitions(days);
+    END IF;
 
     WITH ins AS (
         INSERT INTO agenttrace_spans
@@ -728,7 +810,7 @@ BEGIN
     st := (extract(epoch FROM start_time) * 1000000)::bigint * 1000;
     et := (extract(epoch FROM end_time) * 1000000)::bigint * 1000;
     IF coalesce(current_setting('agenttrace.auto_partition', true), 'on') NOT IN ('off', 'false', '0', 'no') THEN
-        PERFORM _ensure_partition(_nanos_day(st));
+        PERFORM _auto_partitions(ARRAY[_nanos_day(st)]);
     END IF;
 
     INSERT INTO agenttrace_spans AS t
@@ -843,13 +925,23 @@ COMMENT ON VIEW @extschema@.agenttrace_traces IS
 
 CREATE FUNCTION @extschema@.agenttrace_traces_between(from_time timestamptz, to_time timestamptz)
 RETURNS SETOF @extschema@.agenttrace_traces
-LANGUAGE sql STABLE
+LANGUAGE plpgsql STABLE
+SET search_path = @extschema@, pg_catalog, pg_temp
 AS $$
-    SELECT t.*
-      FROM @extschema@.agenttrace_traces t
-     WHERE t.trace_id IN (SELECT s.trace_id FROM @extschema@.agenttrace_spans s
-                           WHERE s.start_time >= from_time AND s.start_time < to_time)
-     ORDER BY t.start_time
+DECLARE
+    ids uuid[];
+BEGIN
+    -- Collect the trace ids first (partition-pruned on start_time), then
+    -- filter the view with a plain parameter: that qual is pushed below the
+    -- view's GROUP BY and uses the primary key, so only those traces are
+    -- aggregated and costed.
+    ids := ARRAY(SELECT DISTINCT s.trace_id FROM agenttrace_spans s
+                  WHERE s.start_time >= from_time AND s.start_time < to_time);
+    RETURN QUERY
+        SELECT t.* FROM agenttrace_traces t
+         WHERE t.trace_id = ANY (ids)
+         ORDER BY t.start_time;
+END;
 $$;
 
 COMMENT ON FUNCTION @extschema@.agenttrace_traces_between(timestamptz, timestamptz) IS

@@ -247,6 +247,105 @@ chunked_scan(const char *p, int len, char *out, int *out_len)
 	}
 }
 
+/*
+ * Header iteration shared by restapi_request_complete (framing, before the
+ * body is in) and http_parse_request (full parse), so both always agree.
+ *
+ * *pos starts just after the request line; end points at the final CRLF of
+ * the header block.  Returns false when there are no more header lines.
+ * Lines without a colon are skipped (name_len = 0 is never returned).
+ */
+static bool
+next_header(const char **pos, const char *end,
+			const char **name, int *name_len, const char **val, int *vlen)
+{
+	while (*pos < end)
+	{
+		const char *p = *pos;
+		const char *nl = memchr(p, '\r', end + 1 - p);
+		const char *colon;
+		const char *v;
+		int			n;
+
+		if (!nl || nl > end)
+			return false;
+		*pos = nl + 2;
+		colon = memchr(p, ':', nl - p);
+		if (!colon || colon == p)
+			continue;
+		v = colon + 1;
+		while (v < nl && (*v == ' ' || *v == '\t'))
+			v++;
+		n = nl - v;
+		while (n > 0 && (v[n - 1] == ' ' || v[n - 1] == '\t'))
+			n--;
+		*name = p;
+		*name_len = colon - p;
+		*val = v;
+		*vlen = n;
+		return true;
+	}
+	return false;
+}
+
+#define HDR_IS(name, name_len, lit) \
+	((name_len) == (int) strlen(lit) && pg_strncasecmp((name), (lit), (name_len)) == 0)
+
+typedef struct HttpFraming
+{
+	bool		have_length;
+	int			content_length;
+	bool		chunked;
+	bool		expect_continue;
+} HttpFraming;
+
+/*
+ * Parse the framing headers of a header block (raw .. raw+hlen).
+ * Returns 0, or the HTTP status of the error: 400 for a bad or ambiguous
+ * Content-Length, 501 for any Transfer-Encoding other than exactly
+ * "chunked" (no other transfer codings are implemented).
+ */
+static int
+http_parse_framing(const char *raw, int hlen, HttpFraming *f)
+{
+	const char *pos = memchr(raw, '\r', hlen);
+	const char *end = raw + hlen - 2;
+	const char *name;
+	const char *val;
+	int			name_len;
+	int			vlen;
+
+	memset(f, 0, sizeof(*f));
+	if (!pos)
+		return 400;
+	pos += 2;
+	while (next_header(&pos, end, &name, &name_len, &val, &vlen))
+	{
+		if (HDR_IS(name, name_len, "Content-Length"))
+		{
+			int			len;
+
+			if (!parse_content_length(val, vlen, &len) ||
+				(f->have_length && len != f->content_length))
+				return 400;
+			f->content_length = len;
+			f->have_length = true;
+		}
+		else if (HDR_IS(name, name_len, "Transfer-Encoding"))
+		{
+			if (vlen != 7 || pg_strncasecmp(val, "chunked", 7) != 0 || f->chunked)
+				return 501;
+			f->chunked = true;
+		}
+		else if (HDR_IS(name, name_len, "Expect") &&
+				 vlen == 12 && pg_strncasecmp(val, "100-continue", 12) == 0)
+			f->expect_continue = true;
+	}
+	if (f->chunked && f->have_length)
+		return 400;				/* ambiguous framing (RFC 9112 6.3) */
+	return 0;
+}
+
 /* Copy a header value into a fixed buffer (truncating). */
 static void
 copy_header_value(char *dst, int dstlen, const char *val, int vlen)
@@ -320,55 +419,36 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 	memcpy(req->path, path_start, path_len);
 	req->path[path_len] = '\0';
 
-	/* Header lines */
-	req->content_length = 0;
-	p = line_end + 2;
-	while (p < headers_end)
+	/* Framing (same rules as restapi_request_complete) */
 	{
-		const char *next_line = memchr(p, '\r', headers_end + 1 - p);
-		const char *colon;
+		HttpFraming f;
+
+		if (http_parse_framing(raw, header_len, &f) != 0)
+			return false;
+		req->chunked = f.chunked;
+		req->content_length = f.content_length;
+		have_length = f.have_length;
+	}
+
+	/* The headers we use */
+	{
+		const char *pos = line_end + 2;
+		const char *name;
 		const char *val;
 		int			name_len;
 		int			vlen;
 
-		if (!next_line || next_line > headers_end)
-			break;
-		colon = memchr(p, ':', next_line - p);
-		if (colon)
+		while (next_header(&pos, headers_end, &name, &name_len, &val, &vlen))
 		{
-			name_len = colon - p;
-			val = colon + 1;
-			while (val < next_line && (*val == ' ' || *val == '\t'))
-				val++;
-			vlen = next_line - val;
-			while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t'))
-				vlen--;
-
-#define HDR_IS(lit) (name_len == (int) strlen(lit) && pg_strncasecmp(p, lit, name_len) == 0)
-			if (HDR_IS("Content-Length"))
-			{
-				if (!parse_content_length(val, vlen, &req->content_length))
-					return false;
-				have_length = true;
-			}
-			else if (HDR_IS("Transfer-Encoding"))
-			{
-				if (vlen >= 7 && pg_strncasecmp(val + vlen - 7, "chunked", 7) == 0)
-					req->chunked = true;
-				else
-					return false;	/* other codings are not supported */
-			}
-			else if (HDR_IS("X-PG-Role"))
+			if (HDR_IS(name, name_len, "X-PG-Role"))
 				copy_header_value(req->role, NAMEDATALEN, val, vlen);
-			else if (HDR_IS("Content-Type"))
+			else if (HDR_IS(name, name_len, "Content-Type"))
 				copy_header_value(req->content_type, sizeof(req->content_type), val, vlen);
-			else if (HDR_IS("Content-Encoding"))
+			else if (HDR_IS(name, name_len, "Content-Encoding"))
 				copy_header_value(req->content_encoding, sizeof(req->content_encoding), val, vlen);
-			else if (HDR_IS("Authorization"))
+			else if (HDR_IS(name, name_len, "Authorization"))
 				copy_header_value(req->authorization, sizeof(req->authorization), val, vlen);
-#undef HDR_IS
 		}
-		p = next_line + 2;
 	}
 
 	if (req->chunked)
@@ -512,7 +592,8 @@ restapi_conn_read(RestApiConn *conn)
 	if (conn->read_len >= conn->read_cap - 1)
 	{
 		int64		newcap = (int64) conn->read_cap * 2;
-		int64		limit = (int64) RESTAPI_MAX_HEADER_SIZE + RESTAPI_MAX_BODY_BYTES() + 1;
+		int64		limit = (int64) RESTAPI_MAX_HEADER_SIZE + RESTAPI_MAX_BODY_BYTES() +
+			RESTAPI_CHUNK_OVERHEAD + 2;
 
 		/* with a known Content-Length allocate exactly what is needed */
 		if (conn->header_len > 0 && !conn->chunked)
@@ -607,10 +688,8 @@ restapi_request_complete(RestApiConn *conn)
 	if (conn->header_len == 0)
 	{
 		int			hlen = find_header_end(conn->read_buf, conn->read_len);
-		const char *p;
-		const char *end;
-		bool		expect_continue = false;
-		bool		have_length = false;
+		HttpFraming f;
+		bool		expect_continue;
 
 		if (hlen < 0)
 		{
@@ -627,61 +706,13 @@ restapi_request_complete(RestApiConn *conn)
 			return true;
 		}
 		conn->header_len = hlen;
-		conn->content_length = 0;
-
-		p = conn->read_buf;
-		end = conn->read_buf + hlen - 2;
-		while (p < end)
-		{
-			const char *nl = memchr(p, '\r', end + 1 - p);
-			const char *colon;
-			const char *val;
-			int			name_len;
-			int			vlen;
-
-			if (!nl || nl > end)
-				break;
-			colon = memchr(p, ':', nl - p);
-			if (colon)
-			{
-				name_len = colon - p;
-				val = colon + 1;
-				while (val < nl && (*val == ' ' || *val == '\t'))
-					val++;
-				vlen = nl - val;
-				while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t'))
-					vlen--;
-				if (name_len == 14 && pg_strncasecmp(p, "Content-Length", 14) == 0)
-				{
-					if (!parse_content_length(val, vlen, &conn->content_length))
-					{
-						conn->error_status = 400;
-						return true;
-					}
-					have_length = true;
-				}
-				else if (name_len == 17 && pg_strncasecmp(p, "Transfer-Encoding", 17) == 0)
-				{
-					if (vlen >= 7 && pg_strncasecmp(val + vlen - 7, "chunked", 7) == 0)
-						conn->chunked = true;
-					else
-					{
-						conn->error_status = 501;
-						return true;
-					}
-				}
-				else if (name_len == 6 && pg_strncasecmp(p, "Expect", 6) == 0 &&
-						 vlen == 12 && pg_strncasecmp(val, "100-continue", 12) == 0)
-					expect_continue = true;
-			}
-			p = nl + 2;
-		}
-
-		if (conn->chunked && have_length)
-		{
-			conn->error_status = 400;	/* ambiguous framing */
+		conn->error_status = http_parse_framing(conn->read_buf, hlen, &f);
+		if (conn->error_status != 0)
 			return true;
-		}
+		conn->chunked = f.chunked;
+		conn->content_length = f.content_length;
+		expect_continue = f.expect_continue;
+
 		if (!conn->chunked && conn->content_length > max_body)
 		{
 			conn->error_status = 413;
@@ -706,7 +737,12 @@ restapi_request_complete(RestApiConn *conn)
 		int			decoded = 0;
 		int			r;
 
-		if (conn->read_len - conn->header_len > max_body + 65536)
+		/*
+		 * Raw (still chunk-framed) bytes beyond the body limit plus framing
+		 * allowance: reject before the read buffer hits its cap, so the
+		 * client gets a 413 instead of a dropped connection.
+		 */
+		if (conn->read_len - conn->header_len > max_body + RESTAPI_CHUNK_OVERHEAD)
 		{
 			conn->error_status = 413;
 			return true;
@@ -749,16 +785,6 @@ copy_response(const RestApiResponse *src, MemoryContext cxt)
 	return dst;
 }
 
-static RestApiResponse *
-simple_error(int status, const char *json)
-{
-	RestApiResponse *resp = palloc0(sizeof(RestApiResponse));
-
-	resp->status_code = status;
-	resp->body = pstrdup(json);
-	resp->body_len = strlen(json);
-	return resp;
-}
 
 /* Is name listed in pg_restapi.allowed_roles? (default_role always is) */
 static bool
@@ -805,17 +831,17 @@ restapi_run_table_request(RestApiRequest *req, MemoryContext work_cxt)
 	 */
 	if (restapi_api_token && restapi_api_token[0] != '\0' &&
 		!restapi_bearer_ok(req->authorization, restapi_api_token))
-		return simple_error(401, "{\"error\": \"missing or invalid bearer token\"}");
+		return restapi_error_response(401, "missing or invalid bearer token");
 
 	if (req->role[0] != '\0')
 	{
 		if (!role_is_allowed(req->role))
-			return simple_error(403, "{\"error\": \"role not allowed (see pg_restapi.allowed_roles)\"}");
+			return restapi_error_response(403, "role not allowed (see pg_restapi.allowed_roles)");
 	}
 	else if (restapi_default_role && restapi_default_role[0] != '\0')
 		strlcpy(req->role, restapi_default_role, NAMEDATALEN);
 	else
-		return simple_error(403, "{\"error\": \"table API disabled: set pg_restapi.default_role\"}");
+		return restapi_error_response(403, "table API disabled: set pg_restapi.default_role");
 
 	PG_TRY();
 	{
@@ -848,8 +874,23 @@ restapi_run_table_request(RestApiRequest *req, MemoryContext work_cxt)
 	pgstat_report_activity(STATE_IDLE, NULL);
 
 	if (resp == NULL)
-		return simple_error(500, "{\"error\": \"internal server error\"}");
+		return restapi_error_response(500, "internal server error");
 	return resp;
+}
+
+/* Does the request line name the OTLP endpoint? (for early error bodies) */
+static bool
+request_targets_otlp(const char *buf, int len)
+{
+	const char *sp = memchr(buf, ' ', Min(len, 16));
+	int			plen = strlen(RESTAPI_OTLP_TRACES_PATH);
+
+	if (!sp)
+		return false;
+	sp++;
+	return (buf + len - sp) >= plen &&
+		strncmp(sp, RESTAPI_OTLP_TRACES_PATH, plen) == 0 &&
+		(buf + len - sp == plen || sp[plen] == ' ' || sp[plen] == '?');
 }
 
 /*
@@ -891,12 +932,33 @@ restapi_process_conn(RestApiConn *conn)
 				msg = "malformed HTTP request";
 				break;
 		}
-		resp = restapi_otlp_error(conn->error_status, 3, msg);
+		/* answer in the error format of the endpoint being called */
+		if (request_targets_otlp(conn->read_buf, conn->header_len > 0 ?
+								 conn->header_len : conn->read_len))
+		{
+			int			grpc;
+
+			switch (conn->error_status)
+			{
+				case 413:
+					grpc = 8;	/* RESOURCE_EXHAUSTED */
+					break;
+				case 501:
+					grpc = 12;	/* UNIMPLEMENTED */
+					break;
+				default:
+					grpc = 3;	/* INVALID_ARGUMENT */
+					break;
+			}
+			resp = restapi_otlp_error(conn->error_status, grpc, msg);
+		}
+		else
+			resp = restapi_error_response(conn->error_status, msg);
 	}
 	else if (!http_parse_request(conn->read_buf, conn->read_len, &req))
 	{
 		conn->error_status = 400;
-		resp = simple_error(400, "{\"error\": \"malformed HTTP request\"}");
+		resp = restapi_error_response(400, "malformed HTTP request");
 	}
 	else if (strcmp(req.method, "OPTIONS") == 0)
 	{
