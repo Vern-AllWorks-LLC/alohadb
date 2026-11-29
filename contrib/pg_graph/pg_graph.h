@@ -80,7 +80,7 @@ typedef struct LoadedGraph
 } LoadedGraph;
 
 /* pg_graph.c */
-extern PGDLLIMPORT int graph_cypher_max_hops;
+extern int graph_cypher_max_hops;	/* defined in pg_graph.c, same DLL */
 
 /* graph_algo.c */
 extern void graph_build_index(LoadedGraph *g);
