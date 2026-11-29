@@ -92,6 +92,16 @@ OTEL_SERVICE_NAME=my-agent
 
 (`%20` is how the OTel spec encodes the space in that header value; most SDKs also accept a literal space.)
 
+**Python SDK.** The Python `otlp` exporter always sends protobuf and ignores `OTEL_EXPORTER_OTLP_PROTOCOL`. Install the JSON exporter and select it instead (tested with SDK 1.45 / exporter 0.66b2, including `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip`):
+
+```
+pip install opentelemetry-sdk opentelemetry-exporter-otlp-json-http
+OTEL_TRACES_EXPORTER=otlp_json_http opentelemetry-instrument python my_agent.py
+# or in code: from opentelemetry.exporter.otlp.json.http.trace_exporter import OTLPSpanExporter
+```
+
+Agents that emit spans in bursts may need a larger SDK buffer (`OTEL_BSP_MAX_QUEUE_SIZE`, default 2048). Otherwise the SDK drops spans before sending them and logs "Queue full, dropping Span".
+
 **Roles.** Nothing is granted to `PUBLIC`. `agenttrace_grant_writer(role)` allows ingest only (the ingest functions are `SECURITY DEFINER`, so writers never touch the table directly); `agenttrace_grant_reader(role)` allows querying spans, traces, pricing and the analysis functions.
 
 ```sql
