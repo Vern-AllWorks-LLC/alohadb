@@ -1,0 +1,166 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1upd s2upd s1c s2sel
+step s1b: BEGIN;
+step s1upd: UPDATE uc SET v = v + 1 WHERE id = 1;
+step s2upd: UPDATE uc SET v = v + 10 WHERE id = 1 RETURNING *; <waiting ...>
+step s1c: COMMIT;
+step s2upd: <... completed>
+id| v
+--+--
+ 1|11
+(1 row)
+
+step s2sel: SELECT * FROM uc WHERE id IN (1, 2, 100) ORDER BY id;
+id| v
+--+--
+ 1|11
+ 2| 0
+(2 rows)
+
+
+starting permutation: s1b s1upd5 s2delv0 s1c s2sel
+step s1b: BEGIN;
+step s1upd5: UPDATE uc SET v = 5 WHERE id = 1;
+step s2delv0: DELETE FROM uc WHERE id = 1 AND v = 0 RETURNING *; <waiting ...>
+step s1c: COMMIT;
+step s2delv0: <... completed>
+id|v
+--+-
+(0 rows)
+
+step s2sel: SELECT * FROM uc WHERE id IN (1, 2, 100) ORDER BY id;
+id|v
+--+-
+ 1|5
+ 2|0
+(2 rows)
+
+
+starting permutation: s1b s1upd5 s2lock s1c
+step s1b: BEGIN;
+step s1upd5: UPDATE uc SET v = 5 WHERE id = 1;
+step s2lock: SELECT * FROM uc WHERE id = 1 FOR UPDATE; <waiting ...>
+step s1c: COMMIT;
+step s2lock: <... completed>
+id|v
+--+-
+ 1|5
+(1 row)
+
+
+starting permutation: s1b s1updid s2upd s1c s2sel
+step s1b: BEGIN;
+step s1updid: UPDATE uc SET id = 100 WHERE id = 1;
+step s2upd: UPDATE uc SET v = v + 10 WHERE id = 1 RETURNING *; <waiting ...>
+step s1c: COMMIT;
+step s2upd: <... completed>
+id|v
+--+-
+(0 rows)
+
+step s2sel: SELECT * FROM uc WHERE id IN (1, 2, 100) ORDER BY id;
+ id|v
+---+-
+  2|0
+100|0
+(2 rows)
+
+
+starting permutation: s2rr s1b s1upd s2upd s1c s2c s2sel
+step s2rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step s1b: BEGIN;
+step s1upd: UPDATE uc SET v = v + 1 WHERE id = 1;
+step s2upd: UPDATE uc SET v = v + 10 WHERE id = 1 RETURNING *; <waiting ...>
+step s1c: COMMIT;
+step s2upd: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step s2c: COMMIT;
+step s2sel: SELECT * FROM uc WHERE id IN (1, 2, 100) ORDER BY id;
+id|v
+--+-
+ 1|1
+ 2|0
+(2 rows)
+
+
+starting permutation: s2rr s1b s1del1 s2upd s1c s2c s2sel
+step s2rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step s1b: BEGIN;
+step s1del1: DELETE FROM uc WHERE id = 1;
+step s2upd: UPDATE uc SET v = v + 10 WHERE id = 1 RETURNING *; <waiting ...>
+step s1c: COMMIT;
+step s2upd: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step s2c: COMMIT;
+step s2sel: SELECT * FROM uc WHERE id IN (1, 2, 100) ORDER BY id;
+id|v
+--+-
+ 2|0
+(1 row)
+
+
+starting permutation: s1b s1upddel s2del2 s1c s2sel
+step s1b: BEGIN;
+step s1upddel: UPDATE uc SET v = 7 WHERE id = 1; DELETE FROM uc WHERE id = 2;
+step s2del2: DELETE FROM uc WHERE id = 2 RETURNING *; <waiting ...>
+step s1c: COMMIT;
+step s2del2: <... completed>
+id|v
+--+-
+(0 rows)
+
+step s2sel: SELECT * FROM uc WHERE id IN (1, 2, 100) ORDER BY id;
+id|v
+--+-
+ 1|7
+(1 row)
+
+
+starting permutation: s1b s1del1 s1del2 s2ins2 s1c s2sel
+step s1b: BEGIN;
+step s1del1: DELETE FROM uc WHERE id = 1;
+step s1del2: DELETE FROM uc WHERE id = 2;
+step s2ins2: INSERT INTO uc VALUES (2, 22); <waiting ...>
+step s1c: COMMIT;
+step s2ins2: <... completed>
+step s2sel: SELECT * FROM uc WHERE id IN (1, 2, 100) ORDER BY id;
+id| v
+--+--
+ 2|22
+(1 row)
+
+
+starting permutation: s1b s1del1 s1del2 s2ins2 s1a s2sel
+step s1b: BEGIN;
+step s1del1: DELETE FROM uc WHERE id = 1;
+step s1del2: DELETE FROM uc WHERE id = 2;
+step s2ins2: INSERT INTO uc VALUES (2, 22); <waiting ...>
+step s1a: ROLLBACK;
+step s2ins2: <... completed>
+ERROR:  duplicate key value violates unique constraint "uc_pkey"
+step s2sel: SELECT * FROM uc WHERE id IN (1, 2, 100) ORDER BY id;
+id|v
+--+-
+ 1|0
+ 2|0
+(2 rows)
+
+
+starting permutation: s1b s1move s2ptupd s1c
+step s1b: BEGIN;
+step s1move: UPDATE pt SET k = 2 WHERE v = 1;
+step s2ptupd: UPDATE pt SET v = v + 1 WHERE v = 1; <waiting ...>
+step s1c: COMMIT;
+step s2ptupd: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update

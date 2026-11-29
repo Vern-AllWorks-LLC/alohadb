@@ -7,6 +7,7 @@ OBJS = \
 	columnar_customscan.o \
 	columnar_metadata.o \
 	columnar_reader.o \
+	columnar_rowstate.o \
 	columnar_storage.o \
 	columnar_tableam.o \
 	columnar_writer.o
@@ -16,7 +17,7 @@ DATA = pg_columnar--1.0.sql pg_columnar--1.0--2.0.sql pg_columnar--2.0.sql
 PGFILEDESC = "pg_columnar - columnar table access method"
 
 REGRESS = columnar_basic columnar_types columnar_skip columnar_dml columnar_ddl
-ISOLATION = columnar_concurrency
+ISOLATION = columnar_concurrency columnar_rowlocks columnar_updchain columnar_rewrite
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

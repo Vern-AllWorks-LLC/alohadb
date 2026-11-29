@@ -1,0 +1,151 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1lock1 s2skip s1c
+step s1b: BEGIN;
+step s1lock1: SELECT id FROM rl WHERE id = 1 FOR UPDATE;
+id
+--
+ 1
+(1 row)
+
+step s2skip: SELECT id FROM rl ORDER BY id LIMIT 3 FOR UPDATE SKIP LOCKED;
+id
+--
+ 2
+ 3
+ 4
+(3 rows)
+
+step s1c: COMMIT;
+
+starting permutation: s1b s1lock1 s2b s2nowait2 s2nowait1 s1c s2c
+step s1b: BEGIN;
+step s1lock1: SELECT id FROM rl WHERE id = 1 FOR UPDATE;
+id
+--
+ 1
+(1 row)
+
+step s2b: BEGIN;
+step s2nowait2: SELECT id FROM rl WHERE id = 2 FOR UPDATE NOWAIT;
+id
+--
+ 2
+(1 row)
+
+step s2nowait1: SELECT id FROM rl WHERE id = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "rl"
+step s1c: COMMIT;
+step s2c: COMMIT;
+
+starting permutation: s1b s1share1 s2b s2share1 s2c s1c
+step s1b: BEGIN;
+step s1share1: SELECT id FROM rl WHERE id = 1 FOR SHARE;
+id
+--
+ 1
+(1 row)
+
+step s2b: BEGIN;
+step s2share1: SELECT id FROM rl WHERE id = 1 FOR SHARE;
+id
+--
+ 1
+(1 row)
+
+step s2c: COMMIT;
+step s1c: COMMIT;
+
+starting permutation: s1b s1share1 s2lock1 s1c
+step s1b: BEGIN;
+step s1share1: SELECT id FROM rl WHERE id = 1 FOR SHARE;
+id
+--
+ 1
+(1 row)
+
+step s2lock1: SELECT id FROM rl WHERE id = 1 FOR UPDATE; <waiting ...>
+step s1c: COMMIT;
+step s2lock1: <... completed>
+id
+--
+ 1
+(1 row)
+
+
+starting permutation: s1b s1keyshare1 s2keyshare1 s1c
+step s1b: BEGIN;
+step s1keyshare1: SELECT id FROM rl WHERE id = 1 FOR KEY SHARE;
+id
+--
+ 1
+(1 row)
+
+step s2keyshare1: SELECT id FROM rl WHERE id = 1 FOR KEY SHARE;
+id
+--
+ 1
+(1 row)
+
+step s1c: COMMIT;
+
+starting permutation: s1b s1keyshare1 s2del1 s1c s2count
+step s1b: BEGIN;
+step s1keyshare1: SELECT id FROM rl WHERE id = 1 FOR KEY SHARE;
+id
+--
+ 1
+(1 row)
+
+step s2del1: DELETE FROM rl WHERE id = 1; <waiting ...>
+step s1c: COMMIT;
+step s2del1: <... completed>
+step s2count: SELECT count(*), sum(v) FROM rl;
+count|sum
+-----+---
+  299|  0
+(1 row)
+
+
+starting permutation: s1b s1lock1 s2del2 s2upd3 s1c s2count
+step s1b: BEGIN;
+step s1lock1: SELECT id FROM rl WHERE id = 1 FOR UPDATE;
+id
+--
+ 1
+(1 row)
+
+step s2del2: DELETE FROM rl WHERE id = 2;
+step s2upd3: UPDATE rl SET v = v + 1 WHERE id = 3;
+step s1c: COMMIT;
+step s2count: SELECT count(*), sum(v) FROM rl;
+count|sum
+-----+---
+  299|  1
+(1 row)
+
+
+starting permutation: s1b s2b s1del1 s2del151 s1del150 s2del2 s1c s2c s2count
+step s1b: BEGIN;
+step s2b: BEGIN;
+step s1del1: DELETE FROM rl WHERE id = 1;
+step s2del151: DELETE FROM rl WHERE id = 151;
+step s1del150: DELETE FROM rl WHERE id = 150;
+step s2del2: DELETE FROM rl WHERE id = 2;
+step s1c: COMMIT;
+step s2c: COMMIT;
+step s2count: SELECT count(*), sum(v) FROM rl;
+count|sum
+-----+---
+  296|  0
+(1 row)
+
+
+starting permutation: s1b s1child s2del2 s2del1 s1c
+step s1b: BEGIN;
+step s1child: INSERT INTO child VALUES (1, 'ref');
+step s2del2: DELETE FROM rl WHERE id = 2;
+step s2del1: DELETE FROM rl WHERE id = 1; <waiting ...>
+step s1c: COMMIT;
+step s2del1: <... completed>
+ERROR:  update or delete on table "rl" violates foreign key constraint "child_pid_fkey" on table "child"

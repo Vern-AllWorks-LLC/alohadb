@@ -318,4 +318,85 @@ SELECT count(*) FROM aloha_columnar.options WHERE relid = 'comp'::regclass;
 
 SELECT pg_columnar_set_options('pg_class', compression => 'none');
 ERROR:  "pg_class" is not a columnar table
+-- min/max are only used for skipping with the type and collation they were
+-- computed with: ALTER COLUMN TYPE doesn't rewrite the table for
+-- binary-coercible type changes or collation-only changes
+CREATE TABLE mm (c int4, t text COLLATE "und-x-icu") USING columnar;
+INSERT INTO mm VALUES (-5, 'a'), (10, 'B'), (3, 'c');
+SELECT pg_relation_filenode('mm') AS mm_node \gset
+SELECT c, t FROM mm WHERE c = 10;
+ c  | t 
+----+---
+ 10 | B
+(1 row)
+
+SELECT minimum_value, maximum_value FROM pg_columnar_chunks('mm') WHERE attr_num = 2;
+ minimum_value | maximum_value 
+---------------+---------------
+ a             | c
+(1 row)
+
+ALTER TABLE mm ALTER COLUMN c TYPE oid;
+ALTER TABLE mm ALTER COLUMN t TYPE text COLLATE "C";
+SELECT pg_relation_filenode('mm') = :mm_node AS not_rewritten;
+ not_rewritten 
+---------------
+ t
+(1 row)
+
+-- int4 -5 reinterpreted as oid is 4294967291: the old min/max must not be
+-- used, or the chunk group would be skipped
+SELECT c, t FROM mm WHERE c = 10;
+ c  | t 
+----+---
+ 10 | B
+(1 row)
+
+SELECT c FROM mm WHERE c > 4000000000;
+     c      
+------------
+ 4294967291
+(1 row)
+
+-- 'B' sorts before 'a' in "C" but after it in ICU order
+SELECT t FROM mm WHERE t < 'a';
+ t 
+---
+ B
+(1 row)
+
+SELECT count(*) FROM pg_columnar_chunks('mm') WHERE minimum_value IS NOT NULL;
+ count 
+-------
+     0
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT * FROM mm WHERE c = 10;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Custom Scan (ColumnarScan) on mm (actual rows=1.00 loops=1)
+   Filter: (c = '10'::oid)
+   Rows Removed by Filter: 2
+   Columnar Chunk Group Filters: (c = '10'::oid)
+   Columnar Chunk Groups Removed by Filter: 0
+(5 rows)
+
+-- newly written stripes get min/max for the new type again
+INSERT INTO mm VALUES (20, 'd');
+SELECT stripe_num, minimum_value, maximum_value FROM pg_columnar_chunks('mm')
+WHERE attr_num = 1 ORDER BY stripe_num;
+ stripe_num | minimum_value | maximum_value 
+------------+---------------+---------------
+          1 |               | 
+          2 | 20            | 20
+(2 rows)
+
+SELECT c, t FROM mm WHERE c = 20;
+ c  | t 
+----+---
+ 20 | d
+(1 row)
+
+DROP TABLE mm;
 DROP TABLE s, comp, comp2;

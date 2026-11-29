@@ -48,11 +48,10 @@ step s1upd: UPDATE ct SET v = v + 1 WHERE id = 1;
 step s2upd: UPDATE ct SET v = v + 1 WHERE id = 1; <waiting ...>
 step s1c: COMMIT;
 step s2upd: <... completed>
-ERROR:  could not serialize access due to concurrent update
 step s2sel: SELECT id, v FROM ct ORDER BY id;
 id|v
 --+-
- 1|1
+ 1|2
  2|0
  3|0
  4|0
@@ -71,11 +70,9 @@ step s1upd: UPDATE ct SET v = v + 1 WHERE id = 1;
 step s2del: DELETE FROM ct WHERE id = 1; <waiting ...>
 step s1c: COMMIT;
 step s2del: <... completed>
-ERROR:  could not serialize access due to concurrent update
 step s2sel: SELECT id, v FROM ct ORDER BY id;
 id|v
 --+-
- 1|1
  2|0
  3|0
  4|0
@@ -85,7 +82,7 @@ id|v
  8|0
  9|0
 10|0
-(10 rows)
+(9 rows)
 
 
 starting permutation: s1b s1upd s2upd s1a s2sel
@@ -113,9 +110,8 @@ id|v
 starting permutation: s1b s1upd2 s2upd3 s1c s2sel
 step s1b: BEGIN;
 step s1upd2: UPDATE ct SET v = v + 10 WHERE id = 2;
-step s2upd3: UPDATE ct SET v = v + 100 WHERE id = 3; <waiting ...>
+step s2upd3: UPDATE ct SET v = v + 100 WHERE id = 3;
 step s1c: COMMIT;
-step s2upd3: <... completed>
 step s2sel: SELECT id, v FROM ct ORDER BY id;
 id|  v
 --+---

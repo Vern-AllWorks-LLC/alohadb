@@ -99,4 +99,31 @@ SELECT * FROM pg_columnar_get_options('comp');
 SELECT count(*) FROM aloha_columnar.options WHERE relid = 'comp'::regclass;
 SELECT pg_columnar_set_options('pg_class', compression => 'none');
 
+-- min/max are only used for skipping with the type and collation they were
+-- computed with: ALTER COLUMN TYPE doesn't rewrite the table for
+-- binary-coercible type changes or collation-only changes
+CREATE TABLE mm (c int4, t text COLLATE "und-x-icu") USING columnar;
+INSERT INTO mm VALUES (-5, 'a'), (10, 'B'), (3, 'c');
+SELECT pg_relation_filenode('mm') AS mm_node \gset
+SELECT c, t FROM mm WHERE c = 10;
+SELECT minimum_value, maximum_value FROM pg_columnar_chunks('mm') WHERE attr_num = 2;
+ALTER TABLE mm ALTER COLUMN c TYPE oid;
+ALTER TABLE mm ALTER COLUMN t TYPE text COLLATE "C";
+SELECT pg_relation_filenode('mm') = :mm_node AS not_rewritten;
+-- int4 -5 reinterpreted as oid is 4294967291: the old min/max must not be
+-- used, or the chunk group would be skipped
+SELECT c, t FROM mm WHERE c = 10;
+SELECT c FROM mm WHERE c > 4000000000;
+-- 'B' sorts before 'a' in "C" but after it in ICU order
+SELECT t FROM mm WHERE t < 'a';
+SELECT count(*) FROM pg_columnar_chunks('mm') WHERE minimum_value IS NOT NULL;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT * FROM mm WHERE c = 10;
+-- newly written stripes get min/max for the new type again
+INSERT INTO mm VALUES (20, 'd');
+SELECT stripe_num, minimum_value, maximum_value FROM pg_columnar_chunks('mm')
+WHERE attr_num = 1 ORDER BY stripe_num;
+SELECT c, t FROM mm WHERE c = 20;
+DROP TABLE mm;
+
 DROP TABLE s, comp, comp2;

@@ -187,8 +187,8 @@ columnar_begin_read(Relation rel, Snapshot snapshot, bool *needed,
 		rs->needed[a] = needed ? needed[a] : true;
 	rs->ignore_masks = (snapshot == NULL ||
 						snapshot->snapshot_type == SNAPSHOT_ANY);
-	rs->storage_id = columnar_storage_id(rel);
-	rs->stripes = columnar_load_stripes(rs->storage_id, snapshot, &rs->nstripes);
+	columnar_get_storage(rel, &rs->storage);
+	rs->stripes = columnar_load_stripes(&rs->storage, snapshot, &rs->nstripes);
 	rs->cur_stripe = -1;
 	rs->stripe_cxt = AllocSetContextCreate(cxt, "columnar stripe",
 										   ALLOCSET_DEFAULT_SIZES);
@@ -215,7 +215,7 @@ columnar_rescan_read(ColumnarReadState *rs)
 	MemoryContextReset(rs->stripe_cxt);
 	MemoryContextReset(rs->cg_cxt);
 	rs->chunks = NULL;
-	rs->masks = NULL;
+	rs->deleted = NULL;
 	rs->cg.nrows = 0;
 }
 
@@ -362,13 +362,14 @@ load_stripe(ColumnarReadState *rs)
 
 	rs->chunks = palloc(sizeof(ColumnarChunk) *
 						Max(s->chunk_group_count, 1) * Max(rs->natts, 1));
-	columnar_load_chunks(rs->storage_id, s, tupdesc, chunk_needed, -1,
+	columnar_load_chunks(rs->storage.storage_id, s, tupdesc, chunk_needed, -1,
 						 rs->chunks);
 	if (!rs->ignore_masks || rs->report_deleted)
-		rs->masks = columnar_load_masks(rs->storage_id, s,
-										rs->ignore_masks ? SnapshotSelf : rs->snapshot);
+		rs->deleted = columnar_load_deleted(&rs->storage, s,
+											rs->ignore_masks ? SnapshotSelf : rs->snapshot,
+											-1);
 	else
-		rs->masks = NULL;
+		rs->deleted = NULL;
 	MemoryContextSwitchTo(old);
 	rs->cur_cg = -1;
 	rs->cg.nrows = 0;
@@ -405,8 +406,8 @@ next_chunk_group(ColumnarReadState *rs)
 		}
 
 		/* entirely deleted? */
-		if (rs->masks && rs->masks[cg] && !rs->ignore_masks &&
-			columnar_count_deleted(rs->masks[cg], nrows) == (uint64) nrows)
+		if (rs->deleted && rs->deleted[cg] && !rs->ignore_masks &&
+			columnar_count_deleted(rs->deleted[cg], nrows) == (uint64) nrows)
 			continue;
 
 		if (rs->nskip_keys > 0 && columnar_enable_chunk_group_filtering &&
@@ -490,7 +491,8 @@ columnar_read_next_row(ColumnarReadState *rs, TupleTableSlot *slot)
 				continue;
 		}
 
-		rs->row_deleted = rs->masks && columnar_mask_test(rs->masks[rs->cur_cg], r);
+		rs->row_deleted = rs->deleted &&
+			columnar_deleted_test(rs->deleted[rs->cur_cg], r);
 		if (rs->row_deleted && !rs->ignore_masks)
 			continue;
 
@@ -529,14 +531,12 @@ columnar_fetcher_create(Relation rel)
 
 	f->rel = rel;
 	f->cxt = cxt;
-	f->mask_cxt = AllocSetContextCreate(cxt, "columnar fetcher mask",
-										ALLOCSET_SMALL_SIZES);
 	for (int i = 0; i < COLUMNAR_FETCH_CACHE_SIZE; i++)
 		f->cache[i].cxt = AllocSetContextCreate(cxt, "columnar fetcher chunk group",
 												ALLOCSET_DEFAULT_SIZES);
 	f->tmp_cxt = AllocSetContextCreate(cxt, "columnar fetcher temp",
 									   ALLOCSET_SMALL_SIZES);
-	f->storage_id = columnar_storage_id(rel);
+	columnar_get_storage(rel, &f->storage);
 	return f;
 }
 
@@ -544,16 +544,14 @@ void
 columnar_fetcher_reset(ColumnarFetcher *f)
 {
 	f->have_stripe = false;
-	f->have_mask = false;
-	f->mask = NULL;
-	f->cg = NULL;
-	MemoryContextReset(f->mask_cxt);
+	f->cur = NULL;
 	for (int i = 0; i < COLUMNAR_FETCH_CACHE_SIZE; i++)
 	{
 		f->cache[i].valid = false;
+		f->cache[i].deleted_valid = false;
 		MemoryContextReset(f->cache[i].cxt);
 	}
-	f->storage_id = columnar_storage_id(f->rel);
+	columnar_get_storage(f->rel, &f->storage);
 }
 
 void
@@ -562,19 +560,10 @@ columnar_fetcher_destroy(ColumnarFetcher *f)
 	MemoryContextDelete(f->cxt);
 }
 
-static bool
-same_mvcc_snapshot(Snapshot cached, TransactionId xmin, TransactionId xmax,
-				   CommandId curcid, Snapshot snapshot)
-{
-	return cached == snapshot && IsMVCCSnapshot(snapshot) &&
-		snapshot->xmin == xmin && snapshot->xmax == xmax &&
-		snapshot->curcid == curcid;
-}
-
 /*
  * Decode chunk group cg of the cached stripe (all columns).
  */
-static void
+static ColumnarCachedChunkGroup *
 fetcher_load_cg(ColumnarFetcher *f, int cg)
 {
 	MemoryContext old;
@@ -590,8 +579,8 @@ fetcher_load_cg(ColumnarFetcher *f, int cg)
 		if (e->valid && e->stripe_id == f->stripe.stripe_id && e->cg_index == cg)
 		{
 			e->last_used = ++f->use_counter;
-			f->cg = &e->cg;
-			return;
+			f->cur = e;
+			return e;
 		}
 		if (victim == NULL || !e->valid ||
 			(victim->valid && e->last_used < victim->last_used))
@@ -599,11 +588,15 @@ fetcher_load_cg(ColumnarFetcher *f, int cg)
 	}
 
 	victim->valid = false;
+	victim->deleted_valid = false;
+	victim->probes = 0;
+	victim->deleted_snap.snapshot = NULL;
 	MemoryContextReset(victim->cxt);
 	old = MemoryContextSwitchTo(victim->cxt);
 	chunks = palloc(sizeof(ColumnarChunk) * Max(f->stripe.chunk_group_count, 1) *
 					Max(tupdesc->natts, 1));
-	columnar_load_chunks(f->storage_id, &f->stripe, tupdesc, NULL, cg, chunks);
+	columnar_load_chunks(f->storage.storage_id, &f->stripe, tupdesc, NULL, cg,
+						 chunks);
 	columnar_load_chunk_group(f->rel, tupdesc, &f->stripe, chunks, cg, NULL,
 							  &victim->cg, NULL);
 	MemoryContextSwitchTo(old);
@@ -611,7 +604,8 @@ fetcher_load_cg(ColumnarFetcher *f, int cg)
 	victim->stripe_id = f->stripe.stripe_id;
 	victim->cg_index = cg;
 	victim->last_used = ++f->use_counter;
-	f->cg = &victim->cg;
+	f->cur = victim;
+	return victim;
 }
 
 static void
@@ -619,15 +613,16 @@ fetcher_store_row(ColumnarFetcher *f, int r, uint64 rownum,
 				  TupleTableSlot *slot)
 {
 	int			natts = slot->tts_tupleDescriptor->natts;
+	ColumnarChunkGroupData *cg = f->cur ? &f->cur->cg : NULL;
 
 	ExecClearTuple(slot);
 	for (int a = 0; a < natts; a++)
 	{
-		if (f->cg && f->cg->values && a < RelationGetDescr(f->rel)->natts &&
-			f->cg->values[a])
+		if (cg && cg->values && a < RelationGetDescr(f->rel)->natts &&
+			cg->values[a])
 		{
-			slot->tts_values[a] = f->cg->values[a][r];
-			slot->tts_isnull[a] = f->cg->nulls[a][r];
+			slot->tts_values[a] = cg->values[a][r];
+			slot->tts_isnull[a] = cg->nulls[a][r];
 		}
 		else
 		{
@@ -638,6 +633,74 @@ fetcher_store_row(ColumnarFetcher *f, int r, uint64 rownum,
 	ExecStoreVirtualTuple(slot);
 	columnar_row_to_tid(rownum, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(f->rel);
+}
+
+/* folded deletion of one row as seen by snapshot */
+static bool
+row_folded(ColumnarFetcher *f, int cg, int r, Snapshot snapshot)
+{
+	ColumnarDeleted *folded = columnar_load_folded(&f->storage, &f->stripe,
+												   snapshot, cg, NULL);
+
+	return columnar_deleted_test(folded[cg], r);
+}
+
+/*
+ * Is row r of chunk group cg (entry e) deleted for snapshot?  For a dirty
+ * snapshot, *deleter is set to an in-progress deleting transaction.
+ */
+static bool
+row_deleted(ColumnarFetcher *f, ColumnarCachedChunkGroup *e, int cg, int r,
+			uint64 rownum, Snapshot snapshot, TransactionId *deleter)
+{
+	*deleter = InvalidTransactionId;
+
+	if (IsMVCCSnapshot(snapshot))
+	{
+		MemoryContext old;
+		ColumnarDeleted *d;
+
+		/*
+		 * The set of rows deleted for an MVCC snapshot never changes, so it
+		 * can be cached with the chunk group.  Loading it costs a range scan
+		 * over the chunk group's row-state records, so first answer a couple
+		 * of single-row probes before deciding the chunk group is hot.
+		 */
+		if (e->deleted_valid && columnar_snapkey_matches(&e->deleted_snap, snapshot))
+			return columnar_deleted_test(e->deleted, r);
+		if (!columnar_snapkey_matches(&e->deleted_snap, snapshot))
+		{
+			columnar_snapkey_set(&e->deleted_snap, snapshot);
+			e->deleted_valid = false;
+			e->probes = 0;
+		}
+		if (e->probes < 2)
+		{
+			e->probes++;
+			return columnar_row_tombstoned(&f->storage, rownum, snapshot, NULL) ||
+				row_folded(f, cg, r, snapshot);
+		}
+		d = columnar_load_deleted(&f->storage, &f->stripe, snapshot, cg);
+		old = MemoryContextSwitchTo(e->cxt);
+		e->deleted = NULL;
+		if (d[cg])
+		{
+			int			nbytes = columnar_mask_bytes(columnar_chunk_group_rows(&f->stripe, cg));
+
+			e->deleted = palloc(nbytes);
+			memcpy(e->deleted, d[cg], nbytes);
+		}
+		MemoryContextSwitchTo(old);
+		e->deleted_valid = true;
+		return columnar_deleted_test(e->deleted, r);
+	}
+
+	/* non-MVCC: tombstones first, then folded deletions (see VACUUM) */
+	if (columnar_row_tombstoned(&f->storage, rownum, snapshot,
+								snapshot->snapshot_type == SNAPSHOT_DIRTY ?
+								deleter : NULL))
+		return true;
+	return row_folded(f, cg, r, SnapshotSelf);
 }
 
 /*
@@ -669,8 +732,10 @@ fetch_row_internal(ColumnarFetcher *f, uint64 rownum, Snapshot snapshot,
 	bool		dirty = snapshot->snapshot_type == SNAPSHOT_DIRTY;
 	bool		any = (snapshot->snapshot_type == SNAPSHOT_ANY ||
 					   snapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE);
+	bool		mvcc = IsMVCCSnapshot(snapshot);
 	TransactionId inserter = InvalidTransactionId;
 	TransactionId deleter = InvalidTransactionId;
+	ColumnarCachedChunkGroup *e;
 	int			cg;
 	int			r;
 
@@ -687,18 +752,17 @@ fetch_row_internal(ColumnarFetcher *f, uint64 rownum, Snapshot snapshot,
 	if (columnar_buffered_row_owned(RelationGetRelid(f->rel), rownum))
 		return columnar_fetch_buffered_row(f->rel, rownum, snapshot, slot);
 
-	if (f->storage_id == 0)
-		f->storage_id = columnar_storage_id(f->rel);
-	if (f->storage_id == 0)
+	if (f->storage.storage_id == 0)
+		columnar_get_storage(f->rel, &f->storage);
+	if (f->storage.storage_id == 0)
 		return false;
 
 	/* locate the stripe */
-	if (!(f->have_stripe &&
+	if (!(f->have_stripe && !dirty &&
 		  rownum >= f->stripe.first_row &&
 		  rownum < f->stripe.first_row + f->stripe.row_count &&
-		  same_mvcc_snapshot(f->stripe_snapshot, f->stripe_snap_xmin,
-							 f->stripe_snap_xmax, f->stripe_snap_curcid,
-							 snapshot)))
+		  (mvcc ? columnar_snapkey_matches(&f->stripe_snap, snapshot) :
+		   f->stripe_snap.snapshot == NULL)))
 	{
 		ColumnarStripe stripe;
 		bool		found;
@@ -709,14 +773,15 @@ fetch_row_internal(ColumnarFetcher *f, uint64 rownum, Snapshot snapshot,
 			SnapshotData d;
 
 			InitDirtySnapshot(d);
-			found = columnar_find_stripe(f->storage_id, rownum, &d, &stripe, NULL);
-			inserter = d.xmin;
+			found = columnar_find_stripe(&f->storage, rownum, &d, &stripe,
+										 &inserter);
 			if (!found)
 			{
 				TransactionId xid;
 
 				/* maybe it's an unflushed row of an in-progress writer */
-				if (columnar_row_reserved_in_progress(f->storage_id, rownum, &xid) &&
+				if (columnar_row_reserved_in_progress(f->storage.storage_id,
+													  rownum, &xid) &&
 					!TransactionIdIsCurrentTransactionId(xid))
 				{
 					snapshot->xmin = xid;
@@ -735,74 +800,41 @@ fetch_row_internal(ColumnarFetcher *f, uint64 rownum, Snapshot snapshot,
 			}
 		}
 		else
-			found = columnar_find_stripe(f->storage_id, rownum,
-										 any ? SnapshotSelf : snapshot, &stripe,
-										 NULL);
+			found = columnar_find_stripe(&f->storage, rownum,
+										 mvcc ? snapshot : SnapshotSelf,
+										 &stripe, NULL);
 		if (!found)
 			return false;
-		if (stripe.stripe_id != f->stripe.stripe_id)
-			f->have_mask = false;
 		f->stripe = stripe;
-		f->have_stripe = true;
-		if (IsMVCCSnapshot(snapshot))
-		{
-			f->stripe_snapshot = snapshot;
-			f->stripe_snap_xmin = snapshot->xmin;
-			f->stripe_snap_xmax = snapshot->xmax;
-			f->stripe_snap_curcid = snapshot->curcid;
-		}
+
+		/*
+		 * Stripe rows are immutable, so a stripe found with SnapshotSelf
+		 * stays valid for the non-MVCC snapshots.  Dirty lookups are never
+		 * reused because they also report the in-progress inserter.
+		 */
+		f->have_stripe = !dirty;
+		if (mvcc)
+			columnar_snapkey_set(&f->stripe_snap, snapshot);
 		else
-			f->stripe_snapshot = NULL;
+			f->stripe_snap.snapshot = NULL;
 	}
 
 	cg = (rownum - f->stripe.first_row) / f->stripe.chunk_group_row_limit;
 	r = (rownum - f->stripe.first_row) % f->stripe.chunk_group_row_limit;
 
-	fetcher_load_cg(f, cg);
+	e = fetcher_load_cg(f, cg);
 
 	/* deleted? */
-	if (!any)
+	if (!any && row_deleted(f, e, cg, r, rownum, snapshot, &deleter))
 	{
-		if (!(f->have_mask && f->mask_stripe_id == f->stripe.stripe_id &&
-			  f->mask_cg == cg &&
-			  same_mvcc_snapshot(f->mask_snapshot, f->mask_snap_xmin,
-								 f->mask_snap_xmax, f->mask_snap_curcid,
-								 snapshot)))
+		if (all_dead)
 		{
-			bytea	   *mask = columnar_load_mask(f->storage_id, &f->stripe, cg,
-												  snapshot, &deleter, r, NULL);
+			TransactionId xid;
 
-			f->mask = NULL;
-			MemoryContextReset(f->mask_cxt);
-			if (mask)
-			{
-				f->mask = MemoryContextAlloc(f->mask_cxt, VARSIZE_ANY(mask));
-				memcpy(f->mask, mask, VARSIZE_ANY(mask));
-			}
-			if (IsMVCCSnapshot(snapshot))
-			{
-				f->have_mask = true;
-				f->mask_stripe_id = f->stripe.stripe_id;
-				f->mask_cg = cg;
-				f->mask_snapshot = snapshot;
-				f->mask_snap_xmin = snapshot->xmin;
-				f->mask_snap_xmax = snapshot->xmax;
-				f->mask_snap_curcid = snapshot->curcid;
-			}
-			else
-				f->have_mask = false;
+			*all_dead = columnar_row_dead_to_all(f->rel, &f->storage,
+												 &f->stripe, rownum, &xid);
 		}
-		if (columnar_mask_test(f->mask, r))
-		{
-			if (all_dead)
-			{
-				TransactionId xid;
-
-				*all_dead = columnar_mask_row_dead_to_all(f->rel, f->storage_id,
-														  &f->stripe, cg, r, &xid);
-			}
-			return false;
-		}
+		return false;
 	}
 
 	if (dirty)
@@ -826,24 +858,56 @@ bool
 columnar_fetch_row_any(ColumnarFetcher *f, uint64 rownum,
 					   TupleTableSlot *slot, ColumnarStripe *stripe_out)
 {
-	ColumnarStripe stripe;
 	int			cg;
 	int			r;
 
-	if (f->storage_id == 0)
-		f->storage_id = columnar_storage_id(f->rel);
-	if (!columnar_find_stripe(f->storage_id, rownum, SnapshotSelf, &stripe, NULL))
-		return false;
-	if (!f->have_stripe || stripe.stripe_id != f->stripe.stripe_id)
-		f->have_mask = false;
-	f->stripe = stripe;
-	f->have_stripe = true;
-	f->stripe_snapshot = NULL;
-	cg = (rownum - stripe.first_row) / stripe.chunk_group_row_limit;
-	r = (rownum - stripe.first_row) % stripe.chunk_group_row_limit;
+	if (f->storage.storage_id == 0)
+		columnar_get_storage(f->rel, &f->storage);
+	if (!(f->have_stripe && f->stripe_snap.snapshot == NULL &&
+		  rownum >= f->stripe.first_row &&
+		  rownum < f->stripe.first_row + f->stripe.row_count))
+	{
+		ColumnarStripe stripe;
+
+		if (!columnar_find_stripe(&f->storage, rownum, SnapshotSelf, &stripe,
+								  NULL))
+			return false;
+		f->stripe = stripe;
+		f->have_stripe = true;
+		f->stripe_snap.snapshot = NULL;
+	}
+	cg = (rownum - f->stripe.first_row) / f->stripe.chunk_group_row_limit;
+	r = (rownum - f->stripe.first_row) % f->stripe.chunk_group_row_limit;
 	fetcher_load_cg(f, cg);
 	fetcher_store_row(f, r, rownum, slot);
 	if (stripe_out)
-		*stripe_out = stripe;
+		*stripe_out = f->stripe;
+	return true;
+}
+
+/*
+ * The stripe containing rownum as seen by SnapshotSelf, cached.
+ */
+bool
+columnar_fetcher_find_stripe(ColumnarFetcher *f, uint64 rownum,
+							 ColumnarStripe *stripe_out)
+{
+	if (f->storage.storage_id == 0)
+		columnar_get_storage(f->rel, &f->storage);
+	if (!(f->have_stripe && f->stripe_snap.snapshot == NULL &&
+		  rownum >= f->stripe.first_row &&
+		  rownum < f->stripe.first_row + f->stripe.row_count))
+	{
+		ColumnarStripe stripe;
+
+		if (!columnar_find_stripe(&f->storage, rownum, SnapshotSelf, &stripe,
+								  NULL))
+			return false;
+		f->stripe = stripe;
+		f->have_stripe = true;
+		f->stripe_snap.snapshot = NULL;
+	}
+	if (stripe_out)
+		*stripe_out = f->stripe;
 	return true;
 }

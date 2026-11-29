@@ -1,10 +1,9 @@
 # Concurrent DELETE / UPDATE / unique inserts on a columnar table.
 #
-# Rows of one chunk group share a deleted-row mask, so writers touching the
-# same chunk group serialize (the second waits for the first to finish).
-# A row deleted concurrently is skipped like with heap; a row updated
-# concurrently raises a serialization failure in READ COMMITTED, because a
-# columnar update cannot be followed to the new row version.
+# Row state is kept per row, so writers of different rows (even in the same
+# chunk group) don't wait for each other.  A row deleted concurrently is
+# skipped like with heap; for a row updated concurrently READ COMMITTED
+# follows the update chain to the new version and re-checks it.
 
 setup
 {
@@ -41,13 +40,13 @@ step s2c	{ COMMIT; }
 permutation s1b s1del s2del s1c s2sel
 # delete vs update: the update finds the row gone
 permutation s1b s1del s2upd s1c s2sel
-# update vs update: no lost update, the second one fails
+# update vs update: no lost update, the second one updates the new version
 permutation s1b s1upd s2upd s1c s2sel
-# update vs delete: the delete must not silently skip the new version
+# update vs delete: the delete follows the chain and deletes the new version
 permutation s1b s1upd s2del s1c s2sel
 # rollback of the first writer lets the second proceed
 permutation s1b s1upd s2upd s1a s2sel
-# different rows of the same chunk group: the second writer waits
+# different rows of the same chunk group: no waiting
 permutation s1b s1upd2 s2upd3 s1c s2sel
 # FOR UPDATE waits for a concurrent delete and then skips the row
 permutation s1b s1del s2lock s1c

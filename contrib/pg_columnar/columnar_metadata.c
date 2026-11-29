@@ -6,18 +6,33 @@
  * Tables (schema aloha_columnar):
  *
  *	stripe			one row per stripe, keyed by (storage_id, stripe_num)
- *	chunk_group		one row per chunk group, holding the deleted-row mask
+ *	chunk_group		one row per chunk group, holding the bitmap of rows whose
+ *					deletion is visible to every snapshot ("folded" deletions,
+ *					written by VACUUM, plus rows dead from birth)
  *	chunk			one row per (stripe, column, chunk group): location,
- *					compression and min/max of the chunk
+ *					compression and min/max of the chunk, with the type and
+ *					collation the min/max were computed with
+ *	row_state		per-row deletion / update / lock records, see
+ *					columnar_rowstate.c
  *	row_reservation	row-number ranges of writers that have not flushed yet,
  *					so that unique checks of other backends can wait on them
  *	options			per-table option overrides
  *
- * Stripe and chunk rows are immutable.  Chunk group rows are updated
- * (MVCC) whenever rows are deleted; while a version of a mask row is
- * private to the current command of the current subtransaction it is
- * modified in place so a bulk DELETE does not create one row version per
- * deleted row.
+ * Stripe and chunk rows are immutable except that VACUUM may replace a
+ * stripe's preserved insert_xid by "frozen" (NULL).  Chunk group rows are
+ * only updated by VACUUM.
+ *
+ * Visibility after VACUUM FULL / CLUSTER.  A rewrite writes a new storage
+ * whose metadata rows are inserted by the rewriting transaction V, which
+ * records itself in the new storage's metapage.  The original inserting /
+ * deleting transactions of rows that are not yet visible to every snapshot
+ * are preserved in stripe.insert_xid and row_state.delete_xid.  A snapshot
+ * that does not see V can only be using the new storage after V committed,
+ * and every later writer of the storage committed after V and is therefore
+ * invisible to it as well; so for such a snapshot the correct view of the
+ * storage consists exactly of the metadata rows inserted by V (whatever
+ * happened to them later).  columnar_hidden_rewrite_xid() detects that case
+ * and the readers below then additionally consider rows with xmin = V.
  *
  * Copyright (c) 2025-2026, AlohaDB
  *
@@ -29,7 +44,6 @@
 #include "postgres.h"
 
 #include "access/detoast.h"
-#include "access/generic_xlog.h"
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
@@ -63,7 +77,7 @@
 #include "pg_columnar.h"
 
 /* column numbers */
-#define Natts_stripe					10
+#define Natts_stripe					11
 #define Anum_stripe_storage_id			1
 #define Anum_stripe_stripe_num			2
 #define Anum_stripe_first_row_number	3
@@ -74,6 +88,7 @@
 #define Anum_stripe_column_count		8
 #define Anum_stripe_chunk_group_row_limit 9
 #define Anum_stripe_chunk_group_count	10
+#define Anum_stripe_insert_xid			11
 
 #define Natts_chunk_group				5
 #define Anum_chunk_group_storage_id		1
@@ -82,7 +97,7 @@
 #define Anum_chunk_group_row_count		4
 #define Anum_chunk_group_deleted_mask	5
 
-#define Natts_chunk						13
+#define Natts_chunk						15
 #define Anum_chunk_storage_id			1
 #define Anum_chunk_stripe_num			2
 #define Anum_chunk_attr_num				3
@@ -96,6 +111,8 @@
 #define Anum_chunk_value_count			11
 #define Anum_chunk_minimum_value		12
 #define Anum_chunk_maximum_value		13
+#define Anum_chunk_minmax_type			14
+#define Anum_chunk_minmax_collation		15
 
 #define Natts_reservation				3
 #define Anum_reservation_storage_id		1
@@ -119,6 +136,8 @@ typedef struct MetadataOids
 	Oid			chunk_group_pkey;
 	Oid			chunk;
 	Oid			chunk_pkey;
+	Oid			row_state;
+	Oid			row_state_key;
 	Oid			reservation;
 	Oid			reservation_idx;
 	Oid			options;
@@ -133,6 +152,7 @@ metadata_relcache_callback(Datum arg, Oid relid)
 {
 	if (!OidIsValid(relid) || relid == meta_oids.stripe ||
 		relid == meta_oids.chunk_group || relid == meta_oids.chunk ||
+		relid == meta_oids.row_state ||
 		relid == meta_oids.reservation || relid == meta_oids.options)
 		meta_oids.valid = false;
 }
@@ -184,12 +204,106 @@ get_meta_oids(void)
 	meta_oids.chunk_group_pkey = lookup_rel("chunk_group_pkey", nsp);
 	meta_oids.chunk = lookup_rel("chunk", nsp);
 	meta_oids.chunk_pkey = lookup_rel("chunk_pkey", nsp);
+	meta_oids.row_state = lookup_rel("row_state", nsp);
+	meta_oids.row_state_key = lookup_rel("row_state_key", nsp);
 	meta_oids.reservation = lookup_rel("row_reservation", nsp);
 	meta_oids.reservation_idx = lookup_rel("row_reservation_idx", nsp);
 	meta_oids.options = lookup_rel("options", nsp);
 	meta_oids.options_pkey = lookup_rel("options_pkey", nsp);
 	meta_oids.valid = true;
 	return &meta_oids;
+}
+
+Oid
+columnar_rowstate_relid(void)
+{
+	return get_meta_oids()->row_state;
+}
+
+Oid
+columnar_rowstate_indexid(void)
+{
+	return get_meta_oids()->row_state_key;
+}
+
+/* ----------------------------------------------------------------
+ * Transaction status helpers
+ * ----------------------------------------------------------------
+ */
+
+/*
+ * Status of xid.  Frozen / bootstrap xids count as committed.
+ */
+ColumnarXidStatus
+columnar_xid_status(TransactionId xid)
+{
+	if (!TransactionIdIsNormal(xid))
+		return TransactionIdIsValid(xid) ? COLUMNAR_XID_COMMITTED :
+			COLUMNAR_XID_ABORTED;
+	if (TransactionIdIsCurrentTransactionId(xid))
+		return COLUMNAR_XID_CURRENT;
+	if (TransactionIdIsInProgress(xid))
+		return COLUMNAR_XID_IN_PROGRESS;
+	if (TransactionIdDidCommit(xid))
+		return COLUMNAR_XID_COMMITTED;
+	return COLUMNAR_XID_ABORTED;
+}
+
+/*
+ * Is the effect of transaction xid (a preserved inserting or deleting
+ * transaction) visible to snapshot?  Invalid / frozen xids are visible to
+ * everybody.  For non-MVCC snapshots committed and current transactions are
+ * visible.
+ */
+bool
+columnar_xid_visible(TransactionId xid, Snapshot snapshot)
+{
+	if (!TransactionIdIsNormal(xid))
+		return true;
+	if (snapshot == NULL || snapshot->snapshot_type == SNAPSHOT_ANY ||
+		snapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE)
+		return true;
+	if (TransactionIdIsCurrentTransactionId(xid))
+		return true;
+	if (IsMVCCSnapshot(snapshot))
+	{
+		if (XidInMVCCSnapshot(xid, snapshot))
+			return false;
+		return TransactionIdDidCommit(xid);
+	}
+	if (TransactionIdIsInProgress(xid))
+		return false;
+	return TransactionIdDidCommit(xid);
+}
+
+/*
+ * If snapshot is an MVCC snapshot that does not see the transaction that
+ * rewrote the storage, return that transaction's xid: the snapshot must
+ * treat metadata rows inserted by it as visible.  Otherwise return
+ * InvalidTransactionId.
+ */
+TransactionId
+columnar_hidden_rewrite_xid(ColumnarStorage *st, Snapshot snapshot)
+{
+	TransactionId v = st->rewrite_xid;
+
+	if (!TransactionIdIsNormal(v) || snapshot == NULL ||
+		!IsMVCCSnapshot(snapshot))
+		return InvalidTransactionId;
+	if (TransactionIdIsCurrentTransactionId(v))
+		return InvalidTransactionId;
+	if (!XidInMVCCSnapshot(v, snapshot))
+		return InvalidTransactionId;
+	return v;
+}
+
+/* is tup a row inserted by the hidden rewrite transaction? */
+static inline bool
+inserted_by_rewrite(HeapTuple tup, TransactionId hidden)
+{
+	return TransactionIdIsValid(hidden) &&
+		!HeapTupleHeaderXminFrozen(tup->t_data) &&
+		TransactionIdEquals(HeapTupleHeaderGetRawXmin(tup->t_data), hidden);
 }
 
 /* ----------------------------------------------------------------
@@ -258,6 +372,16 @@ meta_index_insert(MetaRel *m, HeapTuple tup)
 }
 
 static void
+meta_update(MetaRel *m, ItemPointer otid, HeapTuple newtup)
+{
+	TU_UpdateIndexes upd;
+
+	simple_heap_update(m->rel, otid, newtup, &upd);
+	if (upd == TU_All)
+		meta_index_insert(m, newtup);
+}
+
+static void
 meta_insert(MetaRel *m, Datum *values, bool *nulls, CommandId cid,
 			ItemPointer tid_out)
 {
@@ -269,6 +393,7 @@ meta_insert(MetaRel *m, Datum *values, bool *nulls, CommandId cid,
 		*tid_out = tup->t_self;
 	heap_freetuple(tup);
 }
+
 
 /* ----------------------------------------------------------------
  * Datum (de)serialization for min/max values
@@ -331,6 +456,7 @@ columnar_deserialize_datum(bytea *bytes, Form_pg_attribute attr)
 	return PointerGetDatum(copy);
 }
 
+
 /* ----------------------------------------------------------------
  * Registration of a flushed stripe
  * ----------------------------------------------------------------
@@ -359,6 +485,10 @@ columnar_register_stripe(ColumnarStripeRegistration *reg)
 	values[Anum_stripe_chunk_group_row_limit - 1] =
 		Int32GetDatum(s->chunk_group_row_limit);
 	values[Anum_stripe_chunk_group_count - 1] = Int32GetDatum(ncg);
+	if (TransactionIdIsNormal(s->insert_xid))
+		values[Anum_stripe_insert_xid - 1] = TransactionIdGetDatum(s->insert_xid);
+	else
+		nulls[Anum_stripe_insert_xid - 1] = true;
 	meta_insert(&m, values, nulls, reg->cid, NULL);
 	meta_close(&m, RowExclusiveLock);
 
@@ -408,11 +538,16 @@ columnar_register_stripe(ColumnarStripeRegistration *reg)
 			{
 				values[Anum_chunk_minimum_value - 1] = PointerGetDatum(minb);
 				values[Anum_chunk_maximum_value - 1] = PointerGetDatum(maxb);
+				values[Anum_chunk_minmax_type - 1] = ObjectIdGetDatum(c->minmax_type);
+				values[Anum_chunk_minmax_collation - 1] =
+					ObjectIdGetDatum(c->minmax_collation);
 			}
 			else
 			{
 				nulls[Anum_chunk_minimum_value - 1] = true;
 				nulls[Anum_chunk_maximum_value - 1] = true;
+				nulls[Anum_chunk_minmax_type - 1] = true;
+				nulls[Anum_chunk_minmax_collation - 1] = true;
 			}
 			meta_insert(&m, values, nulls, reg->cid, NULL);
 		}
@@ -441,7 +576,7 @@ columnar_insert_reservation(uint64 storage_id, uint64 first_row,
  * are covered by stripe rows (or were abandoned).
  */
 void
-columnar_cleanup_reservations(uint64 storage_id)
+columnar_cleanup_reservations(uint64 storage_id, void (*before_write) (void))
 {
 	MetadataOids *oids = get_meta_oids();
 	Relation	rel;
@@ -463,6 +598,8 @@ columnar_cleanup_reservations(uint64 storage_id)
 		if (TransactionIdIsCurrentTransactionId(xmin) ||
 			TransactionIdIsInProgress(xmin))
 			continue;
+		if (before_write)
+			before_write();
 		simple_heap_delete(rel, &tup->t_self);
 	}
 	systable_endscan(scan);
@@ -491,6 +628,8 @@ stripe_from_tuple(HeapTuple tup, TupleDesc desc, ColumnarStripe *s)
 		DatumGetInt32(values[Anum_stripe_chunk_group_row_limit - 1]);
 	s->chunk_group_count =
 		DatumGetInt32(values[Anum_stripe_chunk_group_count - 1]);
+	s->insert_xid = nulls[Anum_stripe_insert_xid - 1] ? InvalidTransactionId :
+		DatumGetTransactionId(values[Anum_stripe_insert_xid - 1]);
 }
 
 static Snapshot
@@ -503,87 +642,132 @@ metadata_snapshot(Snapshot snapshot)
 	return SnapshotSelf;
 }
 
+static int
+stripe_cmp(const void *a, const void *b)
+{
+	const ColumnarStripe *x = a;
+	const ColumnarStripe *y = b;
+
+	if (x->first_row != y->first_row)
+		return x->first_row < y->first_row ? -1 : 1;
+	return 0;
+}
+
 /*
  * All stripes of a storage visible to snapshot, ordered by first row.
  */
 ColumnarStripe *
-columnar_load_stripes(uint64 storage_id, Snapshot snapshot, int *nstripes)
+columnar_load_stripes(ColumnarStorage *st, Snapshot snapshot, int *nstripes)
 {
-	MetadataOids *oids = get_meta_oids();
+	MetadataOids *oids;
 	Relation	rel;
-	Relation	idx;
 	SysScanDesc scan;
 	ScanKeyData key;
 	HeapTuple	tup;
 	int			n = 0;
 	int			cap = 16;
 	ColumnarStripe *stripes = palloc(sizeof(ColumnarStripe) * cap);
+	TransactionId hidden;
+	Snapshot	snap = metadata_snapshot(snapshot);
 
 	*nstripes = 0;
-	if (storage_id == 0)
+	if (st->storage_id == 0)
 		return stripes;
 
+	oids = get_meta_oids();
+	hidden = columnar_hidden_rewrite_xid(st, snapshot);
 	rel = table_open(oids->stripe, AccessShareLock);
-	idx = index_open(oids->stripe_first_row_idx, AccessShareLock);
-	ScanKeyInit(&key, Anum_stripe_storage_id, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum(storage_id));
-	scan = systable_beginscan_ordered(rel, idx, metadata_snapshot(snapshot),
-									  1, &key);
-	while ((tup = systable_getnext_ordered(scan, ForwardScanDirection)) != NULL)
+	for (int pass = 0; pass < (TransactionIdIsValid(hidden) ? 2 : 1); pass++)
 	{
-		if (n == cap)
+		ScanKeyInit(&key, Anum_stripe_storage_id, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum(st->storage_id));
+		scan = systable_beginscan(rel, oids->stripe_first_row_idx, true,
+								  pass == 0 ? snap : SnapshotAny, 1, &key);
+		while ((tup = systable_getnext(scan)) != NULL)
 		{
-			cap *= 2;
-			stripes = repalloc(stripes, sizeof(ColumnarStripe) * cap);
+			if (pass == 1 && !inserted_by_rewrite(tup, hidden))
+				continue;
+			if (n == cap)
+			{
+				cap *= 2;
+				stripes = repalloc(stripes, sizeof(ColumnarStripe) * cap);
+			}
+			stripe_from_tuple(tup, RelationGetDescr(rel), &stripes[n]);
+			if (!columnar_xid_visible(stripes[n].insert_xid, snapshot))
+				continue;
+			n++;
 		}
-		stripe_from_tuple(tup, RelationGetDescr(rel), &stripes[n++]);
+		systable_endscan(scan);
 	}
-	systable_endscan_ordered(scan);
-	index_close(idx, AccessShareLock);
 	table_close(rel, AccessShareLock);
 
+	if (n > 1)
+		qsort(stripes, n, sizeof(ColumnarStripe), stripe_cmp);
 	*nstripes = n;
 	return stripes;
 }
 
 /*
  * Find the stripe containing rownum that is visible to snapshot.  For a
- * dirty snapshot, snapshot->xmin is set if the stripe's writer is still in
- * progress.
+ * dirty snapshot, *inserter (optional) is set if the stripe's writer is
+ * still in progress; for other snapshots it receives the raw xmin of the
+ * stripe's metadata row.
  */
 bool
-columnar_find_stripe(uint64 storage_id, uint64 rownum, Snapshot snapshot,
-					 ColumnarStripe *stripe, TransactionId *xmin)
+columnar_find_stripe(ColumnarStorage *st, uint64 rownum, Snapshot snapshot,
+					 ColumnarStripe *stripe, TransactionId *inprogress_inserter)
 {
-	MetadataOids *oids = get_meta_oids();
+	MetadataOids *oids;
 	Relation	rel;
 	Relation	idx;
 	SysScanDesc scan;
 	ScanKeyData key[2];
 	HeapTuple	tup;
 	bool		found = false;
+	TransactionId hidden;
+	Snapshot	snap = metadata_snapshot(snapshot);
 
-	if (storage_id == 0)
+	if (inprogress_inserter)
+		*inprogress_inserter = InvalidTransactionId;
+	if (st->storage_id == 0)
 		return false;
 
+	oids = get_meta_oids();
+	hidden = columnar_hidden_rewrite_xid(st, snapshot);
 	rel = table_open(oids->stripe, AccessShareLock);
 	idx = index_open(oids->stripe_first_row_idx, AccessShareLock);
-	ScanKeyInit(&key[0], Anum_stripe_storage_id, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum(storage_id));
-	ScanKeyInit(&key[1], Anum_stripe_first_row_number,
-				BTLessEqualStrategyNumber, F_INT8LE, Int64GetDatum(rownum));
-	scan = systable_beginscan_ordered(rel, idx, metadata_snapshot(snapshot),
-									  2, key);
-	tup = systable_getnext_ordered(scan, BackwardScanDirection);
-	if (tup != NULL)
+	for (int pass = 0; pass < (TransactionIdIsValid(hidden) ? 2 : 1) && !found; pass++)
 	{
-		stripe_from_tuple(tup, RelationGetDescr(rel), stripe);
-		found = rownum >= stripe->first_row &&
-			rownum < stripe->first_row + stripe->row_count;
-		if (xmin)
-			*xmin = HeapTupleHeaderGetXmin(tup->t_data);
+		ScanKeyInit(&key[0], Anum_stripe_storage_id, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum(st->storage_id));
+		ScanKeyInit(&key[1], Anum_stripe_first_row_number,
+					BTLessEqualStrategyNumber, F_INT8LE, Int64GetDatum(rownum));
+		scan = systable_beginscan_ordered(rel, idx,
+										  pass == 0 ? snap : SnapshotAny,
+										  2, key);
+		while ((tup = systable_getnext_ordered(scan, BackwardScanDirection)) != NULL)
+		{
+			ColumnarStripe s;
+
+			if (pass == 1 && !inserted_by_rewrite(tup, hidden))
+				continue;
+			stripe_from_tuple(tup, RelationGetDescr(rel), &s);
+			if (rownum >= s.first_row && rownum < s.first_row + s.row_count &&
+				columnar_xid_visible(s.insert_xid, snapshot))
+			{
+				*stripe = s;
+				found = true;
+				if (inprogress_inserter)
+					*inprogress_inserter = (snap->snapshot_type == SNAPSHOT_DIRTY) ?
+						snap->xmin :
+						HeapTupleHeaderXminFrozen(tup->t_data) ? FrozenTransactionId :
+						HeapTupleHeaderGetRawXmin(tup->t_data);
+			}
+			/* stripes don't overlap: only the closest one can match */
+			break;
+		}
+		systable_endscan_ordered(scan);
 	}
-	systable_endscan_ordered(scan);
 	index_close(idx, AccessShareLock);
 	table_close(rel, AccessShareLock);
 	return found;
@@ -645,6 +829,51 @@ columnar_row_reserved_in_progress(uint64 storage_id, uint64 rownum,
 	return found;
 }
 
+/*
+ * Replace a stripe's preserved insert_xid by NULL ("frozen").  Only called
+ * by VACUUM once the inserting transaction is visible to everybody.
+ */
+void
+columnar_freeze_stripe_xid(uint64 storage_id, uint64 stripe_id)
+{
+	MetadataOids *oids = get_meta_oids();
+	MetaRel		m;
+	SysScanDesc scan;
+	ScanKeyData key[2];
+	HeapTuple	tup;
+
+	meta_open(&m, oids->stripe, RowExclusiveLock);
+	ScanKeyInit(&key[0], Anum_stripe_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum(storage_id));
+	ScanKeyInit(&key[1], Anum_stripe_stripe_num, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum(stripe_id));
+	scan = systable_beginscan(m.rel, oids->stripe_pkey, true, SnapshotSelf,
+							  2, key);
+
+	/*
+	 * Only one version is live; stop after updating it (the scan would
+	 * return the new version next, which this command can't update again).
+	 */
+	if ((tup = systable_getnext(scan)) != NULL)
+	{
+		Datum		values[Natts_stripe];
+		bool		nulls[Natts_stripe];
+		bool		repl[Natts_stripe] = {0};
+		HeapTuple	newtup;
+
+		values[Anum_stripe_insert_xid - 1] = (Datum) 0;
+		memset(nulls, 0, sizeof(nulls));
+		nulls[Anum_stripe_insert_xid - 1] = true;
+		repl[Anum_stripe_insert_xid - 1] = true;
+		newtup = heap_modify_tuple(tup, RelationGetDescr(m.rel), values, nulls,
+								   repl);
+		meta_update(&m, &tup->t_self, newtup);
+		heap_freetuple(newtup);
+	}
+	systable_endscan(scan);
+	meta_close(&m, RowExclusiveLock);
+}
+
 /* ----------------------------------------------------------------
  * Chunks
  * ----------------------------------------------------------------
@@ -703,8 +932,26 @@ scan_chunks_for_attr(Relation rel, Relation idx, uint64 storage_id,
 		c->compression_level =
 			DatumGetInt32(values[Anum_chunk_compression_level - 1]);
 		c->value_count = DatumGetInt32(values[Anum_chunk_value_count - 1]);
+		if (!nulls[Anum_chunk_minmax_type - 1])
+		{
+			c->minmax_type = DatumGetObjectId(values[Anum_chunk_minmax_type - 1]);
+			c->minmax_collation =
+				DatumGetObjectId(values[Anum_chunk_minmax_collation - 1]);
+		}
+
+		/*
+		 * The min/max are only meaningful for the type and collation they
+		 * were computed with.  ALTER COLUMN ... TYPE does not rewrite the
+		 * table for binary-coercible type changes or collation-only changes,
+		 * so the column's current type may differ: then treat them as
+		 * unknown.
+		 */
 		c->has_minmax = !nulls[Anum_chunk_minimum_value - 1] &&
-			!nulls[Anum_chunk_maximum_value - 1] && !attr->attisdropped;
+			!nulls[Anum_chunk_maximum_value - 1] &&
+			!nulls[Anum_chunk_minmax_type - 1] &&
+			!attr->attisdropped &&
+			c->minmax_type == attr->atttypid &&
+			c->minmax_collation == attr->attcollation;
 		if (c->has_minmax)
 		{
 			c->min_value = columnar_deserialize_datum(
@@ -749,116 +996,28 @@ columnar_load_chunks(uint64 storage_id, ColumnarStripe *stripe,
 }
 
 /* ----------------------------------------------------------------
- * Deleted-row masks
+ * Folded deletions (chunk_group.deleted_mask)
  * ----------------------------------------------------------------
  */
-static bool
-mask_all_clear(bytea *mask)
-{
-	uint8	   *p = (uint8 *) VARDATA_ANY(mask) + COLUMNAR_MASK_HEADER_BYTES;
-	int			n = VARSIZE_ANY_EXHDR(mask) - COLUMNAR_MASK_HEADER_BYTES;
-
-	for (int i = 0; i < n; i++)
-		if (p[i])
-			return false;
-	return true;
-}
-
 uint64
-columnar_count_deleted(bytea *mask, int nrows)
+columnar_count_deleted(ColumnarDeleted d, int nrows)
 {
-	uint8	   *p;
-	int			nbytes;
 	uint64		count = 0;
+	int			nbytes = columnar_mask_bytes(nrows);
 
-	if (mask == NULL)
+	if (d == NULL)
 		return 0;
-	p = (uint8 *) VARDATA_ANY(mask) + COLUMNAR_MASK_HEADER_BYTES;
-	nbytes = Min((int) VARSIZE_ANY_EXHDR(mask) - COLUMNAR_MASK_HEADER_BYTES,
-				 (nrows + 7) / 8);
 	for (int i = 0; i < nbytes; i++)
-		count += pg_popcount32(p[i]);
+	{
+		uint8		b = d[i];
+
+		if (i == nbytes - 1 && nrows % 8)
+			b &= (uint8) ((1 << (nrows % 8)) - 1);
+		count += pg_popcount32(b);
+	}
 	return count;
 }
 
-/*
- * Masks of all chunk groups of a stripe as seen by snapshot.  Entries are
- * NULL when no row of the chunk group is deleted.
- */
-bytea	  **
-columnar_load_masks(uint64 storage_id, ColumnarStripe *stripe,
-					Snapshot snapshot)
-{
-	MetadataOids *oids = get_meta_oids();
-	Relation	rel;
-	SysScanDesc scan;
-	ScanKeyData key[2];
-	HeapTuple	tup;
-	bytea	  **masks = palloc0(sizeof(bytea *) * Max(stripe->chunk_group_count, 1));
-	Snapshot	snap = metadata_snapshot(snapshot);
-
-	if (snap->snapshot_type == SNAPSHOT_DIRTY)
-		snap = SnapshotSelf;
-
-	rel = table_open(oids->chunk_group, AccessShareLock);
-	ScanKeyInit(&key[0], Anum_chunk_group_storage_id, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum(storage_id));
-	ScanKeyInit(&key[1], Anum_chunk_group_stripe_num, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum(stripe->stripe_id));
-	scan = systable_beginscan(rel, oids->chunk_group_pkey, true, snap, 2, key);
-	while ((tup = systable_getnext(scan)) != NULL)
-	{
-		bool		isnull;
-		int			cg;
-		bytea	   *mask;
-
-		cg = DatumGetInt32(heap_getattr(tup, Anum_chunk_group_chunk_group_num,
-										RelationGetDescr(rel), &isnull));
-		if (cg < 0 || cg >= stripe->chunk_group_count)
-			continue;
-		mask = DatumGetByteaPP(heap_getattr(tup, Anum_chunk_group_deleted_mask,
-											RelationGetDescr(rel), &isnull));
-		if (!mask_all_clear(mask))
-		{
-			bytea	   *copy = palloc(VARSIZE_ANY(mask));
-
-			memcpy(copy, mask, VARSIZE_ANY(mask));
-			masks[cg] = copy;
-		}
-	}
-	systable_endscan(scan);
-	table_close(rel, AccessShareLock);
-	return masks;
-}
-
-static bool
-find_mask_tuple(Relation rel, uint64 storage_id, uint64 stripe_id, int cg,
-				Snapshot snapshot, ItemPointer tid)
-{
-	MetadataOids *oids = get_meta_oids();
-	SysScanDesc scan;
-	ScanKeyData key[3];
-	HeapTuple	tup;
-	bool		found = false;
-
-	ScanKeyInit(&key[0], Anum_chunk_group_storage_id, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum(storage_id));
-	ScanKeyInit(&key[1], Anum_chunk_group_stripe_num, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum(stripe_id));
-	ScanKeyInit(&key[2], Anum_chunk_group_chunk_group_num,
-				BTEqualStrategyNumber, F_INT4EQ, Int32GetDatum(cg));
-	scan = systable_beginscan(rel, oids->chunk_group_pkey, true, snapshot,
-							  3, key);
-	if ((tup = systable_getnext(scan)) != NULL)
-	{
-		*tid = tup->t_self;
-		found = true;
-	}
-	systable_endscan(scan);
-	return found;
-}
-
-/* pointer to the mask inside a heap tuple stored in a page */
 static bytea *
 mask_in_tuple(HeapTuple tup, TupleDesc desc)
 {
@@ -867,419 +1026,138 @@ mask_in_tuple(HeapTuple tup, TupleDesc desc)
 								 &isnull);
 
 	Assert(!isnull);
-	if (VARATT_IS_EXTENDED(DatumGetPointer(d)) &&
-		!VARATT_IS_SHORT(DatumGetPointer(d)))
-		elog(ERROR, "columnar: deleted-row mask is unexpectedly compressed or toasted");
-	return (bytea *) DatumGetPointer(d);
+	return DatumGetByteaPP(d);
 }
 
 /*
- * Mask of one chunk group as seen by snapshot (copied), or NULL if no row
- * is deleted.  For a dirty snapshot, *inprogress_deleter is set when an
- * in-progress transaction is deleting row "bit".  *mask_xmin (optional)
- * receives the xmin of the mask version.
+ * Folded deletions of the chunk groups of a stripe (all if only_cg < 0) as
+ * seen by snapshot.  Entries are NULL when no row is deleted.  *xmin_out
+ * (optional, only with only_cg >= 0) receives the xmin of the mask version.
  */
-bytea *
-columnar_load_mask(uint64 storage_id, ColumnarStripe *stripe, int cg,
-				   Snapshot snapshot, TransactionId *inprogress_deleter,
-				   int bit, TransactionId *mask_xmin)
+ColumnarDeleted *
+columnar_load_folded(ColumnarStorage *st, ColumnarStripe *stripe,
+					 Snapshot snapshot, int only_cg, TransactionId *xmin_out)
 {
 	MetadataOids *oids = get_meta_oids();
 	Relation	rel;
 	SysScanDesc scan;
 	ScanKeyData key[3];
+	int			nkeys = 2;
 	HeapTuple	tup;
-	bytea	   *result = NULL;
+	ColumnarDeleted *result = palloc0(sizeof(ColumnarDeleted) *
+									  Max(stripe->chunk_group_count, 1));
 	Snapshot	snap = metadata_snapshot(snapshot);
-	bool		dirty = (snap->snapshot_type == SNAPSHOT_DIRTY);
+	TransactionId hidden = columnar_hidden_rewrite_xid(st, snapshot);
 
-	if (inprogress_deleter)
-		*inprogress_deleter = InvalidTransactionId;
-	if (dirty)
+	if (snap->snapshot_type == SNAPSHOT_DIRTY)
 		snap = SnapshotSelf;
+	if (xmin_out)
+		*xmin_out = InvalidTransactionId;
 
 	rel = table_open(oids->chunk_group, AccessShareLock);
+	for (int pass = 0; pass < (TransactionIdIsValid(hidden) ? 2 : 1); pass++)
+	{
+		ScanKeyInit(&key[0], Anum_chunk_group_storage_id, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum(st->storage_id));
+		ScanKeyInit(&key[1], Anum_chunk_group_stripe_num, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum(stripe->stripe_id));
+		if (only_cg >= 0)
+		{
+			ScanKeyInit(&key[2], Anum_chunk_group_chunk_group_num,
+						BTEqualStrategyNumber, F_INT4EQ, Int32GetDatum(only_cg));
+			nkeys = 3;
+		}
+		scan = systable_beginscan(rel, oids->chunk_group_pkey, true,
+								  pass == 0 ? snap : SnapshotAny, nkeys, key);
+		while ((tup = systable_getnext(scan)) != NULL)
+		{
+			bool		isnull;
+			int			cg;
+			bytea	   *mask;
+			int			nrows;
+			int			len;
+			uint8	   *p;
+			bool		any = false;
+
+			if (pass == 1 && !inserted_by_rewrite(tup, hidden))
+				continue;
+			cg = DatumGetInt32(heap_getattr(tup, Anum_chunk_group_chunk_group_num,
+											RelationGetDescr(rel), &isnull));
+			if (cg < 0 || cg >= stripe->chunk_group_count)
+				continue;
+			if (xmin_out)
+				*xmin_out = HeapTupleHeaderXminFrozen(tup->t_data) ?
+					FrozenTransactionId : HeapTupleHeaderGetRawXmin(tup->t_data);
+			mask = mask_in_tuple(tup, RelationGetDescr(rel));
+			nrows = columnar_chunk_group_rows(stripe, cg);
+			len = Min((int) VARSIZE_ANY_EXHDR(mask), columnar_mask_bytes(nrows));
+			p = (uint8 *) VARDATA_ANY(mask);
+			for (int i = 0; i < len; i++)
+				if (p[i])
+				{
+					any = true;
+					break;
+				}
+			if (any)
+			{
+				ColumnarDeleted d = palloc0(columnar_mask_bytes(nrows));
+
+				memcpy(d, p, len);
+				result[cg] = d;
+			}
+		}
+		systable_endscan(scan);
+	}
+	table_close(rel, AccessShareLock);
+	return result;
+}
+
+/*
+ * Set the bits of "bits" in the folded mask of chunk group cg (VACUUM).
+ */
+void
+columnar_store_folded(uint64 storage_id, ColumnarStripe *stripe, int cg,
+					  ColumnarDeleted bits)
+{
+	MetadataOids *oids = get_meta_oids();
+	MetaRel		m;
+	SysScanDesc scan;
+	ScanKeyData key[3];
+	HeapTuple	tup;
+	int			nbytes = columnar_mask_bytes(columnar_chunk_group_rows(stripe, cg));
+
+	meta_open(&m, oids->chunk_group, RowExclusiveLock);
 	ScanKeyInit(&key[0], Anum_chunk_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum(storage_id));
 	ScanKeyInit(&key[1], Anum_chunk_group_stripe_num, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum(stripe->stripe_id));
 	ScanKeyInit(&key[2], Anum_chunk_group_chunk_group_num,
 				BTEqualStrategyNumber, F_INT4EQ, Int32GetDatum(cg));
-	scan = systable_beginscan(rel, oids->chunk_group_pkey, true, snap, 3, key);
+	scan = systable_beginscan(m.rel, oids->chunk_group_pkey, true, SnapshotSelf,
+							  3, key);
 	if ((tup = systable_getnext(scan)) != NULL)
 	{
-		bytea	   *mask = mask_in_tuple(tup, RelationGetDescr(rel));
-		HeapTupleHeader hdr = tup->t_data;
+		bytea	   *old = mask_in_tuple(tup, RelationGetDescr(m.rel));
+		bytea	   *nmask = palloc0(VARHDRSZ + nbytes);
+		Datum		values[Natts_chunk_group];
+		bool		nulls[Natts_chunk_group] = {0};
+		bool		repl[Natts_chunk_group] = {0};
+		HeapTuple	newtup;
+		uint8	   *p = (uint8 *) VARDATA(nmask);
 
-		if (mask_xmin)
-			*mask_xmin = HeapTupleHeaderGetXmin(hdr);
-		if (!mask_all_clear(mask))
-		{
-			result = palloc(VARSIZE_ANY(mask));
-			memcpy(result, mask, VARSIZE_ANY(mask));
-		}
-
-		/*
-		 * Dirty snapshot: look whether an in-progress transaction has a
-		 * newer version of the mask that deletes our row.
-		 */
-		if (dirty && inprogress_deleter && !columnar_mask_test(result, bit) &&
-			!(hdr->t_infomask & HEAP_XMAX_INVALID) &&
-			!HEAP_XMAX_IS_LOCKED_ONLY(hdr->t_infomask))
-		{
-			TransactionId xmax = HeapTupleHeaderGetUpdateXid(hdr);
-			ItemPointerData next = hdr->t_ctid;
-
-			if (TransactionIdIsValid(xmax) &&
-				!TransactionIdIsCurrentTransactionId(xmax) &&
-				TransactionIdIsInProgress(xmax) &&
-				!ItemPointerEquals(&next, &tup->t_self))
-			{
-				HeapTupleData ntup;
-				Buffer		nbuf;
-
-				ntup.t_self = next;
-				if (heap_fetch(rel, SnapshotAny, &ntup, &nbuf, false))
-				{
-					LockBuffer(nbuf, BUFFER_LOCK_SHARE);
-					if (columnar_mask_test(mask_in_tuple(&ntup, RelationGetDescr(rel)), bit))
-						*inprogress_deleter = xmax;
-					UnlockReleaseBuffer(nbuf);
-				}
-			}
-		}
+		SET_VARSIZE(nmask, VARHDRSZ + nbytes);
+		memcpy(p, VARDATA_ANY(old), Min((int) VARSIZE_ANY_EXHDR(old), nbytes));
+		for (int i = 0; i < nbytes; i++)
+			p[i] |= bits[i];
+		values[Anum_chunk_group_deleted_mask - 1] = PointerGetDatum(nmask);
+		repl[Anum_chunk_group_deleted_mask - 1] = true;
+		newtup = heap_modify_tuple(tup, RelationGetDescr(m.rel), values, nulls,
+								   repl);
+		meta_update(&m, &tup->t_self, newtup);
+		heap_freetuple(newtup);
 	}
 	systable_endscan(scan);
-	table_close(rel, AccessShareLock);
-	return result;
-}
-
-/*
- * Is row "bit" of the chunk group deleted for every possible snapshot?
- */
-bool
-columnar_mask_row_dead_to_all(Relation userrel, uint64 storage_id,
-							  ColumnarStripe *stripe, int cg, int bit,
-							  TransactionId *xid)
-{
-	TransactionId xmin = InvalidTransactionId;
-	bytea	   *mask;
-	GlobalVisState *vistest;
-
-	mask = columnar_load_mask(storage_id, stripe, cg, SnapshotSelf, NULL, 0,
-							  &xmin);
-	if (!columnar_mask_test(mask, bit))
-		return false;
-	if (!TransactionIdIsNormal(xmin))
-	{
-		*xid = InvalidTransactionId;
-		return true;
-	}
-	if (TransactionIdIsCurrentTransactionId(xmin))
-		return false;
-	vistest = GlobalVisTestFor(userrel);
-	if (!GlobalVisTestIsRemovableXid(vistest, xmin))
-		return false;
-	*xid = xmin;
-	return true;
-}
-
-/*
- * Modify a mask version that is private to the current command of the
- * current subtransaction, in place.  WAL-logged with GenericXLog.
- */
-static void
-mask_inplace_set(Relation rel, ItemPointer tid, int bit, bool is_update)
-{
-	Buffer		buf;
-	GenericXLogState *state;
-	Page		page;
-	ItemId		lp;
-	HeapTupleData tup;
-	bytea	   *mask;
-
-	buf = ReadBuffer(rel, ItemPointerGetBlockNumber(tid));
-	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
-	state = GenericXLogStart(rel);
-	page = GenericXLogRegisterBuffer(state, buf, 0);
-	lp = PageGetItemId(page, ItemPointerGetOffsetNumber(tid));
-	if (!ItemIdIsNormal(lp))
-		elog(ERROR, "columnar: deleted-row mask tuple vanished");
-	tup.t_data = (HeapTupleHeader) PageGetItem(page, lp);
-	tup.t_len = ItemIdGetLength(lp);
-	tup.t_self = *tid;
-	tup.t_tableOid = RelationGetRelid(rel);
-	mask = mask_in_tuple(&tup, RelationGetDescr(rel));
-	columnar_mask_set(mask, bit);
-	if (is_update)
-		*columnar_mask_flags(mask) |= COLUMNAR_MASK_FLAG_UPDATED;
-	GenericXLogFinish(state);
-	UnlockReleaseBuffer(buf);
-}
-
-static void
-concurrent_update_error(void)
-{
-	ereport(ERROR,
-			(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-			 errmsg("could not serialize access due to concurrent update"),
-			 errdetail("The row was updated by a concurrent transaction; columnar tables cannot follow the update chain.")));
-}
-
-/*
- * Delete (or lock) row rownum of stripe.
- *
- * We walk the version chain of the chunk group's mask row from the version
- * visible to the caller's snapshot to its latest version, waiting for
- * in-progress updaters.  If some committed version already has the row's
- * bit set, the row was deleted concurrently.  Otherwise we set the bit in
- * a new version (or in place if the latest version is private to the
- * current command), after taking an exclusive tuple lock on the mask row
- * so that we also conflict with FOR KEY SHARE lockers.
- */
-TM_Result
-columnar_modify_mask(Relation userrel, uint64 storage_id,
-					 ColumnarStripe *stripe, uint64 rownum, CommandId cid,
-					 Snapshot snapshot, bool is_update, bool lock_only,
-					 LockTupleMode lockmode, LockWaitPolicy wait_policy,
-					 TM_FailureData *tmfd)
-{
-	MetadataOids *oids = get_meta_oids();
-	MetaRel		m;
-	Relation	rel;
-	TupleDesc	desc;
-	ItemPointerData tid;
-	int			cg = (rownum - stripe->first_row) / stripe->chunk_group_row_limit;
-	int			bit = (rownum - stripe->first_row) % stripe->chunk_group_row_limit;
-	TM_Result	result = TM_Ok;
-	ItemPointerData rowtid;
-
-	columnar_row_to_tid(rownum, &rowtid);
-	meta_open(&m, oids->chunk_group, RowExclusiveLock);
-	rel = m.rel;
-	desc = RelationGetDescr(rel);
-
-	if (!find_mask_tuple(rel, storage_id, stripe->stripe_id, cg,
-						 metadata_snapshot(snapshot), &tid) &&
-		!find_mask_tuple(rel, storage_id, stripe->stripe_id, cg,
-						 SnapshotSelf, &tid))
-	{
-		meta_close(&m, RowExclusiveLock);
-		return TM_Invisible;
-	}
-
-	for (;;)
-	{
-		HeapTupleData tup;
-		Buffer		buf;
-		HeapTupleHeader hdr;
-		bytea	   *mask;
-		TransactionId xmin;
-		bool		xmax_live = false;
-		TransactionId xmax = InvalidTransactionId;
-
-		CHECK_FOR_INTERRUPTS();
-
-		tup.t_self = tid;
-		if (!heap_fetch(rel, SnapshotAny, &tup, &buf, true))
-		{
-			if (BufferIsValid(buf))
-				ReleaseBuffer(buf);
-			elog(ERROR, "columnar: could not fetch deleted-row mask version");
-		}
-		LockBuffer(buf, BUFFER_LOCK_SHARE);
-		hdr = tup.t_data;
-		mask = mask_in_tuple(&tup, desc);
-		xmin = HeapTupleHeaderGetXmin(hdr);
-
-		/* row already deleted in this version? */
-		if (columnar_mask_test(mask, bit))
-		{
-			bool		updated = (*columnar_mask_flags(mask) & COLUMNAR_MASK_FLAG_UPDATED) != 0;
-
-			if (TransactionIdIsCurrentTransactionId(xmin))
-			{
-				tmfd->ctid = rowtid;
-				tmfd->xmax = xmin;
-				tmfd->cmax = HeapTupleHeaderGetCmin(hdr);
-				tmfd->traversed = false;
-				result = TM_SelfModified;
-			}
-			else
-			{
-				LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-				ReleaseBuffer(buf);
-				meta_close(&m, RowExclusiveLock);
-				if (updated && !IsolationUsesXactSnapshot())
-					concurrent_update_error();
-				tmfd->ctid = rowtid;
-				tmfd->xmax = xmin;
-				tmfd->cmax = InvalidCommandId;
-				tmfd->traversed = false;
-				return TM_Deleted;
-			}
-			UnlockReleaseBuffer(buf);
-			break;
-		}
-
-		/* is there a newer version? */
-		if (!(hdr->t_infomask & HEAP_XMAX_INVALID) &&
-			!HEAP_XMAX_IS_LOCKED_ONLY(hdr->t_infomask))
-		{
-			xmax = HeapTupleHeaderGetUpdateXid(hdr);
-			if (TransactionIdIsValid(xmax))
-				xmax_live = true;
-		}
-		if (xmax_live)
-		{
-			ItemPointerData next = hdr->t_ctid;
-
-			if (TransactionIdIsCurrentTransactionId(xmax))
-			{
-				UnlockReleaseBuffer(buf);
-				if (ItemPointerEquals(&next, &tid))
-				{
-					result = TM_Invisible;
-					break;
-				}
-				tid = next;
-				continue;
-			}
-			if (TransactionIdIsInProgress(xmax))
-			{
-				UnlockReleaseBuffer(buf);
-				if (wait_policy == LockWaitSkip)
-				{
-					result = TM_WouldBlock;
-					break;
-				}
-				if (wait_policy == LockWaitError)
-					ereport(ERROR,
-							(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
-							 errmsg("could not obtain lock on row in relation \"%s\"",
-									RelationGetRelationName(userrel))));
-				XactLockTableWait(xmax, rel, &tid, XLTW_Update);
-				continue;		/* re-examine the same version */
-			}
-			if (TransactionIdDidCommit(xmax))
-			{
-				UnlockReleaseBuffer(buf);
-				if (ItemPointerEquals(&next, &tid))
-				{
-					/* mask row deleted: the stripe is gone */
-					tmfd->ctid = rowtid;
-					tmfd->xmax = xmax;
-					tmfd->cmax = InvalidCommandId;
-					tmfd->traversed = false;
-					result = TM_Deleted;
-					break;
-				}
-				tid = next;
-				continue;
-			}
-			/* aborted updater: this is the latest version */
-		}
-
-		/* tid is the latest version and doesn't have our bit yet */
-		if (!lock_only &&
-			TransactionIdEquals(HeapTupleHeaderGetRawXmin(hdr),
-								GetCurrentTransactionIdIfAny()) &&
-			HeapTupleHeaderGetCmin(hdr) == cid)
-		{
-			UnlockReleaseBuffer(buf);
-			mask_inplace_set(rel, &tid, bit, is_update);
-			result = TM_Ok;
-			break;
-		}
-
-		{
-			bool		own = TransactionIdIsCurrentTransactionId(xmin);
-			bool		oldflag = (*columnar_mask_flags(mask) & COLUMNAR_MASK_FLAG_UPDATED) != 0;
-			HeapTuple	newtup = NULL;
-			TM_FailureData hfd;
-			TM_Result	hres;
-
-			if (!lock_only)
-			{
-				newtup = heap_copytuple(&tup);
-			}
-			UnlockReleaseBuffer(buf);
-
-			/*
-			 * Lock the mask row first.  Not needed when the version is our
-			 * own (nobody else can have locked it) and we're about to
-			 * replace it anyway.
-			 */
-			if (lock_only || !own)
-			{
-				HeapTupleData ltup;
-				Buffer		lbuf;
-
-				ltup.t_self = tid;
-				hres = heap_lock_tuple(rel, &ltup, cid,
-									   lock_only ? lockmode : LockTupleExclusive,
-									   wait_policy, false, &lbuf, &hfd);
-				if (BufferIsValid(lbuf))
-					ReleaseBuffer(lbuf);
-				if (hres == TM_WouldBlock)
-				{
-					result = TM_WouldBlock;
-					break;
-				}
-				if (hres != TM_Ok)
-				{
-					/* raced with an updater; look again */
-					if (newtup)
-						heap_freetuple(newtup);
-					if (hres == TM_Updated && !ItemPointerEquals(&hfd.ctid, &tid))
-						tid = hfd.ctid;
-					else if (hres == TM_Invisible)
-						elog(ERROR, "columnar: deleted-row mask version is invisible");
-					continue;
-				}
-			}
-
-			if (lock_only)
-			{
-				result = TM_Ok;
-				break;
-			}
-
-			/* build the new version */
-			{
-				bytea	   *nmask = mask_in_tuple(newtup, desc);
-				LockTupleMode lm;
-				TU_UpdateIndexes update_indexes;
-
-				columnar_mask_set(nmask, bit);
-				if (is_update || (own && oldflag))
-					*columnar_mask_flags(nmask) |= COLUMNAR_MASK_FLAG_UPDATED;
-				else
-					*columnar_mask_flags(nmask) &= ~COLUMNAR_MASK_FLAG_UPDATED;
-
-				hres = heap_update(rel, &tid, newtup, cid, InvalidSnapshot, true,
-								   &hfd, &lm, &update_indexes);
-				if (hres != TM_Ok)
-				{
-					heap_freetuple(newtup);
-					if (hres == TM_Updated && !ItemPointerEquals(&hfd.ctid, &tid))
-						tid = hfd.ctid;
-					else if (hres == TM_Invisible || hres == TM_SelfModified)
-						elog(ERROR, "columnar: unexpected result %d updating deleted-row mask",
-							 (int) hres);
-					continue;
-				}
-				if (update_indexes != TU_None)
-					meta_index_insert(&m, newtup);
-				heap_freetuple(newtup);
-			}
-			result = TM_Ok;
-			break;
-		}
-	}
-
 	meta_close(&m, RowExclusiveLock);
-	return result;
 }
 
 /* ----------------------------------------------------------------
@@ -1324,36 +1202,38 @@ columnar_delete_storage_metadata(uint64 storage_id)
 	delete_rows_by_storage(oids->stripe, oids->stripe_pkey, storage_id);
 	delete_rows_by_storage(oids->chunk_group, oids->chunk_group_pkey, storage_id);
 	delete_rows_by_storage(oids->chunk, oids->chunk_pkey, storage_id);
+	delete_rows_by_storage(oids->row_state, oids->row_state_key, storage_id);
 	delete_rows_by_storage(oids->reservation, oids->reservation_idx, storage_id);
 }
 
 /* ----------------------------------------------------------------
- * Statistics over all stripes (VACUUM, estimates)
+ * Statistics over all stripes (VACUUM)
  * ----------------------------------------------------------------
  */
 void
 columnar_compute_live_stats(Relation rel, uint64 *rows, uint64 *deleted,
 							uint64 *max_end)
 {
-	uint64		storage_id = columnar_storage_id(rel);
+	ColumnarStorage st;
 	ColumnarStripe *stripes;
 	int			n;
 
+	columnar_get_storage(rel, &st);
 	*rows = 0;
 	*deleted = 0;
 	if (max_end)
 		*max_end = 0;
-	stripes = columnar_load_stripes(storage_id, SnapshotSelf, &n);
+	stripes = columnar_load_stripes(&st, SnapshotSelf, &n);
 	for (int i = 0; i < n; i++)
 	{
 		*rows += stripes[i].row_count;
 		if (deleted)
 		{
-			bytea	  **masks = columnar_load_masks(storage_id, &stripes[i],
-													SnapshotSelf);
+			ColumnarDeleted *d = columnar_load_deleted(&st, &stripes[i],
+													   SnapshotSelf, -1);
 
 			for (int cg = 0; cg < stripes[i].chunk_group_count; cg++)
-				*deleted += columnar_count_deleted(masks[cg],
+				*deleted += columnar_count_deleted(d[cg],
 												   columnar_chunk_group_rows(&stripes[i], cg));
 		}
 		if (max_end && stripes[i].file_offset + stripes[i].data_length > *max_end)
@@ -1660,10 +1540,25 @@ pg_columnar_get_options(PG_FUNCTION_ARGS)
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
 
+
 /* ----------------------------------------------------------------
  * Introspection
  * ----------------------------------------------------------------
  */
+static uint64
+stripe_deleted_rows(ColumnarStorage *st, ColumnarStripe *s, Snapshot snap,
+					int only_cg)
+{
+	ColumnarDeleted *d = columnar_load_deleted(st, s, snap, only_cg);
+	uint64		deleted = 0;
+
+	for (int cg = 0; cg < s->chunk_group_count; cg++)
+		if (only_cg < 0 || cg == only_cg)
+			deleted += columnar_count_deleted(d[cg],
+											  columnar_chunk_group_rows(s, cg));
+	return deleted;
+}
+
 PG_FUNCTION_INFO_V1(pg_columnar_info);
 Datum
 pg_columnar_info(PG_FUNCTION_ARGS)
@@ -1673,7 +1568,7 @@ pg_columnar_info(PG_FUNCTION_ARGS)
 	TupleDesc	tupdesc;
 	Datum		values[9];
 	bool		nulls[9] = {0};
-	uint64		storage_id;
+	ColumnarStorage st;
 	ColumnarStripe *stripes;
 	int			n;
 	uint64		cgs = 0,
@@ -1685,20 +1580,15 @@ pg_columnar_info(PG_FUNCTION_ARGS)
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "return type must be a row type");
 
-	storage_id = columnar_storage_id(rel);
-	stripes = columnar_load_stripes(storage_id, GetActiveSnapshot(), &n);
+	columnar_get_storage(rel, &st);
+	stripes = columnar_load_stripes(&st, GetActiveSnapshot(), &n);
 	for (int i = 0; i < n; i++)
 	{
-		bytea	  **masks = columnar_load_masks(storage_id, &stripes[i],
-												GetActiveSnapshot());
-
 		cgs += stripes[i].chunk_group_count;
 		rows += stripes[i].row_count;
 		data += stripes[i].data_length;
 		raw += stripes[i].raw_length;
-		for (int cg = 0; cg < stripes[i].chunk_group_count; cg++)
-			deleted += columnar_count_deleted(masks[cg],
-											  columnar_chunk_group_rows(&stripes[i], cg));
+		deleted += stripe_deleted_rows(&st, &stripes[i], GetActiveSnapshot(), -1);
 	}
 	values[0] = Int64GetDatum(n);
 	values[1] = Int64GetDatum(cgs);
@@ -1723,27 +1613,23 @@ pg_columnar_stripes(PG_FUNCTION_ARGS)
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	Oid			relid = PG_GETARG_OID(0);
 	Relation	rel = open_columnar_for_user(relid, ACL_SELECT, false);
-	uint64		storage_id = columnar_storage_id(rel);
+	ColumnarStorage st;
 	ColumnarStripe *stripes;
 	int			n;
 
 	InitMaterializedSRF(fcinfo, 0);
-	stripes = columnar_load_stripes(storage_id, GetActiveSnapshot(), &n);
+	columnar_get_storage(rel, &st);
+	stripes = columnar_load_stripes(&st, GetActiveSnapshot(), &n);
 	for (int i = 0; i < n; i++)
 	{
 		ColumnarStripe *s = &stripes[i];
-		bytea	  **masks = columnar_load_masks(storage_id, s, GetActiveSnapshot());
-		uint64		deleted = 0;
 		Datum		values[11];
 		bool		nulls[11] = {0};
 
-		for (int cg = 0; cg < s->chunk_group_count; cg++)
-			deleted += columnar_count_deleted(masks[cg],
-											  columnar_chunk_group_rows(s, cg));
 		values[0] = Int64GetDatum(s->stripe_id);
 		values[1] = Int64GetDatum(s->first_row);
 		values[2] = Int64GetDatum(s->row_count);
-		values[3] = Int64GetDatum(deleted);
+		values[3] = Int64GetDatum(stripe_deleted_rows(&st, s, GetActiveSnapshot(), -1));
 		values[4] = Int32GetDatum(s->chunk_group_count);
 		values[5] = Int32GetDatum(s->chunk_group_row_limit);
 		values[6] = Int32GetDatum(s->column_count);
@@ -1767,16 +1653,17 @@ pg_columnar_chunk_groups(PG_FUNCTION_ARGS)
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	Oid			relid = PG_GETARG_OID(0);
 	Relation	rel = open_columnar_for_user(relid, ACL_SELECT, false);
-	uint64		storage_id = columnar_storage_id(rel);
+	ColumnarStorage st;
 	ColumnarStripe *stripes;
 	int			n;
 
 	InitMaterializedSRF(fcinfo, 0);
-	stripes = columnar_load_stripes(storage_id, GetActiveSnapshot(), &n);
+	columnar_get_storage(rel, &st);
+	stripes = columnar_load_stripes(&st, GetActiveSnapshot(), &n);
 	for (int i = 0; i < n; i++)
 	{
 		ColumnarStripe *s = &stripes[i];
-		bytea	  **masks = columnar_load_masks(storage_id, s, GetActiveSnapshot());
+		ColumnarDeleted *d = columnar_load_deleted(&st, s, GetActiveSnapshot(), -1);
 
 		for (int cg = 0; cg < s->chunk_group_count; cg++)
 		{
@@ -1787,7 +1674,7 @@ pg_columnar_chunk_groups(PG_FUNCTION_ARGS)
 			values[0] = Int64GetDatum(s->stripe_id);
 			values[1] = Int32GetDatum(cg);
 			values[2] = Int32GetDatum(nrows);
-			values[3] = Int32GetDatum((int32) columnar_count_deleted(masks[cg], nrows));
+			values[3] = Int32GetDatum((int32) columnar_count_deleted(d[cg], nrows));
 			tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 		}
 	}
@@ -1802,21 +1689,22 @@ pg_columnar_chunks(PG_FUNCTION_ARGS)
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	Oid			relid = PG_GETARG_OID(0);
 	Relation	rel = open_columnar_for_user(relid, ACL_SELECT, false);
-	uint64		storage_id = columnar_storage_id(rel);
+	ColumnarStorage st;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	int			natts = tupdesc->natts;
 	ColumnarStripe *stripes;
 	int			n;
 
 	InitMaterializedSRF(fcinfo, 0);
-	stripes = columnar_load_stripes(storage_id, GetActiveSnapshot(), &n);
+	columnar_get_storage(rel, &st);
+	stripes = columnar_load_stripes(&st, GetActiveSnapshot(), &n);
 	for (int i = 0; i < n; i++)
 	{
 		ColumnarStripe *s = &stripes[i];
 		ColumnarChunk *chunks = palloc(sizeof(ColumnarChunk) *
 									   Max(s->chunk_group_count, 1) * natts);
 
-		columnar_load_chunks(storage_id, s, tupdesc, NULL, -1, chunks);
+		columnar_load_chunks(st.storage_id, s, tupdesc, NULL, -1, chunks);
 		for (int a = 0; a < natts; a++)
 		{
 			Form_pg_attribute attr = TupleDescAttr(tupdesc, a);

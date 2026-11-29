@@ -476,6 +476,8 @@ columnar_create_state(CustomScan *cscan)
 															 T_CustomScanState);
 
 	state->css.methods = &columnar_exec_methods;
+	/* must match columnar_slot_callbacks(): EvalPlanQual uses table slots */
+	state->css.slotOps = &TTSOpsHeapTuple;
 	return (Node *) state;
 }
 
