@@ -277,15 +277,26 @@ SELECT unified_flush('clicks');
 
 ### `pg_columnar` — Columnar table storage
 
-Columnar storage table access method with per-column zstd compression for analytical workloads.
+Columnar table access method (`USING columnar`) for analytical tables. Rows are stored in stripes (default 150,000 rows) split into chunk groups (default 10,000 rows); inside a chunk group every column is an independently compressed chunk (`none`, `pglz`, `lz4` or `zstd` with a level — lz4/zstd when the server is built with them), so a scan reads and decompresses only the columns it references. Per-chunk min/max values let the `ColumnarScan` custom scan skip chunk groups that cannot satisfy simple `column <op> constant` quals (`EXPLAIN ANALYZE` shows `Columnar Chunk Groups Removed by Filter`), and the scan runs in parallel over stripes.
+
+Stripe, chunk-group and chunk metadata live in ordinary heap tables (schema `aloha_columnar`), so columnar tables are fully transactional: rows of aborted transactions and rolled-back savepoints are invisible, and a transaction sees its own uncommitted rows. `DELETE` and `UPDATE` (delete + insert, with `RETURNING`) record deleted rows in MVCC-versioned per-chunk-group masks; concurrent writers to the same chunk group serialize, a concurrently deleted row is skipped like with heap, and a row updated by a concurrent transaction raises a serialization failure instead of losing the update. btree, hash, GiST and GIN indexes work (index, index-only and bitmap scans), including `PRIMARY KEY`/`UNIQUE` constraints that see other sessions' uncommitted inserts, `ON CONFLICT`, foreign keys, `SELECT ... FOR UPDATE` and `CREATE INDEX CONCURRENTLY`; BRIN is not supported. Also supported: `COPY`, `CREATE TABLE AS`, materialized views, partitions and inheritance children, temporary/unlogged tables, `ALTER TABLE ... SET ACCESS METHOD columnar|heap`, `ADD/DROP COLUMN`, rewrites, `TABLESAMPLE`, `ANALYZE` and crash-safe WAL logging of all data pages.
+
+Plain `VACUUM` updates statistics and truncates space left behind by aborted writes; `VACUUM FULL` (or `CLUSTER ... USING index`) rewrites the table and is the way to drop deleted rows and compact small stripes. Settings: `pg_columnar.compression`, `pg_columnar.compression_level`, `pg_columnar.stripe_row_limit` and `pg_columnar.chunk_group_row_limit` (defaults for newly written stripes), `pg_columnar.enable_custom_scan`, `pg_columnar.enable_chunk_group_filtering` and `pg_columnar.enable_parallel_scan`. Functions: `pg_columnar_set_options()`, `pg_columnar_reset_options()` and `pg_columnar_get_options()` for per-table overrides, `pg_columnar_info()`, `pg_columnar_stripes()`, `pg_columnar_chunk_groups()`, `pg_columnar_chunks()` and the `pg_columnar_tables` view for introspection. Each `INSERT` statement writes at least one stripe, so load data in batches (`COPY`, `INSERT ... SELECT`, multi-row `VALUES`); like `TRUNCATE`, `VACUUM FULL` and table rewrites are not MVCC-safe for concurrent older snapshots. Logical replication of columnar tables is not supported. Version 2.0 changes the on-disk format: tables written by 1.0 must be converted to heap with 1.0 before `ALTER EXTENSION pg_columnar UPDATE`.
 
 ```sql
 CREATE EXTENSION pg_columnar;
-CREATE TABLE events_col (id bigint, ts timestamptz, payload jsonb) USING columnar;
-SELECT * FROM pg_columnar_info('events_col');
+CREATE TABLE events_col (id bigint PRIMARY KEY, ts timestamptz, payload jsonb) USING columnar;
+SELECT pg_columnar_set_options('events_col', compression => 'zstd', compression_level => 9);
+COPY events_col FROM '/data/events.csv' WITH (FORMAT csv);
+SELECT count(*) FROM events_col WHERE ts >= now() - interval '1 day';  -- skips old chunk groups
+DELETE FROM events_col WHERE payload->>'status' = 'test';
+SELECT * FROM pg_columnar_info('events_col');      -- stripes, rows, deleted rows, compression ratio
+SELECT * FROM pg_columnar_stripes('events_col');
+VACUUM FULL events_col;                             -- compact away deleted rows
+ALTER TABLE legacy_events SET ACCESS METHOD columnar;
 ```
 
-**Use case:** Store large analytical tables compressed and scan only the columns a query needs.
+**Use case:** Store large analytical tables compressed, scan only the columns and chunk groups a query needs, and still correct, index and constrain them like ordinary tables.
 
 ### `pg_ndarray` — Chunked N-d arrays with server-side math
 

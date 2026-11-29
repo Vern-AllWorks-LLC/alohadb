@@ -1,0 +1,321 @@
+--
+-- pg_columnar: chunk group skipping, compression, options
+--
+SET pg_columnar.chunk_group_row_limit = 1000;
+SET pg_columnar.stripe_row_limit = 10000;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE s (id int, ts timestamptz, cat text, val numeric) USING columnar;
+INSERT INTO s SELECT g, '2024-01-01 00:00:00+00'::timestamptz + g * interval '1 minute',
+                     'c' || (g / 1000), g / 7.0
+FROM generate_series(1, 20000) g;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE id > 18500;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=1500.00 loops=1)
+         Filter: (id > 18500)
+         Rows Removed by Filter: 500
+         Columnar Chunk Group Filters: (id > 18500)
+         Columnar Chunk Groups Removed by Filter: 18
+(6 rows)
+
+SELECT count(*) FROM s WHERE id > 18500;
+ count 
+-------
+  1500
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE id BETWEEN 5000 AND 5999;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=1000.00 loops=1)
+         Filter: ((id >= 5000) AND (id <= 5999))
+         Rows Removed by Filter: 1000
+         Columnar Chunk Group Filters: ((id >= 5000) AND (id <= 5999))
+         Columnar Chunk Groups Removed by Filter: 18
+(6 rows)
+
+SELECT count(*) FROM s WHERE id BETWEEN 5000 AND 5999;
+ count 
+-------
+  1000
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE 7777 = id;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=1.00 loops=1)
+         Filter: (7777 = id)
+         Rows Removed by Filter: 999
+         Columnar Chunk Group Filters: (7777 = id)
+         Columnar Chunk Groups Removed by Filter: 19
+(6 rows)
+
+-- cross-type comparison and stable expressions
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE id < 1500::bigint;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=1499.00 loops=1)
+         Filter: (id < '1500'::bigint)
+         Rows Removed by Filter: 501
+         Columnar Chunk Group Filters: (id < '1500'::bigint)
+         Columnar Chunk Groups Removed by Filter: 18
+(6 rows)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE ts >= '2024-01-14'::date;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=801.00 loops=1)
+         Filter: (ts >= '01-14-2024'::date)
+         Rows Removed by Filter: 199
+         Columnar Chunk Group Filters: (ts >= '01-14-2024'::date)
+         Columnar Chunk Groups Removed by Filter: 19
+(6 rows)
+
+SELECT count(*) FROM s WHERE ts >= '2024-01-14'::date;
+ count 
+-------
+   801
+(1 row)
+
+-- text and numeric
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE cat = 'c5';
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=1000.00 loops=1)
+         Filter: (cat = 'c5'::text)
+         Rows Removed by Filter: 2000
+         Columnar Chunk Group Filters: (cat = 'c5'::text)
+         Columnar Chunk Groups Removed by Filter: 17
+(6 rows)
+
+SELECT count(*) FROM s WHERE cat = 'c5';
+ count 
+-------
+  1000
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE val > 2800;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=400.00 loops=1)
+         Filter: (val > '2800'::numeric)
+         Rows Removed by Filter: 600
+         Columnar Chunk Group Filters: (val > '2800'::numeric)
+         Columnar Chunk Groups Removed by Filter: 19
+(6 rows)
+
+-- a different collation can't use the min/max values
+EXPLAIN (COSTS OFF) SELECT count(*) FROM s WHERE cat < 'c5' COLLATE "C";
+                   QUERY PLAN                   
+------------------------------------------------
+ Aggregate
+   ->  Custom Scan (ColumnarScan) on s
+         Filter: (cat < 'c5'::text COLLATE "C")
+(3 rows)
+
+-- quals that are not pushed down still work
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE id % 1000 = 0;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=20.00 loops=1)
+         Filter: ((id % 1000) = 0)
+         Rows Removed by Filter: 19980
+(4 rows)
+
+-- prepared statements with parameters
+PREPARE q(int) AS SELECT count(*) FROM s WHERE id <= $1;
+EXECUTE q(2500);
+ count 
+-------
+  2500
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE q(2500);
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=2500.00 loops=1)
+         Filter: (id <= 2500)
+         Rows Removed by Filter: 500
+         Columnar Chunk Group Filters: (id <= 2500)
+         Columnar Chunk Groups Removed by Filter: 17
+(6 rows)
+
+DEALLOCATE q;
+-- the inner side of a join
+SELECT count(*) FROM generate_series(1, 3) x JOIN s ON s.id = x * 1000 + 1;
+ count 
+-------
+     3
+(1 row)
+
+-- deleted chunk groups are not read either
+DELETE FROM s WHERE id <= 2999;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE id < 4000;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=1000.00 loops=1)
+         Filter: (id < 4000)
+         Rows Removed by Filter: 1
+         Columnar Chunk Group Filters: (id < 4000)
+         Columnar Chunk Groups Removed by Filter: 16
+(6 rows)
+
+-- filtering can be turned off
+SET pg_columnar.enable_chunk_group_filtering = off;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT count(*) FROM s WHERE id > 18500;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (ColumnarScan) on s (actual rows=1500.00 loops=1)
+         Filter: (id > 18500)
+         Rows Removed by Filter: 15501
+         Columnar Chunk Group Filters: (id > 18500)
+         Columnar Chunk Groups Removed by Filter: 0
+(6 rows)
+
+RESET pg_columnar.enable_chunk_group_filtering;
+-- compression methods
+CREATE TABLE comp (id int, t text) USING columnar;
+SELECT pg_columnar_set_options('comp', compression => 'none');
+ pg_columnar_set_options 
+-------------------------
+ 
+(1 row)
+
+INSERT INTO comp SELECT g, repeat('abc', 20) FROM generate_series(1, 3000) g;
+SELECT pg_columnar_set_options('comp', compression => 'pglz');
+ pg_columnar_set_options 
+-------------------------
+ 
+(1 row)
+
+INSERT INTO comp SELECT g, repeat('abc', 20) FROM generate_series(3001, 6000) g;
+SELECT pg_columnar_set_options('comp', compression => 'lz4');
+ pg_columnar_set_options 
+-------------------------
+ 
+(1 row)
+
+INSERT INTO comp SELECT g, repeat('abc', 20) FROM generate_series(6001, 9000) g;
+SELECT pg_columnar_set_options('comp', compression => 'zstd', compression_level => 19);
+ pg_columnar_set_options 
+-------------------------
+ 
+(1 row)
+
+INSERT INTO comp SELECT g, repeat('abc', 20) FROM generate_series(9001, 12000) g;
+SELECT * FROM pg_columnar_get_options('comp');
+ compression | compression_level | stripe_row_limit | chunk_group_row_limit 
+-------------+-------------------+------------------+-----------------------
+ zstd        |                19 |            10000 |                  1000
+(1 row)
+
+SELECT stripe_num, attr_num, compression, compression_level, stored_bytes < raw_bytes AS smaller
+FROM pg_columnar_chunks('comp') WHERE chunk_group_num = 0 ORDER BY stripe_num, attr_num;
+ stripe_num | attr_num | compression | compression_level | smaller 
+------------+----------+-------------+-------------------+---------
+          1 |        1 | none        |                 3 | f
+          1 |        2 | none        |                 3 | f
+          2 |        1 | none        |                 3 | f
+          2 |        2 | pglz        |                 3 | t
+          3 |        1 | none        |                 3 | f
+          3 |        2 | lz4         |                 3 | t
+          4 |        1 | zstd        |                19 | t
+          4 |        2 | zstd        |                19 | t
+(8 rows)
+
+SELECT count(*), sum(id), count(DISTINCT t) FROM comp;
+ count |   sum    | count 
+-------+----------+-------
+ 12000 | 72006000 |     1
+(1 row)
+
+SELECT compression_ratio > 2 FROM pg_columnar_info('comp');
+ ?column? 
+----------
+ t
+(1 row)
+
+-- GUC defaults
+SET pg_columnar.compression = 'lz4';
+CREATE TABLE comp2 (id int) USING columnar;
+INSERT INTO comp2 SELECT g % 10 FROM generate_series(1, 5000) g;
+SELECT DISTINCT compression FROM pg_columnar_chunks('comp2');
+ compression 
+-------------
+ lz4
+(1 row)
+
+SELECT * FROM pg_columnar_get_options('comp2');
+ compression | compression_level | stripe_row_limit | chunk_group_row_limit 
+-------------+-------------------+------------------+-----------------------
+ lz4         |                 3 |            10000 |                  1000
+(1 row)
+
+SET pg_columnar.compression = 'bogus';
+ERROR:  invalid value for parameter "pg_columnar.compression": "bogus"
+HINT:  Available values: none, pglz, lz4, zstd.
+RESET pg_columnar.compression;
+-- option validation and reset
+SELECT pg_columnar_set_options('comp', compression => 'gzip');
+ERROR:  unknown compression "gzip"
+HINT:  Valid values are none, pglz, lz4 and zstd.
+SELECT pg_columnar_set_options('comp', compression_level => 0);
+ERROR:  compression_level must be between 1 and 19
+SELECT pg_columnar_set_options('comp', stripe_row_limit => 10);
+ERROR:  stripe_row_limit must be between 100 and 10000000
+SELECT pg_columnar_set_options('comp', chunk_group_row_limit => 1000000);
+ERROR:  chunk_group_row_limit must be between 100 and 50000
+SELECT pg_columnar_reset_options('comp', compression => false);
+ pg_columnar_reset_options 
+---------------------------
+ 
+(1 row)
+
+SELECT * FROM pg_columnar_get_options('comp');
+ compression | compression_level | stripe_row_limit | chunk_group_row_limit 
+-------------+-------------------+------------------+-----------------------
+ zstd        |                 3 |            10000 |                  1000
+(1 row)
+
+SELECT pg_columnar_reset_options('comp');
+ pg_columnar_reset_options 
+---------------------------
+ 
+(1 row)
+
+SELECT * FROM pg_columnar_get_options('comp');
+ compression | compression_level | stripe_row_limit | chunk_group_row_limit 
+-------------+-------------------+------------------+-----------------------
+ zstd        |                 3 |            10000 |                  1000
+(1 row)
+
+SELECT count(*) FROM aloha_columnar.options WHERE relid = 'comp'::regclass;
+ count 
+-------
+     0
+(1 row)
+
+SELECT pg_columnar_set_options('pg_class', compression => 'none');
+ERROR:  "pg_class" is not a columnar table
+DROP TABLE s, comp, comp2;
