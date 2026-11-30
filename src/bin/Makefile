@@ -37,6 +37,12 @@ SUBDIRS = \
 	psql \
 	scripts
 
+ifeq ($(with_zlib), yes)
+SUBDIRS += pg_install
+else
+ALWAYS_SUBDIRS += pg_install
+endif
+
 ifeq ($(PORTNAME), win32)
 SUBDIRS += pgevent
 else

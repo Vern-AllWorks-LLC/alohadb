@@ -816,6 +816,8 @@
 # - Other Defaults -
 
 #dynamic_library_path = '$libdir'
+#extension_abi_compat = none		# none or pg18 (load PostgreSQL 18
+					# extension libraries; see the docs)
 #extension_control_path = '$system'
 #gin_fuzzy_search_limit = 0
 #output_plugin_libraries = 'pgoutput, test_decoding, pg_cdc_arrow'  # approved plugins for logical decoding

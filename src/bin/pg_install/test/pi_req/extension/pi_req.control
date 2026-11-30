@@ -1,0 +1,3 @@
+comment = 'test: requires pi_sql'
+default_version = '1.0'
+requires = 'pi_sql'

@@ -1,0 +1,3 @@
+comment = 'pg_install test extension (SQL)'
+default_version = '1.0'
+relocatable = true

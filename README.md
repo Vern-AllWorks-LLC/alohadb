@@ -1531,6 +1531,70 @@ SELECT * FROM prov_lineage('runs', '1');
 
 **Use case:** Keep scientific and engineering results qualified: units checked, error bars propagated, and the origin of every value traceable.
 
+## Third-party extensions
+
+`pg_install` installs extensions that are not part of AlohaDB from package files, removes extensions you do not use (built-in or third-party), and builds packages from extension source code.
+
+```bash
+pg_install pgsql-http-1.6.zip          # install a package
+pg_install --info pgsql-http-1.6.zip   # show what it contains, install nothing
+pg_install --list                      # every extension, its source and where it is used
+pg_install --list --unused             # only the extensions no database uses
+pg_install --remove pg_http            # set an unused extension aside (restorable)
+pg_install --restore pg_http           # put it back
+pg_install --delete pg_http            # delete it permanently
+pg_install --remove --all-unused       # set aside every unused extension
+```
+
+`pg_install` works on the installation it belongs to (the one whose `bin/` it is in) and needs write access to it, like `make install`. Before changing anything it connects to the server that uses that installation (standard `-h`, `-p`, `-U`, `-d` options or `PGHOST` and friends; connect as a superuser) to check which extensions each database has created, which libraries the server loads on its own and what `extension_abi_compat` is set to. It refuses to remove or delete an extension that any database has created, whose library is in `shared_preload_libraries`, `session_preload_libraries` or `local_preload_libraries` (including values set with `ALTER DATABASE` or `ALTER ROLE`), in `archive_library` or used by a logical replication slot, or that another installed extension requires; drop it first with `DROP EXTENSION` or change the setting. Databases that do not allow connections cannot be checked, so they block removal unless you pass `--force`. `--offline` skips the server checks (not allowed with `--all-unused`). Built-in extensions that share a library (such as `jsonb_plperl` and `jsonb_plperlu`) are removed and restored together. `-n`/`--dry-run` shows what would happen, and `--delete` and `--all-unused` ask for confirmation unless `-y`/`--yes` is given.
+
+Installing files does not create the extension: run `CREATE EXTENSION` in each database that needs it. Removed extensions are kept under `share/pg_install/removed/` until they are restored or deleted, and installed packages are recorded under `share/pg_install/packages/`. Keep that directory when you upgrade AlohaDB by copying a new release over the old one.
+
+**Package format.** A package is a zip archive with a `manifest.json` and the extension's files:
+
+```
+manifest.json
+extension/http.control            control and SQL script files
+extension/http--1.6.sql
+lib/linux-x86_64/http.so          libraries, one directory per platform
+lib/windows-x86_64/http.dll
+doc/http.md                       optional documentation
+```
+
+```json
+{
+  "format": 1,
+  "name": "http",
+  "version": "1.6",
+  "abi": "alohadb-21",
+  "description": "HTTP client for PostgreSQL",
+  "files": {
+    "extension/http.control": "<sha-256 hex>",
+    "extension/http--1.6.sql": "<sha-256 hex>",
+    "lib/linux-x86_64/http.so": "<sha-256 hex>"
+  }
+}
+```
+
+`abi` is `alohadb-21` for libraries built against AlohaDB 21 or `postgresql-18` for libraries built against stock PostgreSQL 18. Platform names are `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-arm64` and `windows-x86_64`. A package without `lib/` (pure SQL or PL/pgSQL) installs on every platform. Before installing, `pg_install` checks every file against its SHA-256 (this catches corrupt downloads; it does not prove who made the package, so install packages only from sources you trust), refuses files the manifest does not list, paths outside `extension/`, `lib/PLATFORM/` and `doc/`, and `extension/` files that are not the control or script files of the package's own extensions, checks that each library is for this CPU and that its magic block matches the declared ABI, and never overwrites a file that belongs to a built-in extension or another package. Reinstalling the same version needs `--force`; installing a newer version replaces the old one (keep the upgrade scripts in the package so `ALTER EXTENSION ... UPDATE` works) and refuses to drop an extension or library of the old version that is still in use. If an install fails part way (on Windows, for example, a library the server has loaded cannot be replaced), run it again with `--force` after fixing the cause, or remove the package with `--delete`.
+
+**Building packages.** `pg_install --build SRCDIR` builds an extension with PGXS (`make USE_PGXS=1`) against this installation and writes `NAME-VERSION-alohadb-21-PLATFORM.zip`; `--build SRCDIR --pg-config /path/to/postgresql-18/bin/pg_config` builds against stock PostgreSQL 18 instead and makes a `postgresql-18` package. `pg_install --pack DIR` packages files you already built, laid out as `extension/`, `lib/` (flat for the current platform, or one directory per platform) and `doc/`. `--name`, `--package-version`, `--abi`, `--platform` and `-o` override the defaults. Build one package per platform, or combine the `lib/PLATFORM/` directories of several builds into one package with `--pack`.
+
+**PostgreSQL 18 libraries (`extension_abi_compat`).** AlohaDB is built on PostgreSQL 18.7, but it changes some internal structures, so by default the server refuses libraries built for PostgreSQL 18 (`incompatible library ... Server is version 21, library is version 18`). Setting `extension_abi_compat = 'pg18'` (in `postgresql.conf` or with `ALTER SYSTEM`, then reload) also accepts them. Most extensions that add types, functions, operators or foreign data wrappers work this way. Extensions that reach into the executor or planner internals can misbehave or crash the server, and nothing can tell the two kinds apart when the library is loaded, so test such an extension before relying on it; rebuilding it against AlohaDB (`pg_install --build`) is always the safer choice. Libraries that call PostgreSQL functions AlohaDB has removed fail to load with an "undefined symbol" error. Libraries built for other PostgreSQL versions (17, 19, ...) are always refused.
+
+**Conflicting extensions.** A few well-known extensions define objects with the same names as part of AlohaDB. `pg_install` refuses to install them, and the server refuses `CREATE EXTENSION` and refuses to load their libraries, while the built-in extension they collide with is installed. Remove the built-in first (`pg_install --remove pg_http`), or do without the third-party extension. When the collision is with the core server, the extension cannot be used with AlohaDB.
+
+| Third-party extension | Conflicts with | Why |
+|---|---|---|
+| `vector` (pgvector) | core server | AlohaDB has the `vector` type and the `hnsw` and `ivfflat` index methods built in (pgvector 0.8 compatible), so you do not need it |
+| `http` (pgsql-http) | `pg_http` | both define `http_get()`, `http_post()`, `http_put()` and `http_delete()` in `public` |
+| `columnar` (Hydra) | `pg_columnar` | both define the `columnar` table access method |
+| `citus_columnar`, `citus` | `pg_columnar` | both define the `columnar` table access method (Citus installs `citus_columnar`) |
+
+Installing a package whose extension has the same name as a built-in extension is refused the same way until the built-in is removed. `pg_install --restore` refuses to bring a built-in back while a conflicting extension is installed. A conflicting library listed in `shared_preload_libraries` does not stop the server from starting: it is skipped with a warning in the server log.
+
+**After upgrading AlohaDB.** Copying a new release over an installation brings back the built-in extensions you removed. If you replaced one with a conflicting extension, the server refuses that extension again until you run `pg_install --remove` for the built-in once more (the new copy replaces the older removed one). Packages built for `alohadb-21` keep working across 21.x releases; a new major version (22) needs packages rebuilt for it.
+
 ## Building for macOS, Linux & Windows
 
 AlohaDB builds from source with Meson + Ninja (the toolchain PostgreSQL 18 uses), producing the server plus the bundled `pg_*` extensions. Build natively on each OS. A few extensions depend on external native libraries (ONNX Runtime, Apache Arrow, librdkafka, OpenCL/CUDA): the core server builds everywhere, while full extension parity on Windows may require a reduced set.

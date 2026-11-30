@@ -791,6 +791,15 @@ typedef struct DynamicFileList DynamicFileList; /* opaque outside dfmgr.c */
 
 extern PGDLLIMPORT char *Dynamic_library_path;
 
+/* extension_abi_compat: which foreign library ABIs may be loaded */
+typedef enum
+{
+	EXTENSION_ABI_COMPAT_NONE,	/* only libraries built for this server */
+	EXTENSION_ABI_COMPAT_PG18,	/* also libraries built for PostgreSQL 18 */
+} ExtensionAbiCompat;
+
+extern PGDLLIMPORT int extension_abi_compat;
+
 extern char *substitute_path_macro(const char *str, const char *macro, const char *value);
 extern char *find_in_path(const char *basename, const char *path, const char *path_param,
 						  const char *macro, const char *macro_val);

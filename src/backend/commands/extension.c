@@ -52,6 +52,7 @@
 #include "commands/defrem.h"
 #include "commands/extension.h"
 #include "commands/schemacmds.h"
+#include "common/extension_conflicts.h"
 #include "funcapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
@@ -563,6 +564,49 @@ find_extension_control_filename(ExtensionControlFile *control)
 	}
 
 	return result;
+}
+
+/*
+ * Is there a control file for the named extension on extension_control_path?
+ */
+bool
+extension_control_file_exists(const char *name)
+{
+	ExtensionControlFile control = {0};
+	char	   *filename;
+
+	control.name = unconstify(char *, name);
+	filename = find_extension_control_filename(&control);
+	if (filename == NULL)
+		return false;
+	pfree(filename);
+	return true;
+}
+
+/*
+ * Refuse third-party extensions that collide with a built-in extension that
+ * is still installed, or with the core server (common/extension_conflicts.h).
+ */
+static void
+check_extension_conflict(const char *extname)
+{
+	const ExtensionConflict *conflict = find_extension_conflict(extname);
+
+	if (conflict == NULL)
+		return;
+	if (conflict->builtin == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("extension \"%s\" conflicts with the AlohaDB core server", extname),
+				 errdetail("%s.", conflict->reason)));
+	if (extension_control_file_exists(conflict->builtin))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("extension \"%s\" conflicts with the built-in extension \"%s\"",
+						extname, conflict->builtin),
+				 errdetail("%s.", conflict->reason),
+				 errhint("Remove the built-in extension with \"pg_install --remove %s\", or do not use \"%s\".",
+						 conflict->builtin, extname)));
 }
 
 static char *
@@ -1913,6 +1957,8 @@ CreateExtensionInternal(char *extensionName,
 	Oid			extensionOid;
 	ObjectAddress address;
 	ListCell   *lc;
+
+	check_extension_conflict(extensionName);
 
 	/*
 	 * Read the primary control file.  Note we assume that it does not contain

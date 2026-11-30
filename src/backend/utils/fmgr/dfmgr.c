@@ -20,6 +20,8 @@
 #include <dlfcn.h>
 #endif							/* !WIN32 */
 
+#include "commands/extension.h"
+#include "common/extension_conflicts.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
@@ -67,6 +69,7 @@ static DynamicFileList *file_tail = NULL;
 #endif
 
 char	   *Dynamic_library_path;
+int			extension_abi_compat = EXTENSION_ABI_COMPAT_NONE;
 
 static void *internal_load_library(const char *libname);
 pg_noreturn static void incompatible_module_error(const char *libname,
@@ -120,6 +123,10 @@ load_external_function(const char *filename, const char *funcname,
 
 	/* Load the shared library, unless we already did */
 	lib_handle = internal_load_library(fullname);
+	if (lib_handle == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("library \"%s\" was not loaded because it conflicts with AlohaDB", fullname)));
 
 	/* Return handle if caller wants it */
 	if (filehandle)
@@ -186,6 +193,81 @@ lookup_external_function(void *filehandle, const char *funcname)
  * hooking from hook function pointers, releasing custom GUC variables, and
  * perhaps other things that are definitely unsafe currently.
  */
+/*
+ * Refuse to load a third-party library that collides with a built-in
+ * extension that is still installed, or with the core server (see
+ * common/extension_conflicts.h).  While shared_preload_libraries is being
+ * processed this only warns and returns false (the library is then not
+ * loaded), so that a conflict cannot keep the server from starting.
+ */
+static bool
+check_library_conflict(const char *libname)
+{
+	int			elevel = process_shared_preload_libraries_in_progress ? WARNING : ERROR;
+	const char *base = last_dir_separator(libname);
+	char	   *name;
+	size_t		len;
+	const ExtensionConflict *conflict;
+
+	base = base ? base + 1 : libname;
+	name = pstrdup(base);
+	len = strlen(name);
+	if (len > strlen(DLSUFFIX) &&
+		pg_strcasecmp(name + len - strlen(DLSUFFIX), DLSUFFIX) == 0)
+		name[len - strlen(DLSUFFIX)] = '\0';
+
+	conflict = find_library_conflict(name);
+	pfree(name);
+	if (conflict == NULL)
+		return true;
+	if (conflict->builtin == NULL)
+	{
+		ereport(elevel,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("library \"%s\" conflicts with the AlohaDB core server", libname),
+				 errdetail("The \"%s\" extension cannot be used with AlohaDB: %s.",
+						   conflict->extname, conflict->reason),
+				 elevel == WARNING ? errhint("The library was not loaded; remove it from shared_preload_libraries.") : 0));
+		return false;
+	}
+	if (extension_control_file_exists(conflict->builtin))
+	{
+		ereport(elevel,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("library \"%s\" conflicts with the built-in extension \"%s\"",
+						libname, conflict->builtin),
+				 errdetail("The \"%s\" extension cannot be used while \"%s\" is installed: %s.",
+						   conflict->extname, conflict->builtin, conflict->reason),
+				 errhint("The library was not loaded. Remove the built-in extension with \"pg_install --remove %s\", or do not use \"%s\".",
+						 conflict->builtin, conflict->extname)));
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Is the module's magic block one we accept?  Libraries built for this
+ * server always are; libraries built for PostgreSQL 18 only when
+ * extension_abi_compat allows it.  AlohaDB keeps FMGR_ABI_EXTRA at
+ * "PostgreSQL", so apart from the major version the fields must match.
+ */
+static bool
+module_magic_ok(const Pg_magic_struct *module)
+{
+	Pg_abi_values abi;
+
+	if (module->len != sizeof(Pg_magic_struct))
+		return false;
+	if (memcmp(&module->abi_fields, &magic_data, sizeof(Pg_abi_values)) == 0)
+		return true;
+	if (extension_abi_compat != EXTENSION_ABI_COMPAT_PG18 ||
+		module->abi_fields.version != 1800)
+		return false;
+	abi = module->abi_fields;
+	abi.version = magic_data.version;
+	return memcmp(&abi, &magic_data, sizeof(Pg_abi_values)) == 0;
+}
+
 static void *
 internal_load_library(const char *libname)
 {
@@ -227,6 +309,9 @@ internal_load_library(const char *libname)
 		/*
 		 * File not loaded yet.
 		 */
+		if (!check_library_conflict(libname))
+			return NULL;		/* only while preloading, see above */
+
 		file_scanner = (DynamicFileList *)
 			malloc(offsetof(DynamicFileList, filename) + strlen(libname) + 1);
 		if (file_scanner == NULL)
@@ -262,9 +347,7 @@ internal_load_library(const char *libname)
 			const Pg_magic_struct *magic_data_ptr = (*magic_func) ();
 
 			/* Check ABI compatibility fields */
-			if (magic_data_ptr->len != sizeof(Pg_magic_struct) ||
-				memcmp(&magic_data_ptr->abi_fields, &magic_data,
-					   sizeof(Pg_abi_values)) != 0)
+			if (!module_magic_ok(magic_data_ptr))
 			{
 				/* copy data block before unlinking library */
 				Pg_magic_struct module_magic_data = *magic_data_ptr;
@@ -276,6 +359,10 @@ internal_load_library(const char *libname)
 				/* issue suitable complaint */
 				incompatible_module_error(libname, &module_magic_data.abi_fields);
 			}
+
+			if (magic_data_ptr->abi_fields.version != magic_data.version)
+				elog(DEBUG1, "loaded library \"%s\" built for PostgreSQL %d (extension_abi_compat)",
+					 libname, magic_data_ptr->abi_fields.version / 100);
 
 			/* Remember the magic block's location for future use */
 			file_scanner->magic = magic_data_ptr;
@@ -323,7 +410,9 @@ incompatible_module_error(const char *libname,
 	 * If the version doesn't match, just report that, because the rest of the
 	 * block might not even have the fields we expect.
 	 */
-	if (magic_data.version != module_magic_data->version)
+	if (magic_data.version != module_magic_data->version &&
+		!(extension_abi_compat == EXTENSION_ABI_COMPAT_PG18 &&
+		  module_magic_data->version == 1800))
 	{
 		char		library_version[32];
 
@@ -338,7 +427,11 @@ incompatible_module_error(const char *libname,
 				(errmsg("incompatible library \"%s\": version mismatch",
 						libname),
 				 errdetail("Server is version %d, library is version %s.",
-						   magic_data.version / 100, library_version)));
+						   magic_data.version / 100, library_version),
+				 module_magic_data->version == 1800 &&
+				 extension_abi_compat == EXTENSION_ABI_COMPAT_NONE ?
+				 errhint("The library was built for PostgreSQL 18. Rebuild it against AlohaDB, "
+						 "or set extension_abi_compat = 'pg18' to allow PostgreSQL 18 libraries.") : 0));
 	}
 
 	/*
