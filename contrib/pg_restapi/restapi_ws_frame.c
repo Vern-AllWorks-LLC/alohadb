@@ -5,7 +5,10 @@
  *	  and 7), written from the RFC.
  *
  *	  Server side rules enforced here: every client frame must be masked;
- *	  RSV bits must be zero (no extension is negotiated); unknown opcodes,
+ *	  RSV bits must be zero, except RSV1 on the first frame of a data
+ *	  message when permessage-deflate (RFC 7692) was negotiated (the
+ *	  message is then reported as compressed, and decompressed and UTF-8
+ *	  checked by the caller, see restapi_ws_deflate.c); unknown opcodes,
  *	  fragmented or oversized (> 125 bytes) control frames, non-minimal
  *	  length encodings, a continuation without a started message and a new
  *	  data frame inside a fragmented message are protocol errors (1002);
@@ -39,7 +42,7 @@
  * INT_MAX.
  */
 int
-ws_parse_frame(uint8 *buf, size_t len, uint64 max_payload, WsFrame *f)
+ws_parse_frame(uint8 *buf, size_t len, uint64 max_payload, bool rsv1_ok, WsFrame *f)
 {
 	size_t		pos = 2;
 	uint64		plen;
@@ -48,9 +51,12 @@ ws_parse_frame(uint8 *buf, size_t len, uint64 max_payload, WsFrame *f)
 
 	if (len < 2)
 		return 0;
-	if (buf[0] & 0x70)
-		return -WS_CLOSE_PROTOCOL;	/* RSV1-3 without an extension */
+	if (buf[0] & 0x30)
+		return -WS_CLOSE_PROTOCOL;	/* RSV2-3: no extension defines them */
 	op = buf[0] & 0x0F;
+	/* RSV1 only with permessage-deflate, only on a message's first frame */
+	if ((buf[0] & WS_RSV1) && (!rsv1_ok || op == WS_OP_CONT || op >= WS_OP_CLOSE))
+		return -WS_CLOSE_PROTOCOL;
 	switch (op)
 	{
 		case WS_OP_CONT:
@@ -107,6 +113,7 @@ ws_parse_frame(uint8 *buf, size_t len, uint64 max_payload, WsFrame *f)
 		buf[pos + i] ^= mask[i & 3];
 
 	f->fin = (buf[0] & 0x80) != 0;
+	f->rsv1 = (buf[0] & WS_RSV1) != 0;
 	f->opcode = op;
 	f->payload = buf + pos;
 	f->len = plen;
@@ -196,7 +203,7 @@ ws_reader_next(WsReader *r, uint8 *buf, size_t len, WsEvent *ev)
 	int			n;
 
 	memset(ev, 0, sizeof(*ev));
-	n = ws_parse_frame(buf, len, r->max_message, &f);
+	n = ws_parse_frame(buf, len, r->max_message, r->rsv1_ok, &f);
 	if (n == 0)
 		return 0;
 	if (n < 0)
@@ -268,9 +275,11 @@ ws_reader_next(WsReader *r, uint8 *buf, size_t len, WsEvent *ev)
 				return n;
 			}
 			ev->opcode = r->msg_opcode;
+			ev->compressed = r->msg_compressed;
 			ev->data = r->buf;
 			ev->len = r->len;
 			r->msg_opcode = 0;
+			r->msg_compressed = false;
 			r->len = 0;			/* buffer content stays valid until the next
 								 * append */
 			break;
@@ -285,19 +294,22 @@ ws_reader_next(WsReader *r, uint8 *buf, size_t len, WsEvent *ev)
 			if (!f.fin)
 			{
 				r->msg_opcode = f.opcode;
+				r->msg_compressed = f.rsv1;
 				r->len = 0;
 				reader_append(r, f.payload, f.len);
 				ev->type = WS_EV_NONE;
 				return n;
 			}
 			ev->opcode = f.opcode;
+			ev->compressed = f.rsv1;
 			ev->data = (char *) f.payload;
 			ev->len = f.len;
 			break;
 	}
 
-	/* a complete message */
-	if (ev->opcode == WS_OP_TEXT && !ws_utf8_valid((uint8 *) ev->data, ev->len))
+	/* a complete message (compressed text is checked once inflated) */
+	if (ev->opcode == WS_OP_TEXT && !ev->compressed &&
+		!ws_utf8_valid((uint8 *) ev->data, ev->len))
 	{
 		ev->type = WS_EV_ERROR;
 		ev->close_code = WS_CLOSE_BAD_DATA;
@@ -308,8 +320,8 @@ ws_reader_next(WsReader *r, uint8 *buf, size_t len, WsEvent *ev)
 }
 
 /*
- * Header of an unmasked server frame with FIN set.  out must have room for
- * 10 bytes.  Returns the header length.
+ * Header of an unmasked server frame with FIN set (opcode may include
+ * WS_RSV1).  out must have room for 10 bytes.  Returns the header length.
  */
 int
 ws_frame_header(uint8 *out, uint8 opcode, uint64 len)

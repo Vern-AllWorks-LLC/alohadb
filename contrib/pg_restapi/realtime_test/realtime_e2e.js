@@ -9,6 +9,7 @@ const WebSocket = require('ws');
 const net = require('net');
 const tls = require('tls');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { execFileSync } = require('child_process');
 
 const HTTP = process.env.RT_HTTP || '18893';
@@ -370,19 +371,21 @@ async function testProtocol() {
   check('wrong Sec-WebSocket-Version -> 400', /^HTTP\/1.1 400/.test(r2), r2.slice(0, 40));
 }
 
-function frame(op, payload, fin = true) {
+function frame(op, payload, fin = true, rsv1 = false) {
   const mask = crypto.randomBytes(4);
   const len = payload.length;
-  const hdr = len < 126 ? Buffer.from([(fin ? 0x80 : 0) | op, 0x80 | len])
-    : Buffer.from([(fin ? 0x80 : 0) | op, 0x80 | 126, len >> 8, len & 255]);
+  const b0 = (fin ? 0x80 : 0) | (rsv1 ? 0x40 : 0) | op;
+  const hdr = len < 126 ? Buffer.from([b0, 0x80 | len])
+    : len < 65536 ? Buffer.from([b0, 0x80 | 126, len >> 8, len & 255])
+      : Buffer.concat([Buffer.from([b0, 0x80 | 127]), (() => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(len)); return b; })()]);
   const body = Buffer.from(payload.map((b, i) => b ^ mask[i & 3]));
   return Buffer.concat([hdr, mask, body]);
 }
 // minimal client over a TCP socket (to send invalid frames, or not read)
-function rawSocket(path = '/realtime/v1/websocket?vsn=2.0.0&apikey=' + ANON) {
+function rawSocket(path = '/realtime/v1/websocket?vsn=2.0.0&apikey=' + ANON, extraHeaders = '') {
   return new Promise((resolve) => {
     const s = connectRaw();
-    s.texts = []; s.pongs = 0; s.closeCode = null; s.bytes = 0;
+    s.texts = []; s.pongs = 0; s.closeCode = null; s.bytes = 0; s.frames = []; s.head = '';
     let buf = Buffer.alloc(0), upgraded = false;
     s.on('data', (d) => {
       s.bytes += d.length;
@@ -390,7 +393,7 @@ function rawSocket(path = '/realtime/v1/websocket?vsn=2.0.0&apikey=' + ANON) {
       if (!upgraded) {
         const i = buf.indexOf('\r\n\r\n');
         if (i < 0) return;
-        upgraded = true; buf = buf.slice(i + 4); resolve(s);
+        upgraded = true; s.head = buf.slice(0, i).toString(); buf = buf.slice(i + 4); resolve(s);
       }
       for (;;) {
         if (buf.length < 2) break;
@@ -399,14 +402,15 @@ function rawSocket(path = '/realtime/v1/websocket?vsn=2.0.0&apikey=' + ANON) {
         else if (len === 127) { if (buf.length < 10) break; len = Number(buf.readBigUInt64BE(2)); off = 10; }
         if (buf.length < off + len) break;
         const op = buf[0] & 15, p = buf.slice(off, off + len);
-        if (op === 1) s.texts.push(p.toString());
+        s.frames.push({ op, rsv1: (buf[0] & 0x40) !== 0, p });
+        if (op === 1 && !(buf[0] & 0x40)) s.texts.push(p.toString());
         if (op === 10) s.pongs++;
         if (op === 8) s.closeCode = p.length >= 2 ? p.readUInt16BE(0) : 1005;
         buf = buf.slice(off + len);
       }
     });
     s.on('error', () => {});
-    s.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\n\r\n`);
+    s.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\n${extraHeaders}\r\n`);
   });
 }
 function httpRaw(req) {
@@ -418,6 +422,296 @@ function httpRaw(req) {
     s.on('error', () => resolve(out));
     s.write(req);
   });
+}
+
+// ---------------------------------------------------------------- replay
+// collect broadcasts of a channel (any event)
+function bcCollector(ch) {
+  const got = [];
+  ch.on('broadcast', { event: '*' }, (p) => got.push(p));
+  return got;
+}
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+async function testReplay() {
+  const A = await client({ token: tok('alice') }), B = await client({ token: tok('bob') });
+  psql(`SELECT realtime.send('{"n": 0}', 'msg', 'replay-room', true)`);
+  await sleep(50);
+  const since = Date.now();
+  await sleep(50);
+  psql(`SELECT realtime.send(jsonb_build_object('n', g), 'msg', 'replay-room', true) FROM generate_series(1, 4) g`);
+  psql(`SELECT realtime.send('{"n": 5}', 'secret', 'replay-room', true)`);
+  psql(`SELECT realtime.send('{"n": 6}', 'msg', 'replay-room', false)`);      // public: not replayed
+  psql(`BEGIN; SELECT realtime.send('{"n": 7}', 'msg', 'replay-room', true); ROLLBACK`);
+  check('replay: realtime.send() stores messages (not rolled back ones)',
+    psql(`SELECT string_agg(payload->>'n', ',' ORDER BY inserted_at) FROM realtime.messages WHERE topic = 'replay-room'`) === '0,1,2,3,4,5,6');
+
+  const ca = A.channel('replay-room', { config: { private: true, broadcast: { replay: { since } } } });
+  const ga = bcCollector(ca);
+  check('replay: alice joins with replay', await subscribe(ca) === 'SUBSCRIBED', String(ca._lastError));
+  await waitFor(() => ga.length >= 5);
+  await sleep(200);
+  check('replay: messages since the timestamp, in order, private only', ga.map((p) => p.payload.n).join() === '1,2,3,4,5', ga.map((p) => p.payload));
+  check('replay: meta {replayed: true, id}', ga.length && ga.every((p) => p.meta && p.meta.replayed === true && UUID_RE.test(p.meta.id)), ga.map((p) => p.meta));
+  const ids = psql(`SELECT string_agg(id::text, ',' ORDER BY inserted_at) FROM realtime.messages WHERE topic = 'replay-room' AND private AND payload->>'n' <> '0'`);
+  check('replay: meta.id is the realtime.messages id', ga.map((p) => p.meta && p.meta.id).join() === ids, [ids, ga.map((p) => p.meta)]);
+  check('replay: event names kept', ga.map((p) => p.event).join() === 'msg,msg,msg,msg,secret', ga.map((p) => p.event));
+
+  // live broadcast after the join: meta.id = stored id, no replayed flag
+  psql(`SELECT realtime.send('{"live": 1}', 'msg', 'replay-room', true)`);
+  await waitFor(() => ga.some((p) => p.payload.live));
+  const live = ga.find((p) => p.payload.live);
+  const liveId = psql(`SELECT id FROM realtime.messages WHERE payload->>'live' = '1'`);
+  check('live realtime.send(): meta.id = stored row id', live && live.meta && live.meta.id === liveId && !live.meta.replayed, [live, liveId]);
+
+  // limit: the newest n, oldest first
+  const cl = A.channel('replay-room', { config: { private: true, broadcast: { replay: { since, limit: 2 } } } });
+  const A2 = await client({ token: tok('alice') });
+  const cl2 = A2.channel('replay-room', { config: { private: true, broadcast: { replay: { since, limit: 2 } } } });
+  const gl = bcCollector(cl2);
+  check('replay: join with limit 2', await subscribe(cl2) === 'SUBSCRIBED');
+  await waitFor(() => gl.length >= 2);
+  await sleep(200);
+  check('replay: limit returns the newest messages, oldest first', gl.map((p) => p.payload.n === undefined ? 'live' : p.payload.n).join() === '5,live', gl.map((p) => p.payload));
+  A.removeChannel(cl);
+
+  // limit is capped at 25
+  psql(`SELECT realtime.send(jsonb_build_object('c', g), 'msg', 'replay-room-cap', true) FROM generate_series(1, 30) g`);
+  const cc = A2.channel('replay-room-cap', { config: { private: true, broadcast: { replay: { since, limit: 100 } } } });
+  const gc = bcCollector(cc);
+  check('replay: join with limit 100', await subscribe(cc) === 'SUBSCRIBED');
+  await waitFor(() => gc.length >= 25);
+  await sleep(300);
+  check('replay: limit capped at 25 (newest)', gc.length === 25 && gc[0].payload.c === 6 && gc[24].payload.c === 30, [gc.length, gc[0] && gc[0].payload]);
+
+  // RLS: bob does not get the "secret" event
+  const cb = B.channel('replay-room', { config: { private: true, broadcast: { replay: { since } } } });
+  const gb = bcCollector(cb);
+  check('replay: bob joins with replay', await subscribe(cb) === 'SUBSCRIBED');
+  await waitFor(() => gb.length >= 5);
+  await sleep(300);
+  check('replay: RLS SELECT policy filters replayed rows per user', gb.length === 5 && !gb.some((p) => p.event === 'secret'), gb.map((p) => [p.event, p.payload]));
+  // a user who may not read the topic cannot join at all
+  const cd = B.channel('private-alice-x', { config: { private: true, broadcast: { replay: { since } } } });
+  check('replay: unauthorized topic refused', await subscribe(cd) === 'CHANNEL_ERROR', String(cd._lastError));
+
+  // public channels: refused by supabase-js and by the server
+  let threw = null;
+  try { A.channel('replay-pub', { config: { broadcast: { replay: { since } } } }); } catch (e) { threw = String(e); }
+  check('replay: supabase-js refuses replay on a public channel', /public channel/.test(threw || ''), threw);
+  const w = await raw('vsn=2.0.0', tok('alice'));
+  w.send(JSON.stringify(['1', '1', 'realtime:replay-pub', 'phx_join', { config: { broadcast: { replay: { since } } } }]));
+  w.send(JSON.stringify(['2', '2', 'realtime:replay-room', 'phx_join', { config: { private: true, broadcast: { replay: { since: 'yesterday' } } } }]));
+  w.send(JSON.stringify(['3', '3', 'realtime:replay-room-x', 'phx_join', { config: { private: true, broadcast: { replay: { since, limit: 0 } } } }]));
+  await waitFor(() => w.msgs.length >= 3);
+  const wm = w.msgs.map(arr);
+  const reply = (r) => wm.find((x) => x.ref === r && x.event === 'phx_reply') || {};
+  check('replay: server refuses replay on a public channel', reply('1').payload && reply('1').payload.status === 'error' &&
+    /UnableToReplayMessages.*private/.test(reply('1').payload.response.reason), reply('1'));
+  check('replay: invalid since / limit refused', reply('2').payload && reply('2').payload.status === 'error' &&
+    reply('3').payload && reply('3').payload.status === 'error', [reply('2'), reply('3')]);
+  w.close();
+
+  // client broadcasts with persist (vsn 2.0.0)
+  const cp = A2.channel('replay-room-p', { config: { private: true, broadcast: { ack: true } } });
+  check('persist: alice joins replay-room-p', await subscribe(cp) === 'SUBSCRIBED');
+  const r1 = await cp.send({ type: 'broadcast', event: 'kept', payload: { k: 1 }, persist: true });
+  const r2 = await cp.send({ type: 'broadcast', event: 'kept', payload: { k: 2 }, persist: { ttl: 3600 } });
+  const r3 = await cp.send({ type: 'broadcast', event: 'gone', payload: { k: 3 } });
+  check('persist: sends acknowledged', r1 === 'ok' && r2 === 'ok' && r3 === 'ok', [r1, r2, r3]);
+  check('persist: stored (with ttl -> expires_at), plain send not stored',
+    psql(`SELECT string_agg((payload->>'k') || ':' || (expires_at IS NOT NULL), ',' ORDER BY inserted_at) FROM realtime.messages WHERE topic = 'replay-room-p'`) === '1:false,2:true',
+    psql(`SELECT string_agg(payload::text, ',') FROM realtime.messages WHERE topic = 'replay-room-p'`));
+  const cbp = B.channel('replay-room-p', { config: { private: true, broadcast: { ack: true, replay: { since } } } });
+  const gbp = bcCollector(cbp);
+  check('persist: bob joins with replay', await subscribe(cbp) === 'SUBSCRIBED');
+  await waitFor(() => gbp.length >= 2);
+  check('persist: persisted client broadcasts are replayed', gbp.map((p) => p.payload.k).join() === '1,2', gbp.map((p) => p.payload));
+  const r4 = await cbp.send({ type: 'broadcast', event: 'kept', payload: { k: 4 }, persist: true });
+  check('persist: refused without INSERT rights (error text returned)', r4 !== 'ok' && /Unauthorized/.test(r4), r4);
+
+  // realtime.broadcast_changes() from a trigger
+  const cbc = A2.channel('replay-room-bc', { config: { private: true } });
+  const gbc = bcCollector(cbc);
+  check('broadcast_changes: join', await subscribe(cbc) === 'SUBSCRIBED');
+  psql(`INSERT INTO rt_bc VALUES (1, 'a'); UPDATE rt_bc SET v = 'b'; DELETE FROM rt_bc`);
+  await waitFor(() => gbc.length >= 3);
+  const ops = gbc.map((p) => p.payload);
+  check('broadcast_changes: INSERT/UPDATE/DELETE payloads', gbc.map((p) => p.event).join() === 'INSERT,UPDATE,DELETE' &&
+    ops[0].record.v === 'a' && ops[0].old_record === null && ops[1].record.v === 'b' && ops[1].old_record.v === 'a' &&
+    ops[2].record === null && ops[2].old_record.id === 1 && ops[0].table === 'rt_bc' && ops[0].schema === 'public', ops);
+
+  // replication_ready
+  const crr = A2.channel('rr', { config: { broadcast: { replication_ready: true } } });
+  const sys = [];
+  crr.on('system', {}, (p) => sys.push(p));
+  check('replication_ready: join', await subscribe(crr) === 'SUBSCRIBED');
+  check('replication_ready: system message', await waitFor(() => sys.some((p) => p.status === 'ok' && p.message === 'Replication connection established' && p.extension === 'system')), sys);
+
+  // retention: old and expired rows are deleted by the worker
+  psql(`INSERT INTO realtime.messages (topic, extension, event, payload, inserted_at) VALUES
+        ('replay-room-old', 'broadcast', 'msg', '{"old": 1}', now() - interval '3 days'),
+        ('replay-room-old', 'broadcast', 'msg', '{"old": 2}', now() - interval '20 hours')`);
+  psql(`INSERT INTO realtime.messages (topic, extension, event, payload, expires_at) VALUES
+        ('replay-room-old', 'broadcast', 'msg', '{"expired": 1}', now() - interval '1 second')`);
+  psql(`ALTER SYSTEM SET pg_restapi.realtime_message_retention = '1d'`); psql('SELECT pg_reload_conf()');
+  const cleaned = await waitFor(() => psql(`SELECT string_agg(payload::text, ',') FROM realtime.messages WHERE topic = 'replay-room-old'`) === '{"old": 2}', 8000, 200);
+  check('retention: rows older than pg_restapi.realtime_message_retention and expired rows deleted', cleaned,
+    psql(`SELECT string_agg(payload::text, ',') FROM realtime.messages WHERE topic = 'replay-room-old'`));
+  check('retention: recent rows kept', Number(psql(`SELECT count(*) FROM realtime.messages WHERE topic = 'replay-room'`)) >= 7);
+  psql(`ALTER SYSTEM RESET pg_restapi.realtime_message_retention`); psql('SELECT pg_reload_conf()');
+
+  for (const c of [A, A2, B]) await c.removeAllChannels();
+}
+
+// ---------------------------------------------------------------- truncate
+async function testTruncate() {
+  const A = await client({ token: tok('alice') });
+  const O = await client({ token: sign({ role: 'rt_other', sub: 'other', exp: now() + 3600 }) });
+  const all = [], only = [], ins = [], filt = [], other = [];
+  const c1 = A.channel('tr-all').on('postgres_changes', { event: '*', schema: 'public', table: 'rt_trunc' }, (p) => all.push(p));
+  const c2 = A.channel('tr-only').on('postgres_changes', { event: 'TRUNCATE', schema: 'public', table: 'rt_trunc' }, (p) => only.push(p));
+  const c3 = A.channel('tr-ins').on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'rt_trunc' }, (p) => ins.push(p));
+  const c4 = A.channel('tr-filt').on('postgres_changes', { event: '*', schema: 'public', table: 'rt_trunc', filter: 'id=eq.1' }, (p) => filt.push(p));
+  const c5 = O.channel('tr-other').on('postgres_changes', { event: '*', schema: 'public', table: 'rt_trunc' }, (p) => other.push(p));
+  for (const [n, c] of [['*', c1], ['TRUNCATE', c2], ['INSERT', c3], ['filtered', c4], ['rt_other', c5]])
+    check(`truncate: subscribe (${n})`, await subscribe(c) === 'SUBSCRIBED', String(c._lastError));
+  await sleep(500);
+  psql(`INSERT INTO rt_trunc VALUES (1, 'a'), (2, 'b')`);
+  await waitFor(() => ins.length >= 2 && other.length >= 2);
+  psql(`REVOKE SELECT ON rt_trunc FROM rt_other`);
+  psql(`TRUNCATE rt_trunc`);
+  psql(`INSERT INTO rt_trunc VALUES (3, 'c')`);
+  await waitFor(() => ins.length >= 3 && all.length >= 4);
+  await sleep(500);
+  const t = all.find((p) => p.eventType === 'TRUNCATE');
+  check('truncate: "*" subscriber gets TRUNCATE in commit order', all.map((p) => p.eventType).join() === 'INSERT,INSERT,TRUNCATE,INSERT', all.map((p) => p.eventType));
+  check('truncate: payload {schema, table, commit_timestamp, eventType, new: {}, old: {}}', t && t.schema === 'public' && t.table === 'rt_trunc' &&
+    !isNaN(Date.parse(t.commit_timestamp)) && JSON.stringify(t.new) === '{}' && JSON.stringify(t.old) === '{}' && t.errors === null, t);
+  check('truncate: "TRUNCATE" subscriber gets only TRUNCATE', only.length === 1 && only[0].eventType === 'TRUNCATE', only.map((p) => p.eventType));
+  check('truncate: "INSERT" subscriber does not get TRUNCATE', ins.length === 3 && ins.every((p) => p.eventType === 'INSERT'), ins.map((p) => p.eventType));
+  check('truncate: filtered "*" subscription gets TRUNCATE (rows it watched are gone)', filt.map((p) => p.eventType).join() === 'INSERT,TRUNCATE', filt.map((p) => p.eventType));
+  check('truncate: role without SELECT privilege does not get it', other.length === 2 && !other.some((p) => p.eventType === 'TRUNCATE'), other.map((p) => p.eventType));
+  psql(`GRANT SELECT ON rt_trunc TO rt_other`);
+  const bad = A.channel('tr-bad').on('postgres_changes', { event: 'TRUNCATED', schema: 'public', table: 'rt_trunc' }, () => {});
+  check('truncate: unknown event name refused', await subscribe(bad) === 'CHANNEL_ERROR', String(bad._lastError));
+  await A.removeAllChannels(); await O.removeAllChannels();
+}
+
+// ---------------------------------------------------------------- compression
+const PMD = 'Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n';
+// compress one message as a client would (no context takeover): raw deflate,
+// sync flush, without the final 00 00 ff ff
+function deflateMsg(buf) {
+  const z = zlib.deflateRawSync(buf, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+  return z.slice(0, z.length - 4);
+}
+function inflateMsg(buf) {
+  return zlib.inflateRawSync(Buffer.concat([buf, Buffer.from([0, 0, 255, 255])]), { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+}
+const extOf = (s) => ((/sec-websocket-extensions: *([^\r\n]*)/i.exec(s.head) || [])[1] || null);
+
+async function testCompression() {
+  // negotiation
+  const n1 = await rawSocket(undefined, PMD);
+  check('deflate: negotiated with no context takeover', extOf(n1) === 'permessage-deflate; server_no_context_takeover; client_no_context_takeover', n1.head);
+  n1.destroy();
+  const n2 = await rawSocket(undefined, 'Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=10\r\n');
+  check('deflate: server_max_window_bits echoed', /server_max_window_bits=10$/.test(extOf(n2) || ''), extOf(n2));
+  n2.destroy();
+  const n3 = await rawSocket(undefined, 'Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=8\r\n');
+  check('deflate: server_max_window_bits=8 declined', extOf(n3) === null, extOf(n3));
+  n3.destroy();
+  const n4 = await rawSocket(undefined, 'Sec-WebSocket-Extensions: permessage-deflate; foo=1, permessage-deflate; server_no_context_takeover; server_no_context_takeover\r\nSec-WebSocket-Extensions: x-other, permessage-deflate; client_max_window_bits=15\r\n');
+  check('deflate: invalid offers declined, a later valid one (other header line) accepted', /^permessage-deflate;/.test(extOf(n4) || ''), extOf(n4));
+  n4.destroy();
+  const n5 = await rawSocket(undefined, 'Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits=07\r\n');
+  check('deflate: invalid window bits declined', extOf(n5) === null, extOf(n5));
+  n5.destroy();
+
+  // compressed frames both ways (raw socket)
+  const s = await rawSocket(undefined, PMD);
+  const topic = 'realtime:z' + 'z'.repeat(200);
+  s.write(frame(0x1, deflateMsg(Buffer.from(JSON.stringify(['1', '1', topic, 'phx_join', { config: {} }]))), true, true));
+  await waitFor(() => s.frames.some((f) => f.op === 1));
+  const f0 = s.frames.find((f) => f.op === 1);
+  const reply = f0 && (f0.rsv1 ? inflateMsg(f0.p) : f0.p).toString();
+  check('deflate: compressed join accepted, reply sent compressed (RSV1)', f0 && f0.rsv1 && /"phx_reply".*"ok"/.test(reply), [f0 && f0.rsv1, reply]);
+  // fragmented compressed message: RSV1 on the first frame only
+  const hb = deflateMsg(Buffer.from(JSON.stringify([null, 'hb-frag', 'phoenix', 'heartbeat', {}])));
+  s.write(frame(0x1, hb.slice(0, 3), false, true));
+  s.write(frame(0x0, hb.slice(3), true, false));
+  // a small uncompressed message on the same connection
+  s.write(frame(0x1, Buffer.from(JSON.stringify([null, 'hb-plain', 'phoenix', 'heartbeat', {}]))));
+  await waitFor(() => s.frames.filter((f) => f.op === 1).length >= 3);
+  const texts = s.frames.filter((f) => f.op === 1).map((f) => (f.rsv1 ? inflateMsg(f.p) : f.p).toString());
+  check('deflate: fragmented compressed message', texts.some((t) => t.includes('hb-frag')), texts);
+  check('deflate: uncompressed messages still accepted', texts.some((t) => t.includes('hb-plain')), texts);
+  check('deflate: small replies are not compressed', s.frames.filter((f) => f.op === 1).slice(1).every((f) => !f.rsv1), s.frames.map((f) => f.rsv1));
+  // large server broadcast arrives compressed and smaller
+  psql(`SELECT realtime.send(jsonb_build_object('pad', repeat('abc', 20000)), 'big', 'z${'z'.repeat(200)}', false)`);
+  await waitFor(() => s.frames.some((f) => f.op === 1 && f.rsv1 && inflateMsg(f.p).toString().includes('"big"')));
+  const big = s.frames.find((f) => f.op === 1 && f.rsv1 && inflateMsg(f.p).toString().includes('"big"'));
+  check('deflate: large broadcast compressed', big && big.p.length < 2000 && inflateMsg(big.p).length > 60000, big && big.p.length);
+  s.destroy();
+
+  // protocol errors
+  const errCase = async (name, frames, code, ext = PMD) => {
+    const c = await rawSocket(undefined, ext);
+    for (const f of frames) c.write(f);
+    check(name, await waitFor(() => c.closeCode === code), c.closeCode);
+    c.destroy();
+  };
+  await errCase('deflate: RSV1 without negotiation -> 1002', [frame(0x1, deflateMsg(Buffer.from('{}')), true, true)], 1002, '');
+  await errCase('deflate: RSV1 on a continuation frame -> 1002', [frame(0x1, Buffer.from('['), false), frame(0x0, Buffer.from(']'), true, true)], 1002);
+  await errCase('deflate: RSV1 on a control frame -> 1002', [frame(0x9, Buffer.from('x'), true, true)], 1002);
+  await errCase('deflate: corrupt compressed data -> 1007', [frame(0x1, Buffer.from([0xff, 0xff, 0xff, 0x00, 0x13]), true, true)], 1007);
+  await errCase('deflate: compressed invalid UTF-8 text -> 1007', [frame(0x1, deflateMsg(Buffer.from([0x22, 0xc3, 0x28, 0x22])), true, true)], 1007);
+  const bomb = deflateMsg(Buffer.alloc(8 * 1024 * 1024, 0x20));
+  await errCase(`deflate: decompression bomb (${bomb.length} bytes -> 8MB) -> 1009`, [frame(0x2, bomb, true, true)], 1009);
+  {
+    // a client keeping its compression context although told not to
+    const d = zlib.createDeflateRaw();
+    const parts = [];
+    d.on('data', (b) => parts.push(b));
+    const flush = () => new Promise((r) => d.flush(zlib.constants.Z_SYNC_FLUSH, r));
+    const msg = Buffer.from(JSON.stringify([null, 'ctx', 'phoenix', 'heartbeat', { pad: 'q'.repeat(300) }]));
+    d.write(msg); await flush();
+    const m1 = Buffer.concat(parts.splice(0));
+    d.write(msg); await flush();
+    const m2 = Buffer.concat(parts.splice(0));
+    d.close();
+    await errCase('deflate: context takeover by the client -> 1007',
+      [frame(0x1, m1.slice(0, m1.length - 4), true, true), frame(0x1, m2.slice(0, m2.length - 4), true, true)], 1007);
+  }
+
+  // supabase-js over the "ws" package compressing everything it sends
+  class WSZ extends WebSocket {
+    constructor(url, protocols) { super(url, protocols, { perMessageDeflate: { threshold: 0 } }); }
+  }
+  const mk = async (sub) => {
+    const ref = { token: tok(sub) };
+    const c = createClient(URL, ANON, { accessToken: async () => ref.token, realtime: { transport: WSZ } });
+    await c.realtime.setAuth();
+    return c;
+  };
+  const X = await mk('alice'), Y = await mk('bob');
+  const gy = [];
+  const cx = X.channel('zroom', { config: { broadcast: { ack: true } } });
+  const cy = Y.channel('zroom').on('broadcast', { event: 'z' }, (p) => gy.push(p.payload));
+  check('deflate: supabase-js (ws transport, compressing) subscribes', await subscribe(cx) === 'SUBSCRIBED' && await subscribe(cy) === 'SUBSCRIBED');
+  check('deflate: compressed broadcast acknowledged', await cx.send({ type: 'broadcast', event: 'z', payload: { t: 'x'.repeat(5000) } }) === 'ok');
+  check('deflate: compressed broadcast relayed', await waitFor(() => gy.length === 1 && gy[0].t.length === 5000), gy.length);
+  await X.removeAllChannels(); await Y.removeAllChannels();
+
+  // switched off
+  psql(`ALTER SYSTEM SET pg_restapi.realtime_compression = off`); psql('SELECT pg_reload_conf()');
+  await sleep(500);
+  const off = await rawSocket(undefined, PMD);
+  check('deflate: pg_restapi.realtime_compression = off -> not negotiated', extOf(off) === null, off.head);
+  off.destroy();
+  psql(`ALTER SYSTEM RESET pg_restapi.realtime_compression`); psql('SELECT pg_reload_conf()');
+  await sleep(300);
 }
 
 async function testScale() {
@@ -495,7 +789,7 @@ async function testRestart() {
 
 (async () => {
   const only = process.argv[2];
-  const tests = { protocol: testProtocol, pg: testPostgresChanges, broadcast: testBroadcast, presence: testPresence, tokens: testTokens, scale: testScale, slow: testSlowClient, restart: testRestart };
+  const tests = { protocol: testProtocol, pg: testPostgresChanges, broadcast: testBroadcast, presence: testPresence, tokens: testTokens, replay: testReplay, truncate: testTruncate, compression: testCompression, scale: testScale, slow: testSlowClient, restart: testRestart };
   for (const [name, fn] of Object.entries(tests)) {
     if (only && only !== name) continue;
     console.log(`# ${name}`);

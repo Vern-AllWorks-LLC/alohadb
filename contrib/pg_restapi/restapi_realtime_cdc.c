@@ -49,6 +49,9 @@
  *	  has REPLICA IDENTITY FULL; otherwise (only the key is known) the
  *	  delete is sent with only the key columns, as Supabase does.  With RLS
  *	  in force, old_record only carries the replica identity (key) columns.
+ *	  TRUNCATE (pgoutput 'T' messages) goes to TRUNCATE/"*" subscriptions
+ *	  of roles with SELECT on the table, without row data (no RLS, filters
+ *	  ignored): see deliver_truncate().
  *
  * Copyright (c) 2026, AlohaDB
  *
@@ -373,13 +376,15 @@ parse_events(const char *event)
 	if (event == NULL)
 		return 0;
 	if (strcmp(event, "*") == 0)
-		return RT_EV_INSERT | RT_EV_UPDATE | RT_EV_DELETE;
+		return RT_EV_INSERT | RT_EV_UPDATE | RT_EV_DELETE | RT_EV_TRUNCATE;
 	if (pg_strcasecmp(event, "INSERT") == 0)
 		return RT_EV_INSERT;
 	if (pg_strcasecmp(event, "UPDATE") == 0)
 		return RT_EV_UPDATE;
 	if (pg_strcasecmp(event, "DELETE") == 0)
 		return RT_EV_DELETE;
+	if (pg_strcasecmp(event, "TRUNCATE") == 0)
+		return RT_EV_TRUNCATE;
 	return 0;
 }
 
@@ -442,7 +447,7 @@ prepare_sub(RtChannel *ch, RtPgSub *sub, const char *event,
 	sub->ch = ch;
 	sub->events = parse_events(event);
 	if (sub->events == 0)
-		return psprintf("invalid event \"%s\" (INSERT, UPDATE, DELETE or *)",
+		return psprintf("invalid event \"%s\" (INSERT, UPDATE, DELETE, TRUNCATE or *)",
 						event ? event : "");
 	if (schema == NULL || schema[0] == '\0')
 		return pstrdup("schema is required");
@@ -1406,6 +1411,110 @@ deliver_change(MemoryContext change_cxt, char op, RtRel *rel, RtTuple *newt,
 	}
 }
 
+/*
+ * TRUNCATE of a published table: sent to the subscriptions for TRUNCATE
+ * (event "TRUNCATE" or "*") on that table whose role may SELECT it (table
+ * or any column privilege).  No row data is involved, so RLS policies do
+ * not apply and filters do not either: a filtered subscription receives it
+ * too, since the rows it was watching are gone.  Payload: schema, table,
+ * commit_timestamp, type "TRUNCATE", the columns the role may see, errors.
+ */
+typedef struct TruncTarget
+{
+	RtChannel  *ch;
+	StringInfoData ids;
+	List	   *sel;			/* select columns of the first subscription */
+	bool		all_cols;		/* some subscription has no select list */
+} TruncTarget;
+
+static void
+deliver_truncate(MemoryContext change_cxt, RtRel *rel)
+{
+	List	   *targets = NIL;
+	dlist_iter	it;
+	RtCatInfo  *ci = NULL;
+	ListCell   *lc;
+
+	dlist_foreach(it, &rt_subs)
+	{
+		RtPgSub    *s = dlist_container(RtPgSub, node, it.cur);
+		TruncTarget *t = NULL;
+
+		if (!(s->events & RT_EV_TRUNCATE))
+			continue;
+		if (s->schema && strcmp(s->schema, rel->nspname) != 0)
+			continue;
+		if (s->table && strcmp(s->table, rel->relname) != 0)
+			continue;
+		if (!rt_channel_alive(s->ch))
+			continue;
+		foreach(lc, targets)
+		{
+			if (((TruncTarget *) lfirst(lc))->ch == s->ch)
+				t = lfirst(lc);
+		}
+		if (t == NULL)
+		{
+			t = palloc0(sizeof(TruncTarget));
+			t->ch = s->ch;
+			initStringInfo(&t->ids);
+			targets = lappend(targets, t);
+		}
+		else
+			appendStringInfoChar(&t->ids, ',');
+		appendStringInfo(&t->ids, "%u", s->id);
+		if (s->select_cols == NIL)
+			t->all_cols = true;
+		else if (t->sel == NIL)
+			t->sel = s->select_cols;
+	}
+	if (targets == NIL)
+		return;
+
+	foreach(lc, targets)
+	{
+		TruncTarget *t = lfirst(lc);
+		RtAuthInfo *ai;
+		StringInfoData msg;
+		bool		first = true;
+
+		if (ci == NULL)
+		{
+			ci = get_catinfo(rel->relid);
+			MemoryContextSwitchTo(change_cxt);
+		}
+		ai = get_auth(rel->relid, t->ch->role);
+		MemoryContextSwitchTo(change_cxt);
+		if (!ai->can_select)
+			continue;
+		initStringInfo(&msg);
+		appendStringInfo(&msg, "{\"ids\":[%s],\"data\":{\"schema\":", t->ids.data);
+		escape_json(&msg, rel->nspname);
+		appendStringInfoString(&msg, ",\"table\":");
+		escape_json(&msg, rel->relname);
+		appendStringInfoString(&msg, ",\"commit_timestamp\":");
+		escape_json(&msg, poll_commit_ts);
+		appendStringInfoString(&msg, ",\"type\":\"TRUNCATE\",\"columns\":[");
+		for (int i = 0; i < ci->natts; i++)
+		{
+			if (list_has_str(ai->hidden, ci->names[i]) ||
+				(!t->all_cols && t->sel != NIL && !list_has_str(t->sel, ci->names[i])))
+				continue;
+			if (!first)
+				appendStringInfoChar(&msg, ',');
+			first = false;
+			appendStringInfoString(&msg, "{\"name\":");
+			escape_json(&msg, ci->names[i]);
+			appendStringInfoString(&msg, ",\"type\":");
+			escape_json(&msg, ci->typnames[i]);
+			appendStringInfoChar(&msg, '}');
+		}
+		appendStringInfoString(&msg, "],\"errors\":null}}");
+		rt_channel_push(t->ch, "postgres_changes", msg.data);
+		pfree(msg.data);
+	}
+}
+
 /* ----------------------------------------------------------------
  * Polling
  * ---------------------------------------------------------------- */
@@ -1500,8 +1609,30 @@ handle_message(MemoryContext change_cxt, const uint8 *data, size_t len)
 				MemoryContextReset(change_cxt);
 			}
 			break;
+		case 'T':
+			{
+				uint32		nrels = rd_u32(&r);
+				MemoryContext old = MemoryContextSwitchTo(change_cxt);
+
+				(void) rd_u8(&r);	/* options: CASCADE, RESTART IDENTITY */
+				/* each relation id takes 4 bytes: bounded by the message */
+				for (uint32 i = 0; i < nrels && !r.bad; i++)
+				{
+					Oid			relid = rd_u32(&r);
+					RtRel	   *rel;
+
+					if (r.bad)
+						break;
+					rel = hash_search(rt_rels, &relid, HASH_FIND, NULL);
+					if (rel)
+						deliver_truncate(change_cxt, rel);
+				}
+				MemoryContextSwitchTo(old);
+				MemoryContextReset(change_cxt);
+			}
+			break;
 		default:
-			/* C(ommit), O(rigin), Y(type), T(runcate), M(essage): nothing */
+			/* C(ommit), O(rigin), Y(type), M(essage): nothing */
 			break;
 	}
 }

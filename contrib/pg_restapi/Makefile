@@ -23,9 +23,11 @@ OBJS = \
 OBJS += \
 	restapi_ws.o \
 	restapi_ws_frame.o \
+	restapi_ws_deflate.o \
 	restapi_realtime.o \
 	restapi_realtime_cdc.o \
-	restapi_realtime_send.o
+	restapi_realtime_send.o \
+	restapi_realtime_replay.o
 
 EXTENSION = pg_restapi
 DATA = pg_restapi--1.0.sql pg_restapi--1.0--1.1.sql pg_restapi--1.1--1.2.sql
@@ -44,7 +46,8 @@ include $(top_builddir)/src/Makefile.global
 include $(top_srcdir)/contrib/contrib-global.mk
 endif
 
-# zlib (optional) lets the OTLP receiver accept gzip-compressed bodies
+# zlib (optional) lets the OTLP receiver accept gzip-compressed bodies and
+# realtime WebSockets use permessage-deflate
 ifeq ($(with_zlib),yes)
 SHLIB_LINK += -lz
 endif

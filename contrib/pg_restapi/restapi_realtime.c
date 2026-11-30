@@ -19,9 +19,10 @@
  *	  when the payload is binary).
  *
  *	  Events handled: heartbeat (topic "phoenix"), phx_join (config:
- *	  broadcast.self/ack, presence.key/enabled, postgres_changes, private;
- *	  access_token), phx_leave, access_token, broadcast, presence
- *	  (track/untrack).  Sent: phx_reply, phx_close, system, broadcast,
+ *	  broadcast.self/ack/replay/replication_ready, presence.key/enabled,
+ *	  postgres_changes, private; access_token), phx_leave, access_token,
+ *	  broadcast (binary pushes may carry metadata "persist", stored for
+ *	  replay: restapi_realtime_replay.c), presence (track/untrack).  Sent: phx_reply, phx_close, system, broadcast,
  *	  presence_state, presence_diff, postgres_changes.
  *
  *	  Authentication: the channel's access_token (or the connection's
@@ -51,6 +52,8 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+
+#include <math.h>
 
 #include "access/xact.h"
 #include "catalog/pg_type.h"
@@ -87,6 +90,8 @@ int			rt_max_changes_per_poll = 1000;
 int			rt_max_record_kb = 1024;
 int			rt_slot_idle_s = 60;
 int			rt_max_events_per_second = 100;
+int			rt_message_retention_s = 3 * 86400;
+bool		rt_compression = true;
 
 void
 restapi_realtime_define_gucs(void)
@@ -137,6 +142,16 @@ restapi_realtime_define_gucs(void)
 							"0 disables the limit.",
 							&rt_max_events_per_second, 100, 0, 1000000,
 							PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_restapi.realtime_message_retention",
+							"How long broadcasts stored in realtime.messages (for replay) are kept.",
+							"0 keeps them until deleted otherwise.",
+							&rt_message_retention_s, 3 * 86400, 0, INT_MAX,
+							PGC_SIGHUP, GUC_UNIT_S, NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_restapi.realtime_compression",
+							 "Offer permessage-deflate compression (RFC 7692) to realtime clients.",
+							 "Needs a build with zlib.",
+							 &rt_compression, true, PGC_SIGHUP, 0,
+							 NULL, NULL, NULL);
 	DefineCustomIntVariable("pg_restapi.realtime_slot_idle_timeout",
 							"Drop the replication slot after this long without postgres_changes subscribers.",
 							NULL, &rt_slot_idle_s, 60, 0, 86400,
@@ -214,8 +229,8 @@ rt_new_ref(void)
 	return psprintf("F%llx", (unsigned long long) ++rt_ref_counter);
 }
 
-static char *
-rt_uuid(void)
+void
+rt_make_uuid(char *out)
 {
 	uint8		b[16];
 
@@ -228,9 +243,18 @@ rt_uuid(void)
 	}
 	b[6] = (b[6] & 0x0F) | 0x40;
 	b[8] = (b[8] & 0x3F) | 0x80;
-	return psprintf("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-					b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-					b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+	snprintf(out, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+			 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+			 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+static char *
+rt_uuid(void)
+{
+	char	   *out = palloc(37);
+
+	rt_make_uuid(out);
+	return out;
 }
 
 static void
@@ -625,27 +649,26 @@ probe_read(void *arg)
 	RtProbe    *p = arg;
 	Oid			types[2] = {TEXTOID, TEXTOID};
 	Datum		vals[2];
-	int64		id;
-	bool		isnull;
+	char	   *id;
 
 	vals[0] = CStringGetTextDatum(p->ch->subtopic);
 	vals[1] = CStringGetTextDatum(p->extension);
 	/* as the worker's superuser: RLS does not apply */
 	if (SPI_execute_with_args("INSERT INTO realtime.messages (topic, extension, event, payload, private) "
-							  "VALUES ($1, $2, 'access_check', '{}', true) RETURNING id",
+							  "VALUES ($1, $2, 'access_check', '{}', true) RETURNING id::text",
 							  2, types, vals, NULL, false, 1) != SPI_OK_INSERT_RETURNING ||
 		SPI_processed != 1)
 		elog(ERROR, "could not insert probe row");
-	id = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+	id = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
 	SPI_execute_with_args("SELECT pg_catalog.set_config('realtime.topic', $1, true)",
 						  1, types, vals, NULL, false, 1);
 	rt_set_identity(p->ch->role, p->ch->claims);
 	{
-		Oid			t8[1] = {INT8OID};
-		Datum		v8[1] = {Int64GetDatum(id)};
+		Oid			t8[1] = {TEXTOID};
+		Datum		v8[1] = {CStringGetTextDatum(id)};
 
 		/* not read-only: the probe row must be visible (new snapshot) */
-		if (SPI_execute_with_args("SELECT 1 FROM realtime.messages WHERE id = $1",
+		if (SPI_execute_with_args("SELECT 1 FROM realtime.messages WHERE id = $1::uuid",
 								  1, t8, v8, NULL, false, 1) != SPI_OK_SELECT)
 			elog(ERROR, "probe select failed");
 		p->result = SPI_processed == 1;
@@ -789,6 +812,8 @@ rt_join_xact(void *arg)
 													ch->subtopic));
 			return;
 		}
+		if (ch->replay && ch->can_read_broadcast)
+			rt_replay_fetch(ch);
 	}
 
 	foreach(lc, j->pg_reqs)
@@ -908,6 +933,49 @@ rt_presence_state(RtChannel *to)
 	rt_channel_push(to, "presence_state", p.data);
 }
 
+/* JSON number as a double (false if not a finite number) */
+static bool
+jb_number(JsonbValue *v, double *out)
+{
+	char	   *txt;
+	char	   *end;
+
+	if (v->type != jbvNumeric)
+		return false;
+	txt = DatumGetCString(DirectFunctionCall1(numeric_out,
+											  NumericGetDatum(v->val.numeric)));
+	errno = 0;
+	*out = strtod(txt, &end);
+	return *end == '\0' && errno == 0 && !isinf(*out) && !isnan(*out);
+}
+
+/*
+ * config.broadcast.replay = {since: <ms epoch>, limit: <n>}: NULL if valid
+ * (stored in ch), else the join error.
+ */
+static const char *
+rt_parse_replay(RtChannel *ch, JsonbValue *rv)
+{
+	JsonbContainer *rc = jb_container(rv);
+	JsonbValue	v;
+	double		d;
+
+	if (rc == NULL || !JsonContainerIsObject(rc))
+		return "UnableToReplayMessages: replay must be an object {since, limit}";
+	if (!jb_key(rc, "since", &v) || !jb_number(&v, &d) || d < 0 || d > 1e15)
+		return "UnableToReplayMessages: replay.since must be a timestamp in milliseconds since the Unix epoch";
+	ch->replay_since_ms = d;
+	ch->replay_limit = RT_REPLAY_MAX;
+	if (jb_key(rc, "limit", &v) && v.type != jbvNull)
+	{
+		if (!jb_number(&v, &d) || d < 1 || d != floor(d))
+			return "UnableToReplayMessages: replay.limit must be a positive integer";
+		ch->replay_limit = d > RT_REPLAY_MAX ? RT_REPLAY_MAX : (int) d;
+	}
+	ch->replay = true;
+	return NULL;
+}
+
 static void
 rt_handle_join(RtClient *c, const char *join_ref, const char *ref,
 			   const char *topic, JsonbContainer *payload)
@@ -955,6 +1023,26 @@ rt_handle_join(RtClient *c, const char *join_ref, const char *ref,
 	if (ch->presence_key == NULL || ch->presence_key[0] == '\0')
 		ch->presence_key = rt_uuid();
 	ch->presence_key = MemoryContextStrdup(ch->cxt, ch->presence_key);
+	ch->replication_ready = jb_bool(bc, "replication_ready", false);
+	{
+		JsonbValue	rv;
+
+		if (jb_key(bc, "replay", &rv) && rv.type != jbvNull)
+		{
+			const char *err;
+
+			if (!ch->is_private)
+				err = "UnableToReplayMessages: Replay is only allowed on private channels";
+			else
+				err = rt_parse_replay(ch, &rv);
+			if (err)
+			{
+				rt_reply_error(c, join_ref, ref, topic, "reason", err);
+				MemoryContextDelete(ch->cxt);
+				return;
+			}
+		}
+	}
 
 	memset(&j, 0, sizeof(j));
 	j.ch = ch;
@@ -1041,6 +1129,19 @@ rt_handle_join(RtClient *c, const char *join_ref, const char *ref,
 	}
 	appendStringInfoString(&resp, "]}");
 	rt_reply(c, join_ref, ref, topic, "ok", resp.data);
+
+	/* stored broadcasts since replay.since, oldest first */
+	foreach(lc, ch->replay_msgs)
+		rt_channel_push(ch, "broadcast", (const char *) lfirst(lc));
+	list_free_deep(ch->replay_msgs);
+	ch->replay_msgs = NIL;
+
+	/*
+	 * replication_ready: database broadcasts (realtime.send) reach the worker
+	 * through shared memory, which is ready as soon as it runs.
+	 */
+	if (ch->replication_ready)
+		rt_channel_system(ch, "system", "ok", "Replication connection established");
 
 	if (ch->presence_enabled && accept_presence(ch, NULL))
 		rt_presence_state(ch);
@@ -1286,6 +1387,9 @@ rt_handle_binary(RtClient *c, const uint8 *d, size_t len)
 		Datum		dj;
 		ErrorSaveContext escontext = {T_ErrorSaveContext};
 		StringInfoData p;
+		bool		persist = false;
+		double		ttl = 0;
+		char		id[37];
 
 		if (!DirectInputFunctionCallSafe(json_in, ptext, InvalidOid, -1,
 										 (Node *) &escontext, &dj))
@@ -1294,18 +1398,74 @@ rt_handle_binary(RtClient *c, const uint8 *d, size_t len)
 				rt_reply_error(c, join_ref, ref, topic, "error", "invalid JSON payload");
 			return;
 		}
+
+		/* metadata: {"persist": true | {"ttl": <seconds>}} stores it */
+		if (ml > 0)
+		{
+			Datum		dm;
+			JsonbValue	pv;
+
+			if (!DirectInputFunctionCallSafe(jsonb_in, meta, InvalidOid, -1,
+											 (Node *) &escontext, &dm))
+			{
+				rt_reply_error(c, join_ref, ref, topic, "error", "invalid broadcast metadata");
+				return;
+			}
+			if (jb_key(&DatumGetJsonbP(dm)->root, "persist", &pv))
+			{
+				JsonbContainer *pc = jb_container(&pv);
+				JsonbValue	tv;
+
+				if (pv.type == jbvBool)
+					persist = pv.val.boolean;
+				else if (pc && JsonContainerIsObject(pc))
+				{
+					persist = true;
+					if (jb_key(pc, "ttl", &tv) &&
+						(!jb_number(&tv, &ttl) || ttl < 1 || ttl > 1e9))
+					{
+						rt_reply_error(c, join_ref, ref, topic, "error",
+									   "persist.ttl must be a positive number of seconds");
+						return;
+					}
+				}
+				else if (pv.type != jbvNull)
+				{
+					rt_reply_error(c, join_ref, ref, topic, "error",
+								   "persist must be true or {ttl}");
+					return;
+				}
+			}
+		}
+		if (persist)
+		{
+			char	   *err;
+
+			if (!ch->is_private)
+			{
+				rt_reply_error(c, join_ref, ref, topic, "error",
+							   "Realtime send() cannot store a message on a public channel.");
+				return;
+			}
+			if (!ch->can_write_broadcast)
+			{
+				rt_reply_error(c, join_ref, ref, topic, "error",
+							   "Unauthorized: You do not have permissions to write to this Channel topic");
+				return;
+			}
+			err = rt_store_client_message(ch, event, ptext, (int64) ttl, id);
+			if (err)
+			{
+				rt_reply_error(c, join_ref, ref, topic, "error", err);
+				return;
+			}
+		}
 		initStringInfo(&p);
 		appendStringInfoString(&p, "{\"type\":\"broadcast\",\"event\":");
 		escape_json(&p, event);
 		appendStringInfo(&p, ",\"payload\":%s", ptext);
-		if (ml > 0)
-		{
-			Datum		dm;
-
-			if (DirectInputFunctionCallSafe(json_in, meta, InvalidOid, -1,
-											(Node *) &escontext, &dm))
-				appendStringInfo(&p, ",\"meta\":%s", meta);
-		}
+		if (persist)
+			appendStringInfo(&p, ",\"meta\":{\"id\":\"%s\"}", id);
 		appendStringInfoChar(&p, '}');
 		rt_handle_broadcast(ch, ref, p.data);
 		return;
@@ -1318,6 +1478,13 @@ rt_handle_binary(RtClient *c, const uint8 *d, size_t len)
 			rt_reply_error(c, join_ref, ref, topic, "error", "Unauthorized");
 		return;
 	}
+	if (ml > 0 && strstr(meta, "\"persist\"") != NULL)
+	{
+		rt_reply_error(c, join_ref, ref, topic, "error",
+					   "binary payloads cannot be stored (persist needs a JSON payload)");
+		return;
+	}
+	ml = 0;						/* the only client metadata is "persist" */
 	{
 		StringInfoData f;
 		dlist_iter	it;
@@ -1357,7 +1524,8 @@ accept_server_broadcast(RtChannel *target, RtChannel *sender)
 
 void
 rt_deliver_server_broadcast(const char *topic, bool is_private,
-							const char *event, const char *payload)
+							const char *event, const char *payload,
+							const char *id)
 {
 	char	   *wire = psprintf("realtime:%s", topic);
 	RtTopic    *t = rt_topic_lookup(wire, is_private, false);
@@ -1368,7 +1536,7 @@ rt_deliver_server_broadcast(const char *topic, bool is_private,
 	initStringInfo(&p);
 	appendStringInfoString(&p, "{\"type\":\"broadcast\",\"event\":");
 	escape_json(&p, event);
-	appendStringInfo(&p, ",\"payload\":%s,\"meta\":{\"id\":\"%s\"}}", payload, rt_uuid());
+	appendStringInfo(&p, ",\"payload\":%s,\"meta\":{\"id\":\"%s\"}}", payload, id);
 	rt_topic_fanout(t, NULL, accept_server_broadcast, "broadcast", p.data);
 	pfree(p.data);
 	pfree(wire);
@@ -1639,6 +1807,7 @@ restapi_realtime_tick(void)
 												 unix_now - (long) ch->token_exp));
 			}
 		}
+		rt_messages_housekeeping(now);
 	}
 
 	wait = Min(wait, rt_cdc_tick());

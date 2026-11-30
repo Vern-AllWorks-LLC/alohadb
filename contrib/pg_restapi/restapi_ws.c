@@ -8,8 +8,9 @@
  *	  with 101 Switching Protocols (Sec-WebSocket-Accept = base64(SHA-1(key +
  *	  GUID))); from then on the connection (RestApiConn.ws != NULL) is driven
  *	  by the worker's event loop through restapi_ws_wait_events/_read/_write,
- *	  like the HTTP/2 connections of restapi_grpc.c.  No extension (such as
- *	  permessage-deflate) and no subprotocol is negotiated.
+ *	  like the HTTP/2 connections of restapi_grpc.c.  permessage-deflate
+ *	  (RFC 7692) is negotiated when offered (restapi_ws_deflate.c); no
+ *	  subprotocol is.
  *
  *	  Received bytes are reassembled into messages by restapi_ws_frame.c and
  *	  handed to the Phoenix channel layer (restapi_realtime.c).  Outgoing
@@ -44,6 +45,7 @@
 #include "pg_restapi.h"
 #include "restapi_realtime.h"
 #include "restapi_ws_frame.h"
+#include "restapi_ws_deflate.h"
 
 #define WS_GUID		"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 #define WS_PATH		"/realtime/v1/websocket"
@@ -72,6 +74,7 @@ struct RestApiWs
 								 * peer has read our close frame */
 	TimestampTz last_recv;
 	RtClient   *rt;
+	int			pmd_wbits;		/* permessage-deflate window, 0 if off */
 };
 
 static size_t
@@ -131,6 +134,8 @@ restapi_ws_upgrade(RestApiConn *conn, RestApiRequest *req)
 	MemoryContext old;
 	StringInfoData resp;
 	ResourceOwner saved_owner;
+	char	   *pmd = NULL;
+	int			pmd_wbits = 0;
 
 	if (!rt_enabled)
 		return ws_http_error(404, "realtime is disabled (pg_restapi.realtime)");
@@ -178,6 +183,9 @@ restapi_ws_upgrade(RestApiConn *conn, RestApiRequest *req)
 		return ws_http_error(500, "base64 failed");
 	accept[n] = '\0';
 
+	if (rt_compression)
+		pmd = ws_pmd_negotiate(raw, hlen, &pmd_wbits);
+
 	/* query string of the request line */
 	{
 		const char *sp = memchr(raw, ' ', hlen);
@@ -211,13 +219,21 @@ restapi_ws_upgrade(RestApiConn *conn, RestApiRequest *req)
 	ws->out_cap = 4096;
 	ws->out = palloc(ws->out_cap);
 	ws->last_recv = GetCurrentTimestamp();
+	if (pmd)
+	{
+		ws->pmd_wbits = pmd_wbits;
+		ws->reader.rsv1_ok = true;
+	}
 
 	initStringInfo(&resp);
 	appendStringInfo(&resp,
 					 "HTTP/1.1 101 Switching Protocols\r\n"
 					 "Upgrade: websocket\r\n"
 					 "Connection: Upgrade\r\n"
-					 "Sec-WebSocket-Accept: %s\r\n\r\n", accept);
+					 "Sec-WebSocket-Accept: %s\r\n", accept);
+	if (pmd)
+		appendStringInfo(&resp, "Sec-WebSocket-Extensions: %s\r\n", pmd);
+	appendStringInfoString(&resp, "\r\n");
 	memcpy(ws->out, resp.data, resp.len);
 	ws->out_len = resp.len;
 	pfree(resp.data);
@@ -303,6 +319,14 @@ restapi_ws_send(RestApiWs *ws, uint8 opcode, const char *data, size_t len)
 {
 	if (ws->closing || ws->dead)
 		return false;
+	if (ws->pmd_wbits && len >= RT_COMPRESS_MIN)
+	{
+		const uint8 *z;
+		size_t		zlen;
+
+		if (ws_pmd_deflate((const uint8 *) data, len, ws->pmd_wbits, &z, &zlen))
+			return ws_queue(ws, opcode | WS_RSV1, (const char *) z, zlen, false);
+	}
 	return ws_queue(ws, opcode, data, len, false);
 }
 
@@ -390,7 +414,38 @@ ws_process_input(RestApiWs *ws)
 		switch (ev.type)
 		{
 			case WS_EV_MESSAGE:
-				if (ws->rt)
+				if (ev.compressed)
+				{
+					char	   *plain;
+					size_t		plen;
+					int			code = ws_pmd_inflate((const uint8 *) ev.data, ev.len,
+													  ws_max_message(), &plain, &plen);
+
+					if (code == 0 && ev.opcode == WS_OP_TEXT &&
+						!ws_utf8_valid((const uint8 *) plain, plen))
+					{
+						pfree(plain);
+						code = WS_CLOSE_BAD_DATA;
+					}
+					if (code != 0)
+					{
+						restapi_ws_close(ws, code,
+										 code == WS_CLOSE_TOO_BIG ? "message too big" :
+										 code == WS_CLOSE_BAD_DATA ? "invalid compressed data or UTF-8" :
+										 "decompression failed");
+						off = ws->in_len;
+						break;
+					}
+					if (ws->rt)
+					{
+						MemoryContext old = MemoryContextSwitchTo(ws->cxt);
+
+						rt_client_message(ws->rt, plain, plen, ev.opcode == WS_OP_BINARY);
+						MemoryContextSwitchTo(old);
+					}
+					pfree(plain);
+				}
+				else if (ws->rt)
 				{
 					MemoryContext old = MemoryContextSwitchTo(ws->cxt);
 

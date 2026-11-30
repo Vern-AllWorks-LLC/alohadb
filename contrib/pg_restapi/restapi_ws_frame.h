@@ -34,9 +34,14 @@
 
 #define WS_MAX_HEADER			14		/* 2 + 8 (length) + 4 (mask) */
 
+/* RSV1: "per-message compressed" with permessage-deflate (RFC 7692); OR'ed
+ * into the opcode given to ws_frame_header() */
+#define WS_RSV1					0x40
+
 typedef struct WsFrame
 {
 	bool		fin;
+	bool		rsv1;			/* only when allowed (permessage-deflate) */
 	uint8		opcode;
 	uint8	   *payload;		/* unmasked in place */
 	uint64		len;
@@ -57,6 +62,8 @@ typedef struct WsEvent
 {
 	WsEventType type;
 	uint8		opcode;			/* WS_OP_TEXT / WS_OP_BINARY for messages */
+	bool		compressed;		/* RSV1 message: data is deflated (and a
+								 * text message is not UTF-8 checked yet) */
 	char	   *data;			/* valid until the next ws_reader_next() */
 	size_t		len;
 	int			close_code;
@@ -67,8 +74,10 @@ typedef struct WsReader
 {
 	MemoryContext cxt;			/* for the fragment buffer */
 	size_t		max_message;	/* limit for a (reassembled) message */
+	bool		rsv1_ok;		/* permessage-deflate negotiated */
 	uint8		msg_opcode;		/* opcode of the fragmented message being
 								 * assembled, 0 if none */
+	bool		msg_compressed; /* ... and whether it is compressed */
 	char	   *buf;
 	size_t		len;
 	size_t		cap;
@@ -99,7 +108,8 @@ extern bool ws_parse_broadcast_push(const uint8 *d, size_t len, WsBroadcastPush 
 extern char *ws_header_value(const char *raw, int hlen, const char *name);
 extern bool ws_header_has_token(const char *value, const char *token);
 
-extern int	ws_parse_frame(uint8 *buf, size_t len, uint64 max_payload, WsFrame *f);
+extern int	ws_parse_frame(uint8 *buf, size_t len, uint64 max_payload, bool rsv1_ok,
+						   WsFrame *f);
 extern int	ws_reader_next(WsReader *r, uint8 *buf, size_t len, WsEvent *ev);
 extern int	ws_frame_header(uint8 *out, uint8 opcode, uint64 len);
 extern bool ws_utf8_valid(const uint8 *s, size_t len);

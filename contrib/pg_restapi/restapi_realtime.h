@@ -41,6 +41,11 @@ extern int	rt_max_changes_per_poll;
 extern int	rt_max_record_kb;
 extern int	rt_slot_idle_s;
 extern int	rt_max_events_per_second;
+extern int	rt_message_retention_s;
+extern bool rt_compression;
+
+#define RT_REPLAY_MAX	25		/* messages replayed per join, at most */
+#define RT_COMPRESS_MIN	128		/* smaller messages are sent uncompressed */
 
 /* ----------------------------------------------------------------
  * WebSocket connections (restapi_ws.c)
@@ -93,6 +98,12 @@ typedef struct RtChannel
 	/* postgres_changes */
 	List	   *pg_subs;		/* RtPgSub * */
 	bool		pg_ready_sent;	/* "Subscribed to PostgreSQL" sent */
+	/* broadcast replay requested at join (config.broadcast.replay) */
+	bool		replication_ready;	/* config.broadcast.replication_ready */
+	bool		replay;
+	double		replay_since_ms;	/* Unix epoch, milliseconds */
+	int			replay_limit;
+	List	   *replay_msgs;	/* broadcast payloads (JSON text) to push */
 } RtChannel;
 
 extern void rt_channel_push(RtChannel *ch, const char *event, const char *payload);
@@ -107,7 +118,10 @@ extern void rt_client_closed(RtClient *c);
 
 /* broadcast from realtime.send() (restapi_realtime_send.c -> worker) */
 extern void rt_deliver_server_broadcast(const char *topic, bool is_private,
-										const char *event, const char *payload);
+										const char *event, const char *payload,
+										const char *id);
+/* random version 4 UUID as text (37 bytes with the terminator) */
+extern void rt_make_uuid(char *out);
 
 /* ----------------------------------------------------------------
  * postgres_changes (restapi_realtime_cdc.c)
@@ -115,6 +129,7 @@ extern void rt_deliver_server_broadcast(const char *topic, bool is_private,
 #define RT_EV_INSERT	0x01
 #define RT_EV_UPDATE	0x02
 #define RT_EV_DELETE	0x04
+#define RT_EV_TRUNCATE	0x08
 
 typedef struct RtPgSub
 {
@@ -145,6 +160,18 @@ extern bool rt_cdc_available(const char **why);
  * ---------------------------------------------------------------- */
 extern void rt_send_worker_attach(void);
 extern void rt_send_worker_drain(void);
+
+/* ----------------------------------------------------------------
+ * Broadcast replay and stored messages (restapi_realtime_replay.c)
+ * ---------------------------------------------------------------- */
+/* inside the join transaction: fill ch->replay_msgs (as the channel's role) */
+extern void rt_replay_fetch(RtChannel *ch);
+/* store a client broadcast sent with "persist"; NULL or an error message,
+ * *id receives the stored message id */
+extern char *rt_store_client_message(RtChannel *ch, const char *event,
+									 const char *payload, int64 ttl_s, char *id);
+/* periodic retention cleanup (called about once a second) */
+extern void rt_messages_housekeeping(TimestampTz now);
 
 /* ----------------------------------------------------------------
  * helpers

@@ -20,6 +20,18 @@
  *		ws_utf8_valid() against PostgreSQL's pg_utf8_islegal().
  *	  ws_fuzz misc <iterations> [rngseed]
  *		ws_parse_broadcast_push(), ws_header_value(), ws_header_has_token().
+ *	  ws_fuzz deflate <iterations> [rngseed]
+ *		permessage-deflate (restapi_ws_deflate.c): streams of messages
+ *		compressed by zlib with random settings (window, level, strategy,
+ *		sync flush or final block), fragmented, mixed with plain messages
+ *		and RSV1/RSV2 violations, corrupt data, decompression bombs and
+ *		compressed invalid UTF-8, through the reader and ws_pmd_inflate():
+ *		messages must come out unchanged, errors with the right close code.
+ *	  ws_fuzz deflatemisc <iterations> [rngseed]
+ *		ws_pmd_deflate() checked against zlib and ws_pmd_inflate(); the
+ *		inflater on mutated streams with random output limits.
+ *	  ws_fuzz negotiate <iterations> [rngseed]
+ *		Sec-WebSocket-Extensions parsing and offer selection.
  *
  * Copyright (c) 2026, AlohaDB
  *
@@ -32,7 +44,12 @@
 #include "mb/pg_wchar.h"
 #include "utils/memutils.h"
 
+#ifdef HAVE_LIBZ
+#include <zlib.h>
+#endif
+
 #include "restapi_ws_frame.h"
+#include "restapi_ws_deflate.h"
 
 /* ---------------------------------------------------------------- *
  * stubs (each allocation is a separate malloc for valgrind)
@@ -103,6 +120,29 @@ pnstrdup(const char *in, Size len)
 
 	memcpy(out, in, n);
 	out[n] = '\0';
+	return out;
+}
+
+char *
+pstrdup(const char *in)
+{
+	return pnstrdup(in, strlen(in));
+}
+
+char *
+psprintf(const char *fmt,...)
+{
+	va_list		ap;
+	int			n;
+	char	   *out;
+
+	va_start(ap, fmt);
+	n = vsnprintf(NULL, 0, fmt, ap);
+	va_end(ap);
+	out = xalloc(n + 1);
+	va_start(ap, fmt);
+	vsnprintf(out, n + 1, fmt, ap);
+	va_end(ap);
 	return out;
 }
 
@@ -278,6 +318,7 @@ typedef struct Exp
  * every event; stops after an error.  Returns the number of events.
  */
 typedef void (*EvCb) (WsEvent *ev, void *arg);
+static bool feed_rsv1_ok = false;
 
 static int
 feed(const Buf *stream, size_t max_message, EvCb cb, void *arg)
@@ -292,6 +333,7 @@ feed(const Buf *stream, size_t max_message, EvCb cb, void *arg)
 
 	memset(&r, 0, sizeof(r));
 	r.max_message = max_message;
+	r.rsv1_ok = feed_rsv1_ok;
 	while (!stop && (pos < stream->len || in_len > 0))
 	{
 		size_t		room = cap - in_len;
@@ -344,7 +386,10 @@ feed(const Buf *stream, size_t max_message, EvCb cb, void *arg)
 			{
 				if (ev.len > max_message)
 					FAIL("message of %zu bytes above limit %zu", ev.len, max_message);
-				if (ev.opcode == WS_OP_TEXT && !ref_utf8((uint8 *) ev.data, ev.len))
+				if (ev.compressed && !feed_rsv1_ok)
+					FAIL("compressed message without permessage-deflate");
+				if (ev.opcode == WS_OP_TEXT && !ev.compressed &&
+					!ref_utf8((uint8 *) ev.data, ev.len))
 					FAIL("invalid UTF-8 text message accepted");
 			}
 			if (ev.type != WS_EV_NONE)
@@ -616,6 +661,18 @@ static void
 noop_cb(WsEvent *ev, void *arg)
 {
 	(*(long *) arg)++;
+	if (ev->type == WS_EV_MESSAGE && ev->compressed)
+	{
+		char	   *plain;
+		size_t		plen;
+
+		if (ws_pmd_inflate((uint8 *) ev->data, ev->len, 70000, &plain, &plen) == 0)
+		{
+			if (plen > 70000)
+				FAIL("inflated above the limit");
+			pfree(plain);
+		}
+	}
 }
 
 static void
@@ -683,7 +740,9 @@ run_mutate(long iters)
 					break;
 			}
 		}
+		feed_rsv1_ok = rndn(2);
 		(void) feed(&st, max_message, noop_cb, &events);
+		feed_rsv1_ok = false;
 		free(st.d);
 	}
 	printf("mutate: %ld streams, %ld events ok\n", iters, events);
@@ -814,6 +873,505 @@ run_misc(long iters)
 	printf("misc: %ld inputs ok (%ld valid pushes)\n", iters, pushes);
 }
 
+/* ---------------------------------------------------------------- *
+ * permessage-deflate (restapi_ws_deflate.c)
+ * ---------------------------------------------------------------- */
+#ifdef HAVE_LIBZ
+
+/* reference compressor: zlib with random parameters, as a client might */
+static void
+ref_deflate(const uint8 *in, size_t len, Buf *out, int wbits, int level,
+			bool final_block)
+{
+	z_stream	z;
+	uint8		chunk[4096];
+	int			ret;
+
+	memset(&z, 0, sizeof(z));
+	if (deflateInit2(&z, level, Z_DEFLATED, -wbits, 1 + rndn(9),
+					 rndn(4) ? Z_DEFAULT_STRATEGY : (int) rndn(5)) != Z_OK)
+		abort();
+	z.next_in = (Bytef *) in;
+	z.avail_in = (uInt) len;
+	do
+	{
+		z.next_out = chunk;
+		z.avail_out = sizeof(chunk);
+		ret = deflate(&z, final_block ? Z_FINISH : Z_SYNC_FLUSH);
+		if (ret == Z_STREAM_ERROR)
+			abort();
+		buf_put(out, chunk, sizeof(chunk) - z.avail_out);
+	} while (z.avail_out == 0 || (final_block && ret != Z_STREAM_END));
+	deflateEnd(&z);
+	/* sync flush: drop the 00 00 FF FF tail (section 7.2.1) */
+	if (!final_block)
+	{
+		if (out->len < 4 || memcmp(out->d + out->len - 4, "\x00\x00\xff\xff", 4) != 0)
+			FAIL("zlib sync flush without the empty stored block");
+		out->len -= 4;
+	}
+}
+
+/* reference decompressor for our own output */
+static Buf
+ref_inflate(const uint8 *in, size_t len)
+{
+	z_stream	z;
+	Buf			out = {0};
+	uint8		chunk[4096];
+	Buf			src = {0};
+	int			ret;
+
+	buf_put(&src, in, len);
+	buf_put(&src, "\x00\x00\xff\xff", 4);
+	memset(&z, 0, sizeof(z));
+	if (inflateInit2(&z, -15) != Z_OK)
+		abort();
+	z.next_in = src.d;
+	z.avail_in = (uInt) src.len;
+	do
+	{
+		z.next_out = chunk;
+		z.avail_out = sizeof(chunk);
+		ret = inflate(&z, Z_SYNC_FLUSH);
+		if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR)
+			FAIL("reference inflate of our output failed (%d)", ret);
+		buf_put(&out, chunk, sizeof(chunk) - z.avail_out);
+	} while (z.avail_out == 0);
+	inflateEnd(&z);
+	free(src.d);
+	return out;
+}
+
+typedef struct PmdState
+{
+	Exp		   *exp;
+	int			nexp;
+	int			got;
+	size_t		max_message;
+} PmdState;
+
+static void
+pmd_cb(WsEvent *ev, void *arg)
+{
+	PmdState   *s = arg;
+	Exp		   *e;
+	char	   *plain = NULL;
+	size_t		plen = 0;
+	int			code = 0;
+
+	if (s->got >= s->nexp)
+		FAIL("unexpected extra event type %d (code %d)", ev->type, ev->close_code);
+	e = &s->exp[s->got++];
+	if (ev->type == WS_EV_MESSAGE && ev->compressed)
+	{
+		code = ws_pmd_inflate((uint8 *) ev->data, ev->len, s->max_message, &plain, &plen);
+		if (code == 0 && ev->opcode == WS_OP_TEXT && !ws_utf8_valid((uint8 *) plain, plen))
+			code = WS_CLOSE_BAD_DATA;
+		if (code != 0)
+		{
+			if (e->type != WS_EV_ERROR || e->code != code)
+				FAIL("event %d: inflate failed with %d, expected type %d code %d",
+					 s->got - 1, code, e->type, e->code);
+			if (plain)
+				pfree(plain);
+			return;
+		}
+		if (plen > s->max_message)
+			FAIL("inflated %zu bytes above limit %zu", plen, s->max_message);
+	}
+	else
+	{
+		plain = ev->data;
+		plen = ev->len;
+	}
+	if ((int) ev->type != e->type)
+		FAIL("event %d: type %d, expected %d (code %d/%d)", s->got - 1, ev->type, e->type,
+			 ev->close_code, e->code);
+	if (e->type == WS_EV_MESSAGE &&
+		(ev->opcode != e->opcode || plen != e->len || (e->len && memcmp(plain, e->data, e->len) != 0)))
+		FAIL("event %d: message differs after inflate (len %zu vs %zu)", s->got - 1, plen, e->len);
+	if ((e->type == WS_EV_ERROR || e->type == WS_EV_CLOSE) && ev->close_code != e->code)
+		FAIL("event %d: close code %d, expected %d", s->got - 1, ev->close_code, e->code);
+	if (ev->compressed && plain)
+		pfree(plain);
+}
+
+/*
+ * Streams of compressed (by zlib with random settings) and plain messages,
+ * fragmented, with interleaved control frames and one possible violation:
+ * every message must come out of reader + ws_pmd_inflate() unchanged.
+ */
+static void
+run_deflate_roundtrip(long iters)
+{
+	long		compressed = 0;
+
+	for (iter = 0; iter < iters; iter++)
+	{
+		Buf			st = {0};
+		Exp			exp[64];
+		int			nexp = 0;
+		size_t		max_message = 64 + rndn(rndn(3) ? 4000 : 200000);
+		int			nmsg = 1 + rndn(5);
+		int			violation = rndn(4) == 0 ? 1 + rndn(6) : 0;
+		int			vat = rndn(nmsg);
+		bool		stopped = false;
+		PmdState	s;
+
+		memset(exp, 0, sizeof(exp));
+		for (int m = 0; m < nmsg && !stopped; m++)
+		{
+			bool		text = rndn(2);
+			bool		comp = rndn(4) != 0;
+			/* compressible or random content, sometimes larger than the limit */
+			size_t		len = rndn(rndn(5) ? 2000 : 300000);
+			uint8	   *msg = malloc(len + 4);
+			Buf			body = {0};
+			int			nfrag = 1 + rndn(4);
+			size_t		off = 0;
+
+			if (text)
+				len = rndn(2) ? gen_utf8(msg, len) : (memset(msg, 'a' + rndn(26), len), len);
+			else if (rndn(2))
+				for (size_t i = 0; i < len; i++)
+					msg[i] = (uint8) rnd();
+			else
+				for (size_t i = 0; i < len; i++)
+					msg[i] = (uint8) (i % (1 + rndn(7)));
+
+			if (violation && m == vat)
+			{
+				uint8		junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+				FrameOpt	o = {0};
+				int			code = WS_CLOSE_PROTOCOL;
+				int			type = WS_EV_ERROR;
+
+				switch (violation)
+				{
+					case 1:		/* RSV1 on a continuation */
+						put_frame(&st, WS_OP_BINARY, false, junk, 2, NULL);
+						o.rsv = true;
+						put_frame(&st, WS_OP_CONT, true, junk, 2, &o);
+						break;
+					case 2:		/* RSV1 on a control frame */
+						o.rsv = true;
+						put_frame(&st, WS_OP_PING, true, junk, 2, &o);
+						break;
+					case 3:		/* garbage "compressed" data */
+						o.rsv = true;
+						{
+							uint8		g[64];
+
+							for (size_t i = 0; i < sizeof(g); i++)
+								g[i] = (uint8) rnd();
+							g[0] = 0xFF;	/* BTYPE 11: reserved */
+							put_frame(&st, WS_OP_BINARY, true, g, sizeof(g), &o);
+						}
+						code = WS_CLOSE_BAD_DATA;
+						type = WS_EV_MESSAGE;	/* reader: ok; inflate: error */
+						break;
+					case 4:		/* decompression bomb */
+						{
+							size_t		blen = max_message + 1 + rndn(1000000);
+							uint8	   *bb = calloc(1, blen);
+
+							ref_deflate(bb, blen, &body, 15, 9, false);
+							free(bb);
+							o.rsv = true;
+							if (body.len > max_message)
+								code = WS_CLOSE_TOO_BIG;	/* compressed size */
+							else
+							{
+								code = WS_CLOSE_TOO_BIG;
+								type = WS_EV_MESSAGE;
+							}
+							put_frame(&st, WS_OP_BINARY, true, body.d, body.len, &o);
+						}
+						break;
+					case 5:		/* compressed invalid UTF-8 */
+						ref_deflate((uint8 *) "ok\xc3\x28", 4, &body, 15, 6, false);
+						o.rsv = true;
+						put_frame(&st, WS_OP_TEXT, true, body.d, body.len, &o);
+						code = WS_CLOSE_BAD_DATA;
+						type = WS_EV_MESSAGE;
+						break;
+					case 6:		/* RSV2 */
+						st.len = st.len;	/* keep */
+						{
+							uint8		h[6] = {0x80 | 0x20 | WS_OP_TEXT, 0x80, 0, 0, 0, 0};
+
+							buf_put(&st, h, 6);
+						}
+						break;
+				}
+				if (type == WS_EV_MESSAGE)
+				{
+					/* reader delivers the message, the inflate step fails */
+					exp[nexp].type = WS_EV_ERROR;
+					exp[nexp].code = code;
+				}
+				else
+				{
+					exp[nexp].type = WS_EV_ERROR;
+					exp[nexp].code = code;
+				}
+				nexp++;
+				free(body.d);
+				free(msg);
+				stopped = true;
+				break;
+			}
+
+			if (comp)
+			{
+				ref_deflate(msg, len, &body, 9 + rndn(7), rndn(10), rndn(8) == 0);
+				compressed++;
+			}
+			else
+				buf_put(&body, msg, len);
+			if (body.len > max_message || (!comp && len > max_message))
+			{
+				/* too big already on the wire: the reader stops with 1009 */
+				exp[nexp].type = WS_EV_ERROR;
+				exp[nexp].code = WS_CLOSE_TOO_BIG;
+				nexp++;
+				nfrag = 1;
+				stopped = true;
+			}
+			for (int f = 0; f < nfrag; f++)
+			{
+				size_t		flen = f == nfrag - 1 ? body.len - off : rndn(body.len - off + 1);
+				uint8		op = f == 0 ? (text ? WS_OP_TEXT : WS_OP_BINARY) : WS_OP_CONT;
+				FrameOpt	o = {0};
+
+				o.rsv = comp && f == 0;
+				put_frame(&st, op, f == nfrag - 1, body.d + off, flen, &o);
+				off += flen;
+				if (f < nfrag - 1 && rndn(2) && nexp < 60)
+				{
+					put_frame(&st, WS_OP_PONG, true, (uint8 *) "pp", 2, NULL);
+				}
+			}
+			free(body.d);
+			if (stopped)
+			{
+				free(msg);
+				break;
+			}
+			exp[nexp].type = WS_EV_MESSAGE;
+			if (comp && len > max_message)
+			{
+				/* fits compressed, too big inflated */
+				exp[nexp].type = WS_EV_ERROR;
+				exp[nexp].code = WS_CLOSE_TOO_BIG;
+				nexp++;
+				free(msg);
+				stopped = true;
+				break;
+			}
+			exp[nexp].opcode = text ? WS_OP_TEXT : WS_OP_BINARY;
+			exp[nexp].data = msg;
+			exp[nexp].len = len;
+			nexp++;
+		}
+		s.exp = exp;
+		s.nexp = nexp;
+		s.got = 0;
+		s.max_message = max_message;
+		feed_rsv1_ok = true;
+		(void) feed(&st, max_message, pmd_cb, &s);
+		feed_rsv1_ok = false;
+		if (s.got != s.nexp)
+			FAIL("got %d of %d events", s.got, s.nexp);
+		for (int i = 0; i < nexp; i++)
+			free(exp[i].data);
+		free(st.d);
+	}
+	printf("deflate roundtrip: %ld streams (%ld compressed messages) ok\n", iters, compressed);
+}
+
+/*
+ * ws_pmd_deflate() output must be what zlib (and our inflate) decode to the
+ * input; ws_pmd_inflate() on random and mutated data must stay in bounds.
+ */
+static void
+run_deflate_misc(long iters)
+{
+	long		smaller = 0;
+
+	for (iter = 0; iter < iters; iter++)
+	{
+		size_t		len = 1 + rndn(rndn(4) ? 3000 : 400000);
+		uint8	   *msg = malloc(len);
+		const uint8 *z;
+		size_t		zlen;
+		int			wbits = 9 + rndn(7);
+		size_t		max_out = 1 + rndn(rndn(2) ? 5000 : 500000);
+
+		if (rndn(2))
+			for (size_t i = 0; i < len; i++)
+				msg[i] = (uint8) rnd();
+		else
+			for (size_t i = 0; i < len; i++)
+				msg[i] = (uint8) ("abcab"[i % 5] + (rndn(50) == 0));
+		for (int twice = 0; twice < 1 + (int) rndn(2); twice++)		/* cache hit */
+		{
+			if (ws_pmd_deflate(msg, len, wbits, &z, &zlen))
+			{
+				Buf			back = ref_inflate(z, zlen);
+				char	   *plain;
+				size_t		plen;
+				int			code;
+
+				if (zlen >= len)
+					FAIL("compressed output not smaller");
+				if (back.len != len || memcmp(back.d, msg, len) != 0)
+					FAIL("zlib decodes our output differently");
+				free(back.d);
+				code = ws_pmd_inflate(z, zlen, max_out, &plain, &plen);
+				if (len > max_out ? code != WS_CLOSE_TOO_BIG :
+					(code != 0 || plen != len || memcmp(plain, msg, len) != 0))
+					FAIL("our inflate of our deflate: code %d len %zu/%zu max %zu", code, plen, len, max_out);
+				if (code == 0)
+					pfree(plain);
+				smaller++;
+			}
+		}
+		/* mutated compressed data */
+		{
+			Buf			body = {0};
+			char	   *plain;
+			size_t		plen;
+			int			code;
+
+			ref_deflate(msg, len, &body, 15, rndn(10), rndn(4) == 0);
+			for (int k = 1 + rndn(4); k > 0 && body.len > 0; k--)
+			{
+				size_t		at = rndn(body.len);
+
+				switch (rndn(3))
+				{
+					case 0:
+						body.d[at] ^= (uint8) (1 << rndn(8));
+						break;
+					case 1:
+						body.d[at] = (uint8) rnd();
+						break;
+					case 2:
+						body.len = at;
+						break;
+				}
+			}
+			code = ws_pmd_inflate(body.d, body.len, max_out, &plain, &plen);
+			if (code == 0)
+			{
+				if (plen > max_out)
+					FAIL("inflated %zu above %zu", plen, max_out);
+				pfree(plain);
+			}
+			else if (code != WS_CLOSE_TOO_BIG && code != WS_CLOSE_BAD_DATA)
+				FAIL("unexpected inflate result %d", code);
+			free(body.d);
+		}
+		free(msg);
+	}
+	printf("deflate misc: %ld inputs ok (%ld compressed)\n", iters, smaller);
+}
+
+#endif							/* HAVE_LIBZ */
+
+/* Sec-WebSocket-Extensions parsing and offer selection */
+static void
+run_negotiate(long iters)
+{
+	static const char *pieces[] = {
+		"permessage-deflate", "PerMessage-Deflate", "x-webkit-deflate-frame", "foo",
+		"server_no_context_takeover", "client_no_context_takeover",
+		"server_max_window_bits", "client_max_window_bits", "=", "=8", "=9", "=10",
+		"=15", "=16", "=07", "=\"12\"", "=\"1\\2\"", "=\"", ";", ";", ";", ",", ",",
+		" ", "\t", "\"", "=x", "=", "\\", "\x01", "\xc3\xa9",
+	};
+	long		accepted = 0;
+	int			wb;
+	char	   *r;
+
+	/* known answers */
+	r = ws_pmd_negotiate_value("permessage-deflate; client_max_window_bits", &wb);
+	if (ws_pmd_compiled() &&
+		(r == NULL || strcmp(r, "permessage-deflate; server_no_context_takeover; client_no_context_takeover") != 0 || wb != 15))
+		FAIL("basic offer: %s", r ? r : "(null)");
+	if (r)
+		pfree(r);
+	r = ws_pmd_negotiate_value("permessage-deflate; server_max_window_bits=8, permessage-deflate; server_max_window_bits=\"11\"", &wb);
+	if (ws_pmd_compiled() && (r == NULL || strstr(r, "server_max_window_bits=11") == NULL || wb != 11))
+		FAIL("window offer: %s", r ? r : "(null)");
+	if (r)
+		pfree(r);
+	r = ws_pmd_negotiate_value("permessage-deflate; server_no_context_takeover=1", &wb);
+	if (r)
+		FAIL("value on a flag parameter accepted");
+	r = ws_pmd_negotiate_value("permessage-deflate; client_max_window_bits; client_max_window_bits", &wb);
+	if (r)
+		FAIL("duplicate parameter accepted");
+
+	for (iter = 0; iter < iters; iter++)
+	{
+		Buf			h = {0};
+		int			n = rndn(12);
+		char	   *v;
+
+		for (int i = 0; i < n; i++)
+		{
+			const char *p = pieces[rndn(lengthof(pieces))];
+
+			buf_put(&h, p, strlen(p));
+		}
+		if (rndn(4) == 0)
+			for (int i = rndn(80); i > 0; i--)
+			{
+				char		c = (char) (1 + rndn(255));
+
+				buf_put(&h, &c, 1);
+			}
+		buf_put(&h, "", 1);
+		v = malloc(h.len);
+		memcpy(v, h.d, h.len);
+		r = ws_pmd_negotiate_value(v, &wb);
+		if (r)
+		{
+			static const char pfx[] = "permessage-deflate; server_no_context_takeover; client_no_context_takeover";
+
+			if (strncmp(r, pfx, sizeof(pfx) - 1) != 0 ||
+				wb < 9 || wb > 15)
+				FAIL("bad negotiation result \"%s\" (%d) for \"%s\"", r, wb, v);
+			accepted++;
+			pfree(r);
+		}
+		/* the same as a raw header block, possibly split over two lines */
+		{
+			Buf			raw = {0};
+			size_t		cut = rndn(h.len);
+
+			buf_put(&raw, "GET / HTTP/1.1\r\nSec-WebSocket-Extensions: ", 42);
+			buf_put(&raw, h.d, cut);
+			if (rndn(2))
+				buf_put(&raw, "\r\nsec-websocket-extensions:", 27);
+			buf_put(&raw, h.d + cut, h.len - 1 - cut);
+			buf_put(&raw, "\r\n\r\n", 4);
+			r = ws_pmd_negotiate((char *) raw.d, (int) (rndn(4) ? raw.len : rndn(raw.len + 1)), &wb);
+			if (r)
+				pfree(r);
+			free(raw.d);
+		}
+		free(v);
+		free(h.d);
+	}
+	if (live != 0)
+		FAIL("%ld allocations leaked", live);
+	printf("negotiate: %ld headers ok (%ld accepted)\n", iters, accepted);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -821,7 +1379,7 @@ main(int argc, char **argv)
 
 	if (argc < 3)
 	{
-		fprintf(stderr, "usage: %s roundtrip|mutate|utf8|misc <iterations> [seed]\n", argv[0]);
+		fprintf(stderr, "usage: %s roundtrip|mutate|utf8|misc|deflate|deflatemisc|negotiate <iterations> [seed]\n", argv[0]);
 		return 2;
 	}
 	n = atol(argv[2]);
@@ -834,6 +1392,14 @@ main(int argc, char **argv)
 		run_utf8(n);
 	else if (strcmp(argv[1], "misc") == 0)
 		run_misc(n);
+	else if (strcmp(argv[1], "negotiate") == 0)
+		run_negotiate(n);
+#ifdef HAVE_LIBZ
+	else if (strcmp(argv[1], "deflate") == 0)
+		run_deflate_roundtrip(n);
+	else if (strcmp(argv[1], "deflatemisc") == 0)
+		run_deflate_misc(n);
+#endif
 	else
 		return 2;
 	return 0;

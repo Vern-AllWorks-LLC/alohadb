@@ -11,8 +11,13 @@
  *	  sent them).  The hand-over is a byte ring in a named DSM segment
  *	  (dsm_registry), protected by an LWLock; the writer sets the worker's
  *	  latch, so delivery needs no polling and no wal_level = logical.  When
- *	  the ring is full (worker stopped or far behind) messages are dropped
- *	  and counted; nothing is stored durably.
+ *	  the ring is full (worker stopped or far behind) live delivery is
+ *	  dropped and counted.
+ *
+ *	  Each message is also inserted into realtime.messages (in the calling
+ *	  transaction; the function is SECURITY DEFINER), where private channels
+ *	  find it for broadcast replay; the stored row's id is the meta.id of
+ *	  the live broadcast too.
  *
  * Copyright (c) 2026, AlohaDB
  *
@@ -24,6 +29,8 @@
 #include "postgres.h"
 
 #include "access/xact.h"
+#include "catalog/pg_type.h"
+#include "executor/spi.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "storage/dsm_registry.h"
@@ -56,8 +63,10 @@ typedef struct RtRing
 } RtRing;
 
 /* record: uint32 length of the rest, uint8 private, uint16 topic len,
- * uint16 event len, topic, event, payload (JSON text) */
-#define RT_REC_HDR	(4 + 1 + 2 + 2)
+ * uint16 event len, message id (UUID text, 36 bytes), topic, event,
+ * payload (JSON text) */
+#define RT_ID_LEN	36
+#define RT_REC_HDR	(4 + 1 + 2 + 2 + RT_ID_LEN)
 
 static RtRing *rt_ring = NULL;
 
@@ -207,7 +216,7 @@ rt_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 Datum
 pg_restapi_realtime_send(PG_FUNCTION_ARGS)
 {
-	Jsonb	   *payload;
+	Jsonb	   *payload = NULL;
 	char	   *ptext;
 	char	   *event;
 	char	   *topic;
@@ -219,6 +228,7 @@ pg_restapi_realtime_send(PG_FUNCTION_ARGS)
 	RtPending  *p;
 	MemoryContext old;
 	char	   *rec;
+	char		id[RT_ID_LEN + 1];
 
 	if (PG_ARGISNULL(1) || PG_ARGISNULL(2))
 		ereport(ERROR,
@@ -249,6 +259,32 @@ pg_restapi_realtime_send(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("realtime.send(): message too large (at most %d bytes)", RT_SEND_MAX)));
 
+	/* store it for replay (as the function owner: SECURITY DEFINER) */
+	rt_make_uuid(id);
+	{
+		Oid			types[5] = {UUIDOID, TEXTOID, TEXTOID, JSONBOID, BOOLOID};
+		Datum		vals[5];
+		char		nulls[5] = {' ', ' ', ' ', ' ', ' '};
+
+		vals[0] = DirectFunctionCall1(uuid_in, CStringGetDatum(id));
+		vals[1] = PointerGetDatum(PG_GETARG_TEXT_PP(2));
+		vals[2] = PointerGetDatum(PG_GETARG_TEXT_PP(1));
+		if (PG_ARGISNULL(0))
+		{
+			vals[3] = (Datum) 0;
+			nulls[3] = 'n';
+		}
+		else
+			vals[3] = PointerGetDatum(payload);
+		vals[4] = BoolGetDatum(is_private);
+		SPI_connect();
+		if (SPI_execute_with_args("INSERT INTO realtime.messages (id, topic, extension, event, payload, private) "
+								  "VALUES ($1, $2, 'broadcast', $3, $4, $5)",
+								  5, types, vals, nulls, false, 0) != SPI_OK_INSERT)
+			elog(ERROR, "could not store the message in realtime.messages");
+		SPI_finish();
+	}
+
 	(void) rt_ring_attach();
 	if (!rt_callbacks_registered)
 	{
@@ -269,6 +305,7 @@ pg_restapi_realtime_send(PG_FUNCTION_ARGS)
 		rec[4] = is_private ? 1 : 0;
 		memcpy(rec + 5, &t16, 2);
 		memcpy(rec + 7, &e16, 2);
+		memcpy(rec + 9, id, RT_ID_LEN);
 		memcpy(rec + RT_REC_HDR, topic, tlen);
 		memcpy(rec + RT_REC_HDR + tlen, event, elen);
 		memcpy(rec + RT_REC_HDR + tlen + elen, ptext, plen);
@@ -345,6 +382,7 @@ rt_send_worker_drain(void)
 		char	   *topic,
 				   *event,
 				   *payload;
+		char		id[RT_ID_LEN + 1];
 		size_t		plen;
 
 		memcpy(&rest, buf + off, 4);
@@ -359,7 +397,9 @@ rt_send_worker_drain(void)
 		topic = pnstrdup(buf + off + RT_REC_HDR, tl);
 		event = pnstrdup(buf + off + RT_REC_HDR + tl, el);
 		payload = pnstrdup(buf + off + RT_REC_HDR + tl + el, plen);
-		rt_deliver_server_broadcast(topic, is_private, event, payload);
+		memcpy(id, buf + off + 9, RT_ID_LEN);
+		id[RT_ID_LEN] = '\0';
+		rt_deliver_server_broadcast(topic, is_private, event, payload, id);
 		pfree(topic);
 		pfree(event);
 		pfree(payload);

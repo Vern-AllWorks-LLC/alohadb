@@ -22,9 +22,11 @@ pg_restapi_sources = files(
 pg_restapi_sources += files(
   'restapi_ws.c',
   'restapi_ws_frame.c',
+  'restapi_ws_deflate.c',
   'restapi_realtime.c',
   'restapi_realtime_cdc.c',
   'restapi_realtime_send.c',
+  'restapi_realtime_replay.c',
 )
 
 if host_system == 'windows'
@@ -33,7 +35,8 @@ if host_system == 'windows'
     '--FILEDESC', 'pg_restapi - auto-generated REST API with HTTP background worker',])
 endif
 
-# zlib (optional) lets the OTLP receiver accept gzip-compressed bodies
+# zlib (optional) lets the OTLP receiver accept gzip-compressed bodies and
+# realtime WebSockets use permessage-deflate
 pg_restapi_deps = []
 if zlib.found()
   pg_restapi_deps += zlib
