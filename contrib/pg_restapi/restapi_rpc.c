@@ -91,8 +91,8 @@ http_status_for_sqlstate(int sqlerrcode)
 	return 500;
 }
 
-static RestApiResponse *
-error_from_edata(ErrorData *edata)
+RestApiResponse *
+restapi_error_from_edata(ErrorData *edata)
 {
 	StringInfoData buf;
 	RestApiResponse *resp = palloc0(sizeof(RestApiResponse));
@@ -647,7 +647,7 @@ restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt)
 
 	if (edata)
 	{
-		resp = error_from_edata(edata);
+		resp = restapi_error_from_edata(edata);
 		if (resp->status_code >= 500)
 			ereport(LOG,
 					(errmsg("pg_restapi: RPC %s failed: %s", fname ? fname : "list",

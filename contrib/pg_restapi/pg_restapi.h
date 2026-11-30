@@ -68,6 +68,7 @@ typedef struct RestApiRequest
 {
 	char		method[8];			/* GET, POST, PUT, DELETE */
 	char		path[256];			/* e.g., /api/users/42 */
+	char	   *query;				/* query string after '?', palloc'd, or NULL */
 	char	   *body;				/* request body, palloc'd and NUL-terminated
 									 * (binary bodies may contain NULs) */
 	int			body_len;			/* length of body */
@@ -130,6 +131,7 @@ extern char *restapi_api_token;
 extern char *restapi_allowed_roles;
 extern char *restapi_rpc_schemas;
 extern char *restapi_jwt_secret;
+extern char *restapi_functions_schema;
 extern char *restapi_jwt_aud;
 extern char *restapi_jwt_roles;
 extern int	restapi_jwt_leeway;
@@ -220,6 +222,10 @@ extern RestApiResponse *restapi_handle_otlp(RestApiRequest *req,
 
 extern RestApiResponse *restapi_authenticate(RestApiRequest *req, const char *what);
 extern void restapi_set_request_claims(const char *claims);
+extern RestApiResponse *restapi_error_from_edata(ErrorData *edata);
+
+/* HTTP-triggered functions, /functions/v1/<name> (restapi_functions.c) */
+extern RestApiResponse *restapi_handle_functions(RestApiRequest *req, MemoryContext resp_cxt);
 
 /* JSON Web Tokens (restapi_jwt.c) */
 extern bool restapi_jwt_verify(const char *token, char **role, char **claims, const char **err);

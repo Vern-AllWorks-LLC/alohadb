@@ -67,6 +67,7 @@ char	   *restapi_api_token = NULL;
 char	   *restapi_allowed_roles = NULL;
 char	   *restapi_rpc_schemas = NULL;
 char	   *restapi_jwt_secret = NULL;
+char	   *restapi_functions_schema = NULL;
 char	   *restapi_jwt_aud = NULL;
 char	   *restapi_jwt_roles = NULL;
 int			restapi_jwt_leeway = 30;
@@ -185,6 +186,15 @@ _PG_init(void)
 							   "",
 							   PGC_SUSET,	/* superusers may also SET it (pg_restapi_rpc tests) */
 							   GUC_LIST_INPUT,
+							   NULL, NULL, NULL);
+
+	DefineCustomStringVariable("pg_restapi.functions_schema",
+							   "Schema of the functions served at /functions/v1/<name>; empty disables them.",
+							   "Each function takes (request jsonb); see the README.",
+							   &restapi_functions_schema,
+							   "",
+							   PGC_SUSET,
+							   0,
 							   NULL, NULL, NULL);
 
 	DefineCustomStringVariable("pg_restapi.jwt_secret",

@@ -182,6 +182,43 @@ q "ALTER SYSTEM RESET pg_restapi.jwt_secret" >/dev/null
 q "SELECT pg_reload_conf()" >/dev/null
 q "DROP TABLE public.jwt_notes CASCADE; DROP FUNCTION public.jwt_whoami(), public.jwt_add_note(text)" >/dev/null 2>&1
 
+# ---- HTTP-triggered functions (/functions/v1/<name>)
+q "ALTER SYSTEM SET pg_restapi.functions_schema = 'functions'" >/dev/null
+q "ALTER SYSTEM SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'" >/dev/null
+q "SELECT pg_reload_conf()" >/dev/null
+sleep 1
+q "DROP SCHEMA IF EXISTS functions CASCADE; CREATE SCHEMA functions; GRANT USAGE ON SCHEMA functions TO authenticated, anon;
+   CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
+     AS \$f\$SELECT jsonb_build_object('hello', COALESCE(request->'body'->>'name', 'world'),
+                                       'method', request->>'method', 'path', request->>'path',
+                                       'query', request->'query', 'sub', request->'claims'->>'sub', 'role', request->>'role')\$f\$;
+   CREATE FUNCTION functions.echo_text(request jsonb) RETURNS text LANGUAGE sql AS \$f\$SELECT 'got ' || (request->>'body')\$f\$;
+   CREATE FUNCTION functions.teapot(request jsonb) RETURNS pg_restapi_http_response LANGUAGE sql
+     AS \$f\$SELECT ROW(418, '{\"Content-Type\": \"application/xml\"}'::jsonb, '<tea/>')::pg_restapi_http_response\$f\$;
+   CREATE FUNCTION functions.boom(request jsonb) RETURNS jsonb LANGUAGE plpgsql
+     AS \$f\$BEGIN RAISE EXCEPTION 'bad input' USING HINT = 'send a name'; END\$f\$;
+   CREATE FUNCTION functions.nothing(request jsonb) RETURNS void LANGUAGE sql AS 'SELECT';
+   CREATE FUNCTION functions.secret(request jsonb) RETURNS text LANGUAGE sql AS \$f\$SELECT 'classified'\$f\$;
+   REVOKE EXECUTE ON FUNCTION functions.secret(jsonb) FROM PUBLIC" >/dev/null
+TU=$(q "SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'; SELECT pg_restapi_jwt_sign('{\"role\": \"authenticated\", \"sub\": \"fn-user\", \"exp\": 4102444800}')" | tail -1)
+fn() { curl -s -o "$tmp/out" -w '%{http_code} %{content_type}' --max-time 30 -H "Authorization: Bearer $TU" "$@"; }
+check "fn: json in/out" "200 application/json" "$(fn -H 'Content-Type: application/json' --data-binary '{"name": "Ada"}' "$BASE/functions/v1/hello/sub/path?x=1&y=two+words")"
+check "fn: request object" "Ada POST /sub/path two words fn-user authenticated" "$(js "' '.join([d['hello'], d['method'], d['path'], d['query']['y'], d['sub'], d['role']])")"
+check "fn: dashes map to underscores" 200 "$(fn --data-binary 'hi' "$BASE/functions/v1/echo-text" | cut -d' ' -f1)"
+check "fn: text result" "got hi" "$(cat "$tmp/out")"
+check "fn: custom status + content type" "418 application/xml" "$(fn "$BASE/functions/v1/teapot")"
+check "fn: raised error" 400 "$(fn "$BASE/functions/v1/boom" | cut -d' ' -f1)"
+check "fn: error hint" "send a name" "$(js "d['hint']")"
+check "fn: void -> 204" 204 "$(fn -X POST "$BASE/functions/v1/nothing" | cut -d' ' -f1)"
+check "fn: no EXECUTE -> 404" 404 "$(fn "$BASE/functions/v1/secret" | cut -d' ' -f1)"
+check "fn: unknown function" 404 "$(fn "$BASE/functions/v1/nope" | cut -d' ' -f1)"
+check "fn: bad name" 400 "$(fn "$BASE/functions/v1/a%2e%2e" | cut -d' ' -f1)"
+check "fn: needs credentials" 403 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/functions/v1/hello")"
+q "ALTER SYSTEM RESET pg_restapi.functions_schema" >/dev/null
+q "ALTER SYSTEM RESET pg_restapi.jwt_secret" >/dev/null
+q "SELECT pg_reload_conf()" >/dev/null
+q "DROP SCHEMA functions CASCADE" >/dev/null 2>&1
+
 # ---- cleanup
 q "DROP TABLE public.rpc_items, rpc_people, rpc_knows CASCADE; SELECT graph_drop('rpcg');
    DELETE FROM pg_restapi_api_keys WHERE name LIKE 'rpctest%';

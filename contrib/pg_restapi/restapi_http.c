@@ -429,6 +429,17 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 	memcpy(req->path, path_start, path_len);
 	req->path[path_len] = '\0';
 
+	/* Query string (after '?', up to the next space), or NULL */
+	req->query = NULL;
+	if (p < line_end && *p == '?')
+	{
+		const char *qs = ++p;
+
+		while (p < line_end && *p != ' ')
+			p++;
+		req->query = pnstrdup(qs, p - qs);
+	}
+
 	/* Framing (same rules as restapi_request_complete) */
 	{
 		HttpFraming f;
@@ -948,6 +959,8 @@ restapi_process_conn(RestApiConn *conn)
 	}
 	else if (strcmp(req.path, RESTAPI_OTLP_TRACES_PATH) == 0)
 		resp = restapi_handle_otlp(&req, work_cxt);
+	else if (strncmp(req.path, "/functions/v1/", 14) == 0)
+		resp = restapi_handle_functions(&req, work_cxt);
 	else if (strcmp(req.path, RESTAPI_RPC_PATH) == 0 ||
 			 strncmp(req.path, RESTAPI_RPC_PATH "/", strlen(RESTAPI_RPC_PATH) + 1) == 0)
 		resp = restapi_handle_rpc(&req, work_cxt);

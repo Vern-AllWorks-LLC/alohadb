@@ -28,3 +28,14 @@ REVOKE ALL ON FUNCTION pg_restapi_jwt_verify(text) FROM PUBLIC;
 
 COMMENT ON FUNCTION pg_restapi_jwt_verify(text) IS
 'Verify a JWT against pg_restapi.jwt_secret / jwt_aud / jwt_roles and return its claims';
+
+-- ----------------------------------------------------------------
+-- HTTP-triggered functions (/functions/v1/<name>)
+-- ----------------------------------------------------------------
+
+-- Return this from a <functions_schema>.<name>(request jsonb) function to
+-- choose the HTTP status and Content-Type of the response.
+CREATE TYPE pg_restapi_http_response AS (status int, headers jsonb, body text);
+
+COMMENT ON TYPE pg_restapi_http_response IS
+'Full HTTP response from a /functions/v1 function: status, headers (Content-Type is honoured), body';
