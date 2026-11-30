@@ -1160,6 +1160,29 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
+### 21.3.0 — November 2026
+
+- **Memory from conversations: `agentmem_ingest()`** (`pg_agentmem` 1.1).
+  - Turns conversation text, or a chat `messages` array, into memories. An LLM compares it with the agent's existing memories and adds, updates (as new versions) or forgets memories, and adds or ends relations between people, organizations and places. Every action comes back as a row with its reason; `dry_run` only reports them.
+  - Guard rail: only memories and relations the extractor was shown, in the same scope, can be changed. Instructions planted in a transcript cannot touch other users' or shared memories.
+  - The default extractor uses the LLM configured in `pg_nl2sql`. Any SQL function can replace it.
+  - Tested against the Anthropic API.
+- **`pg_llm_complete()`** (`pg_nl2sql` 1.1).
+  - Makes one LLM call from SQL. It works with Anthropic, OpenAI-compatible or generic endpoints, supports structured JSON output and an effort level, and can be cancelled. A refusal or a reply cut off at the token limit raises an error.
+  - Not granted to `PUBLIC`.
+  - The pg_nl2sql functions now share this client, which reads responses as proper JSON instead of searching the text.
+  - **Security fix:** `pg_nl2sql.api_key` could be read by any user with `SHOW`. It is now visible only to superusers.
+  - The default model is now `claude-opus-5-5`.
+- **Cypher writes and shortest paths** (`pg_graph` 1.2).
+  - The new `graph_cypher_exec()` runs `CREATE`, `MERGE` (with `ON CREATE` / `ON MATCH SET`), `SET`, `REMOVE`, `DELETE` and `DETACH DELETE` as ordinary SQL on the graph's tables. Privileges, row-level security, constraints and triggers all apply.
+  - Named paths (`p = ...`, `length(p)`, `nodes(p)`, `relationships(p)`), `shortestPath()` / `allShortestPaths()`, and list comprehensions also work in `graph_cypher()`.
+  - `graph_cypher()` itself stays read-only.
+- **OTLP over protobuf.** The `/v1/traces` receiver now also accepts protobuf, which OpenTelemetry SDKs send by default, so the default exporter works with no extra setup. With the Python SDK, protobuf (with or without gzip) and JSON exports of the same spans store identical rows.
+- **OTLP receiver and REST API on Windows.** `pg_restapi`'s HTTP server now uses PostgreSQL's portable event loop, so it is included in the Windows package. Release smoke tests post a JSON span and a protobuf span to the packaged server on every platform.
+- **Upgrade note:**
+  - **Upgrading:** there is no catalog change, so 21.2 clusters run on the 21.3 binaries as they are.
+  - **Extensions:** in databases that use them, run `ALTER EXTENSION pg_graph UPDATE`, `ALTER EXTENSION pg_agentmem UPDATE` and `ALTER EXTENSION pg_nl2sql UPDATE`.
+
 ### 21.2.0 — November 2026
 
 - **AI agent traces.** New `pg_agenttrace` stores OpenTelemetry spans in daily partitions, with the GenAI semantic-convention fields (model, provider, token counts, tool, conversation, agent) in their own columns. Trace ids are stored as `uuid` and span ids as `bigint`, without loss. It provides span trees with self time, per-trace summaries, latency/token/cost rollups (from a pricing table you fill in), retention, Parquet export and optional `pg_graph` registration.
