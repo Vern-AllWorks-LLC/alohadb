@@ -28,7 +28,12 @@
  * ---------------------------------------------------------------- */
 
 #define RESTAPI_DEFAULT_PORT		8432
+#ifdef WIN32
+/* WaitForMultipleObjects() waits on at most 64 handles, a few are taken */
+#define RESTAPI_MAX_CONNECTIONS		56
+#else
 #define RESTAPI_MAX_CONNECTIONS		64
+#endif
 #define RESTAPI_PATH_PREFIX			"/api/"
 #define RESTAPI_PATH_PREFIX_LEN		5
 #define RESTAPI_MAX_HEADER_SIZE		(64 * 1024)		/* request line + headers */
@@ -80,8 +85,9 @@ typedef struct RestApiRequest
 typedef struct RestApiResponse
 {
 	int			status_code;		/* HTTP status: 200, 201, 404, etc. */
-	char	   *body;				/* JSON response body, palloc'd */
+	char	   *body;				/* response body, palloc'd */
 	int			body_len;			/* length of body */
+	const char *content_type;		/* static string; NULL = application/json */
 } RestApiResponse;
 
 /* ----------------------------------------------------------------
@@ -90,7 +96,7 @@ typedef struct RestApiResponse
 
 typedef struct RestApiConn
 {
-	int				fd;				/* socket file descriptor */
+	pgsocket		fd;				/* socket, or PGINVALID_SOCKET */
 	RestApiConnState state;			/* current connection state */
 	char		   *read_buf;		/* incoming data buffer */
 	int				read_len;		/* bytes in read_buf */
@@ -160,6 +166,11 @@ extern RestApiResponse *restapi_handle_request(RestApiRequest *req);
 /* ----------------------------------------------------------------
  * OTLP/HTTP receiver (restapi_otlp.c)
  * ---------------------------------------------------------------- */
+
+/* restapi_otlp_pb.c */
+extern char *otlp_pb_traces_to_json(const char *buf, int len, size_t max_out,
+									int *out_len, const char **errmsg);
+extern char *otlp_pb_status(int grpc_code, const char *message, int *out_len);
 
 extern RestApiResponse *restapi_otlp_error(int status_code, int grpc_code,
 										   const char *message);

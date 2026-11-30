@@ -78,10 +78,7 @@ subdir('pg_realtime')
 if host_system != 'windows'
   subdir('pg_remote_config')
 endif
-# POSIX-only (sockets / shell commands); not built on Windows
-if host_system != 'windows'
-  subdir('pg_restapi')
-endif
+subdir('pg_restapi')
 subdir('pg_scale')
 subdir('pg_schema_change')
 subdir('pg_ftsearch')

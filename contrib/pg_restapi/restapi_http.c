@@ -23,20 +23,27 @@
 
 #include "postgres.h"
 
-/* POSIX networking */
+/*
+ * Networking.  On Windows these headers are PostgreSQL's winsock wrappers
+ * (src/include/port/win32), and socket()/accept()/recv()/send() map to the
+ * pgwin32_* emulation; the event loop uses WaitEventSet on all platforms.
+ */
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <poll.h>
-#include <fcntl.h>
-#include <unistd.h>
 #include <errno.h>
+
+#ifndef SHUT_WR
+#define SHUT_WR SD_SEND			/* Windows */
+#endif
 
 /* Background worker essentials */
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
 #include "storage/latch.h"
+#include "storage/waiteventset.h"
+#include "utils/wait_event.h"
 
 /* SPI and transaction management */
 #include "access/xact.h"
@@ -55,13 +62,12 @@
  * Forward declarations
  * ---------------------------------------------------------------- */
 
-static void restapi_conn_init(RestApiConn *conn, int fd);
+static void restapi_conn_init(RestApiConn *conn, pgsocket fd);
 static void restapi_conn_close(RestApiConn *conn);
 static bool restapi_conn_read(RestApiConn *conn);
 static bool restapi_conn_write(RestApiConn *conn);
 static bool restapi_request_complete(RestApiConn *conn);
 static void restapi_process_conn(RestApiConn *conn);
-static int	set_nonblocking(int fd);
 static const char *http_status_reason(int status);
 static int	find_header_end(const char *buf, int len);
 static int	chunked_scan(const char *p, int len, char *out, int *out_len);
@@ -505,13 +511,15 @@ http_format_response(RestApiResponse *resp, int *out_len)
 	initStringInfo(&buf);
 	appendStringInfo(&buf,
 					 "HTTP/1.1 %d %s\r\n"
-					 "Content-Type: application/json\r\n"
+					 "Content-Type: %s\r\n"
 					 "Content-Length: %d\r\n"
 					 "Connection: close\r\n"
 					 "Access-Control-Allow-Origin: *\r\n"
 					 "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
 					 "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-PG-Role\r\n",
-					 resp->status_code, reason, body_len);
+					 resp->status_code, reason,
+					 resp->content_type ? resp->content_type : "application/json",
+					 body_len);
 	if (resp->status_code == 401)
 		appendStringInfoString(&buf, "WWW-Authenticate: Bearer\r\n");
 	appendStringInfoString(&buf, "\r\n");
@@ -528,7 +536,7 @@ http_format_response(RestApiResponse *resp, int *out_len)
  * ---------------------------------------------------------------- */
 
 static void
-restapi_conn_init(RestApiConn *conn, int fd)
+restapi_conn_init(RestApiConn *conn, pgsocket fd)
 {
 	conn->fd = fd;
 	conn->state = RESTAPI_CONN_READING;
@@ -547,7 +555,7 @@ restapi_conn_init(RestApiConn *conn, int fd)
 static void
 restapi_conn_close(RestApiConn *conn)
 {
-	if (conn->fd >= 0)
+	if (conn->fd != PGINVALID_SOCKET)
 	{
 		/*
 		 * After an early error the client may still be sending; drain what
@@ -560,11 +568,11 @@ restapi_conn_close(RestApiConn *conn)
 			int			rounds = 0;
 
 			shutdown(conn->fd, SHUT_WR);
-			while (rounds++ < 1024 && read(conn->fd, sink, sizeof(sink)) > 0)
+			while (rounds++ < 1024 && recv(conn->fd, sink, sizeof(sink), 0) > 0)
 				;
 		}
-		close(conn->fd);
-		conn->fd = -1;
+		closesocket(conn->fd);
+		conn->fd = PGINVALID_SOCKET;
 	}
 	conn->state = RESTAPI_CONN_DONE;
 	if (conn->read_buf)
@@ -606,8 +614,8 @@ restapi_conn_read(RestApiConn *conn)
 		conn->read_cap = (int) newcap;
 	}
 
-	n = read(conn->fd, conn->read_buf + conn->read_len,
-			 conn->read_cap - conn->read_len - 1);
+	n = recv(conn->fd, conn->read_buf + conn->read_len,
+			 conn->read_cap - conn->read_len - 1, 0);
 
 	if (n > 0)
 	{
@@ -645,7 +653,7 @@ restapi_conn_write(RestApiConn *conn)
 		return false;
 	}
 
-	n = write(conn->fd, conn->write_buf + conn->write_pos, remaining);
+	n = send(conn->fd, conn->write_buf + conn->write_pos, remaining, 0);
 
 	if (n > 0)
 	{
@@ -727,7 +735,7 @@ restapi_request_complete(RestApiConn *conn)
 			 * Tiny write on an idle socket; if it fails the client just
 			 * falls back to its own expect timeout.
 			 */
-			if (write(conn->fd, cont, sizeof(cont) - 1) < 0)
+			if (send(conn->fd, cont, sizeof(cont) - 1, 0) < 0)
 				elog(DEBUG1, "pg_restapi: could not send 100 Continue: %m");
 		}
 	}
@@ -775,6 +783,7 @@ copy_response(const RestApiResponse *src, MemoryContext cxt)
 	RestApiResponse *dst = MemoryContextAllocZero(cxt, sizeof(RestApiResponse));
 
 	dst->status_code = src->status_code;
+	dst->content_type = src->content_type;	/* static string */
 	if (src->body && src->body_len > 0)
 	{
 		dst->body = MemoryContextAlloc(cxt, src->body_len + 1);
@@ -1002,42 +1011,37 @@ restapi_process_conn(RestApiConn *conn)
 	MemoryContextDelete(work_cxt);
 }
 
-/*
- * Set a file descriptor to non-blocking mode.
- */
-static int
-set_nonblocking(int fd)
-{
-	int		flags;
-
-	flags = fcntl(fd, F_GETFL, 0);
-	if (flags < 0)
-		return -1;
-	return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
 /* ----------------------------------------------------------------
  * pg_restapi_worker_main
  *
  * Background worker entry point.  Creates a TCP listening socket
- * and runs an event loop using poll() to accept connections, read
- * HTTP requests, dispatch to the handler, and send responses.
+ * and runs an event loop (WaitEventSet: epoll/kqueue/poll, or
+ * WSAEventSelect on Windows) to accept connections, read HTTP requests,
+ * dispatch to the handler, and send responses.  The loop also wakes on
+ * the process latch, so SIGTERM and SIGHUP are handled promptly.
  * ---------------------------------------------------------------- */
 void
 pg_restapi_worker_main(Datum main_arg)
 {
-	int					listen_fd = -1;
+	pgsocket			listen_fd = PGINVALID_SOCKET;
 	struct sockaddr_in	addr;
 	int					opt_val = 1;
 	RestApiConn			conns[RESTAPI_MAX_CONNECTIONS];
-	struct pollfd		pollfds[RESTAPI_MAX_CONNECTIONS + 1];
-	int					pollslot[RESTAPI_MAX_CONNECTIONS + 1];
+	WaitEvent			events[RESTAPI_MAX_CONNECTIONS + 3];
 	int					i;
 
 	/* Establish signal handlers */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
+
+#ifdef WIN32
+	/*
+	 * Make the pgwin32 recv()/send() emulation return EWOULDBLOCK instead of
+	 * waiting; this process only ever does non-blocking socket I/O.
+	 */
+	pgwin32_noblock = 1;
+#endif
 
 	/* Connect to the configured database */
 	BackgroundWorkerInitializeConnection(
@@ -1052,7 +1056,7 @@ pg_restapi_worker_main(Datum main_arg)
 	/* Initialize connection slots */
 	for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
 	{
-		conns[i].fd = -1;
+		conns[i].fd = PGINVALID_SOCKET;
 		conns[i].state = RESTAPI_CONN_DONE;
 		conns[i].read_buf = NULL;
 		conns[i].write_buf = NULL;
@@ -1063,18 +1067,28 @@ pg_restapi_worker_main(Datum main_arg)
 	 * Create TCP listening socket.
 	 */
 	listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (listen_fd < 0)
+	if (listen_fd == PGINVALID_SOCKET)
 		ereport(FATAL,
 				(errmsg("pg_restapi: could not create socket: %m")));
 
+#ifndef WIN32
+
+	/*
+	 * SO_REUSEADDR lets a restarted worker rebind while old connections are
+	 * in TIME_WAIT.  On Windows it would let another process steal the port
+	 * (the postmaster skips it there too).
+	 */
 	if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR,
-				   &opt_val, sizeof(opt_val)) < 0)
+				   (char *) &opt_val, sizeof(opt_val)) < 0)
 		ereport(FATAL,
 				(errmsg("pg_restapi: setsockopt SO_REUSEADDR failed: %m")));
+#else
+	(void) opt_val;
+#endif
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
-	addr.sin_port = htons((uint16_t) restapi_port);
+	addr.sin_port = htons((uint16) restapi_port);
 	if (restapi_listen_address == NULL || restapi_listen_address[0] == '\0' ||
 		strcmp(restapi_listen_address, "*") == 0)
 		addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -1096,7 +1110,7 @@ pg_restapi_worker_main(Datum main_arg)
 		ereport(FATAL,
 				(errmsg("pg_restapi: listen() failed: %m")));
 
-	if (set_nonblocking(listen_fd) < 0)
+	if (!pg_set_noblock(listen_fd))
 		ereport(FATAL,
 				(errmsg("pg_restapi: could not set non-blocking: %m")));
 
@@ -1108,9 +1122,9 @@ pg_restapi_worker_main(Datum main_arg)
 	 */
 	for (;;)
 	{
-		int		nfds;
-		int		poll_result;
-		int		slot;
+		WaitEventSet *wes;
+		int			nevents;
+		bool		accept_ready = false;
 
 		CHECK_FOR_INTERRUPTS();
 
@@ -1126,59 +1140,58 @@ pg_restapi_worker_main(Datum main_arg)
 		}
 
 		/*
-		 * Build poll descriptor array.  Slot 0 is always the listen socket;
-		 * pollslot[] maps every other entry back to its connection.
+		 * Build the wait set: latch, postmaster death, the listen socket,
+		 * then each open connection (user_data points at its slot).  The
+		 * set is rebuilt every round because the interest of each socket
+		 * changes with its state.
 		 */
-		memset(pollfds, 0, sizeof(pollfds));
-		pollfds[0].fd = listen_fd;
-		pollfds[0].events = POLLIN;
-		pollslot[0] = -1;
-		nfds = 1;
-
+		wes = CreateWaitEventSet(NULL, RESTAPI_MAX_CONNECTIONS + 3);
+		AddWaitEventToSet(wes, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
+		AddWaitEventToSet(wes, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
+		AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, listen_fd, NULL, NULL);
 		for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
 		{
-			if (conns[i].fd < 0)
+			uint32		ev;
+
+			if (conns[i].fd == PGINVALID_SOCKET)
 				continue;
-
-			pollfds[nfds].fd = conns[i].fd;
-			pollfds[nfds].events = 0;
-
 			if (conns[i].state == RESTAPI_CONN_READING)
-				pollfds[nfds].events |= POLLIN;
+				ev = WL_SOCKET_READABLE;
 			else if (conns[i].state == RESTAPI_CONN_WRITING)
-				pollfds[nfds].events |= POLLOUT;
-
-			pollslot[nfds] = i;
-			nfds++;
-		}
-
-		poll_result = poll(pollfds, nfds, RESTAPI_POLL_TIMEOUT_MS);
-
-		if (poll_result < 0)
-		{
-			if (errno == EINTR)
+				ev = WL_SOCKET_WRITEABLE;
+			else
 				continue;
-			ereport(LOG,
-					(errmsg("pg_restapi: poll() error: %m")));
-			continue;
+			AddWaitEventToSet(wes, ev, conns[i].fd, NULL, &conns[i]);
 		}
 
-		if (poll_result == 0)
-			continue;		/* timeout, check signals */
+		nevents = WaitEventSetWait(wes, RESTAPI_POLL_TIMEOUT_MS, events,
+								   lengthof(events), PG_WAIT_EXTENSION);
+		FreeWaitEventSet(wes);
 
 		/*
 		 * Process active connections first, so a connection accepted below
-		 * is not mistaken for one that was polled.
+		 * is not mistaken for one that was waited on.
 		 */
-		for (i = 1; i < nfds; i++)
+		for (i = 0; i < nevents; i++)
 		{
-			RestApiConn *conn = &conns[pollslot[i]];
-			short		rev = pollfds[i].revents;
+			WaitEvent  *we = &events[i];
+			RestApiConn *conn = (RestApiConn *) we->user_data;
 
-			if (conn->fd < 0 || rev == 0)
+			if (we->events & WL_LATCH_SET)
+			{
+				ResetLatch(MyLatch);
+				continue;
+			}
+			if (we->events & WL_SOCKET_ACCEPT && conn == NULL)
+			{
+				accept_ready = true;
+				continue;
+			}
+			if (conn == NULL || conn->fd == PGINVALID_SOCKET)
 				continue;
 
-			if ((rev & (POLLIN | POLLHUP | POLLERR)) &&
+			/* readable also covers EOF and errors: recv() reports those */
+			if ((we->events & WL_SOCKET_READABLE) &&
 				conn->state == RESTAPI_CONN_READING)
 			{
 				if (!restapi_conn_read(conn))
@@ -1191,39 +1204,35 @@ pg_restapi_worker_main(Datum main_arg)
 					restapi_process_conn(conn);
 			}
 
-			if ((rev & POLLOUT) && conn->state == RESTAPI_CONN_WRITING)
+			if ((we->events & WL_SOCKET_WRITEABLE) &&
+				conn->state == RESTAPI_CONN_WRITING)
 				(void) restapi_conn_write(conn);
-
-			if (rev & POLLNVAL)
-				conn->state = RESTAPI_CONN_DONE;
-			else if ((rev & (POLLERR | POLLHUP)) &&
-					 conn->state == RESTAPI_CONN_WRITING)
-				conn->state = RESTAPI_CONN_DONE;	/* peer is gone */
 
 			if (conn->state == RESTAPI_CONN_DONE)
 				restapi_conn_close(conn);
 		}
 
 		/*
-		 * Check for new connections on the listen socket.
+		 * Accept new connections.
 		 */
-		if (pollfds[0].revents & POLLIN)
+		if (accept_ready)
 		{
 			struct sockaddr_in client_addr;
 			socklen_t	client_len = sizeof(client_addr);
-			int			client_fd;
+			pgsocket	client_fd;
+			int			slot;
 
 			client_fd = accept(listen_fd,
 							   (struct sockaddr *) &client_addr,
 							   &client_len);
 
-			if (client_fd >= 0)
+			if (client_fd != PGINVALID_SOCKET)
 			{
 				/* Find a free connection slot */
 				slot = -1;
 				for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
 				{
-					if (conns[i].fd < 0)
+					if (conns[i].fd == PGINVALID_SOCKET)
 					{
 						slot = i;
 						break;
@@ -1232,11 +1241,11 @@ pg_restapi_worker_main(Datum main_arg)
 
 				if (slot >= 0)
 				{
-					if (set_nonblocking(client_fd) < 0)
+					if (!pg_set_noblock(client_fd))
 					{
 						elog(WARNING,
 							 "pg_restapi: could not set client non-blocking: %m");
-						close(client_fd);
+						closesocket(client_fd);
 					}
 					else
 					{
@@ -1251,7 +1260,7 @@ pg_restapi_worker_main(Datum main_arg)
 					/* No free slots */
 					elog(WARNING,
 						 "pg_restapi: max connections reached, rejecting");
-					close(client_fd);
+					closesocket(client_fd);
 				}
 			}
 			else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
@@ -1260,17 +1269,4 @@ pg_restapi_worker_main(Datum main_arg)
 			}
 		}
 	}
-
-	/*
-	 * Shutdown: close all connections and the listen socket.
-	 * (Reached only via proc_exit callbacks, not normally.)
-	 */
-	for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
-	{
-		if (conns[i].fd >= 0)
-			restapi_conn_close(&conns[i]);
-	}
-
-	if (listen_fd >= 0)
-		close(listen_fd);
 }

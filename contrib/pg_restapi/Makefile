@@ -6,7 +6,8 @@ OBJS = \
 	pg_restapi.o \
 	restapi_handler.o \
 	restapi_http.o \
-	restapi_otlp.o
+	restapi_otlp.o \
+	restapi_otlp_pb.o
 
 EXTENSION = pg_restapi
 DATA = pg_restapi--1.0.sql

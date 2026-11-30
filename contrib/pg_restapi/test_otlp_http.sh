@@ -71,8 +71,18 @@ check "GET is rejected" 405 "$(post "${auth[@]}" "$URL")"
 check "missing token" 401 "$(post "${json[@]}" --data-binary @"$tmp/small.json" "$URL")"
 check "wrong token" 401 "$(post "${json[@]}" -H 'Authorization: Bearer nope' --data-binary @"$tmp/small.json" "$URL")"
 check "undecoded Bearer%20 token" 200 "$(post -H "Authorization: Bearer%20$TOKEN" "${json[@]}" --data-binary '{}' "$URL")"
-check "protobuf is rejected" 415 "$(post "${auth[@]}" -H 'Content-Type: application/x-protobuf' --data-binary 'x' "$URL")"
-check "protobuf hint" 1 "$(grep -c 'OTEL_EXPORTER_OTLP_PROTOCOL=http/json' "$tmp/out")"
+pb=(-H 'Content-Type: application/x-protobuf')
+check "malformed protobuf" 400 "$(post "${auth[@]}" "${pb[@]}" --data-binary 'x' "$URL")"
+# google.rpc.Status: 0x08 0x03 (code 3 = INVALID_ARGUMENT), then 0x12 <len> message
+check "protobuf error body is google.rpc.Status" "0803" "$(head -c 2 "$tmp/out" | od -An -tx1 | tr -d ' \n')"
+check "protobuf error mentions cause" 1 "$(grep -ac 'invalid OTLP protobuf request' "$tmp/out")"
+printf '' > "$tmp/empty.pb"
+check "empty protobuf request (no spans)" 200 "$(post "${auth[@]}" "${pb[@]}" --data-binary @"$tmp/empty.pb" "$URL")"
+check "protobuf success body is empty" 0 "$(stat -c %s "$tmp/out")"
+check "protobuf response Content-Type" "application/x-protobuf" \
+  "$(curl -s -o /dev/null -w '%{content_type}' "${auth[@]}" "${pb[@]}" --data-binary @"$tmp/empty.pb" "$URL")"
+check "protobuf 401 uses google.rpc.Status" "0810" \
+  "$(curl -s "${pb[@]}" --data-binary @"$tmp/empty.pb" "$URL" | head -c 2 | od -An -tx1 | tr -d ' \n')"
 check "unknown encoding" 415 "$(post "${auth[@]}" "${json[@]}" -H 'Content-Encoding: br' --data-binary @"$tmp/small.json" "$URL")"
 check "invalid JSON" 400 "$(post "${auth[@]}" "${json[@]}" --data-binary '{"resourceSpans": [' "$URL")"
 check "invalid trace id" 400 "$(post "${auth[@]}" "${json[@]}" --data-binary \
