@@ -861,6 +861,85 @@ Bytes are stored under `pg_restapi.storage_path/<database oid>/<id prefix>/<obje
 
 **Use case:** User uploads (avatars, attachments, exports) for an app built on supabase-js, with access rules written as ordinary Postgres policies next to the rest of the data.
 
+### `pg_auth` — Supabase-compatible authentication
+
+User accounts, sessions and sign-in for your application, served by `pg_restapi` at `/auth/v1` with the same HTTP API as Supabase Auth, so the official `@supabase/supabase-js` and `supabase-py` clients work unchanged (`supabase.auth.*`; tested with supabase-js 2.119 and supabase-py 2.34). Everything lives in the schema `auth` of your database: `auth.users`, `auth.identities`, `auth.sessions`, `auth.refresh_tokens`, `auth.mfa_factors` / `auth.mfa_challenges`, `auth.one_time_tokens`, `auth.flow_state`, `auth.audit_log_entries`, `auth.providers` and a mail outbox. Access tokens are HS256 JWTs signed with `pg_restapi.jwt_secret` (claims `sub`, `role`, `aud`, `email`, `phone`, `app_metadata`, `user_metadata`, `session_id`, `aal`, `amr`, `is_anonymous`, `iat`, `exp`, `iss`), so the same token authenticates the user on `pg_restapi`'s other endpoints, and `auth.uid()`, `auth.role()`, `auth.email()` and `auth.jwt()` return its claims in row-level security policies.
+
+Features: e-mail + password sign-up (with or without confirmation) and sign-in, phone sign-up and SMS one-time codes (through an SMS hook function you provide), magic links and e-mail OTP codes, password recovery, e-mail and phone change, anonymous sign-in, refresh-token rotation, sign-out (`local`, `others`, `global`), PKCE for all redirect flows, OAuth 2.0 / OpenID Connect sign-in (GitHub, Google and any OIDC provider) with identity linking, TOTP multi-factor authentication (`aal1` → `aal2`), and the admin API for the `service_role` key (list, create, get, update, ban, delete users, generate links, invite). Not supported: SAML/SSO, Web3, WebAuthn and phone MFA factors, and sign-in with a third-party ID token (`grant_type=id_token`; use the redirect flow instead). The TOTP enrollment answer carries the `otpauth://` URI and secret but no QR code image (`qr_code` is empty; render the URI with any QR library).
+
+**Setup.** pg_auth needs `pgcrypto` (bcrypt password hashes) and `pg_restapi` 1.2; `CREATE EXTENSION pg_auth CASCADE` installs both and creates the roles `anon`, `authenticated`, `service_role` (`BYPASSRLS`) and `auth_admin` when missing, all `NOLOGIN`. `/auth/v1` requests run as `auth_admin`, the only role besides superusers that can read the `auth` tables, so password hashes, TOTP secrets, OAuth client secrets and the SMTP password are not readable by other roles. In `postgresql.conf`:
+
+```
+shared_preload_libraries = 'pg_restapi, pg_auth'   # pg_auth here starts the mail worker
+pg_restapi.database = 'appdb'                       # where pg_auth is installed
+pg_restapi.jwt_secret = '...at least 32 random characters...'
+pg_restapi.rpc_schemas = 'public'                   # optional: POST /rpc/<function> with user tokens
+pg_auth.database = 'appdb'                          # the database whose mail the worker sends
+```
+
+```sql
+CREATE EXTENSION pg_auth CASCADE;
+SELECT auth.configure('site_url', 'https://app.example.com');            -- default redirect target
+SELECT auth.configure('uri_allow_list', 'https://app.example.com/**, myapp://callback');
+SELECT auth.configure('api_external_url', 'https://db.example.com');     -- public URL of pg_restapi
+SELECT auth.sign_api_key('anon');           -- the "anon key" for createClient()
+SELECT auth.sign_api_key('service_role');   -- the "service_role key": server-side only
+SELECT * FROM auth.settings();              -- every setting and its value
+```
+
+```js
+import { createClient } from '@supabase/supabase-js'
+const supabase = createClient('https://db.example.com', ANON_KEY)   // the pg_restapi URL
+await supabase.auth.signUp({ email: 'ann@example.com', password: 'correct horse' })
+await supabase.auth.signInWithPassword({ email: 'ann@example.com', password: 'correct horse' })
+```
+
+Settings (`auth.configure(name, value)`, `NULL` resets; superusers only) include `disable_signup`, `mailer_autoconfirm` (no e-mail confirmation), `external_email_enabled`, `external_phone_enabled`, `external_anonymous_users_enabled`, `jwt_exp` (3600 s), `password_min_length` and `password_required_characters` (`lower,upper,digit,symbol`), `mailer_secure_email_change_enabled` (confirm on both addresses), `secure_password_change` (password change needs a `reauthenticate()` code), `refresh_token_reuse_interval`, `sessions_timebox`, `sessions_inactivity_timeout`, `mailer_otp_exp`, `mailer_otp_length`, `mfa_max_enrolled_factors`, the rate limits below and `trust_forwarded_for` (use `X-Forwarded-For` behind a trusted proxy).
+
+**E-mail.** Messages (confirmation, invite, magic link, recovery, e-mail change, reauthentication) go to `auth.email_outbox` and are delivered over SMTP by the pg_auth background worker every `pg_auth.mail_interval` seconds, or by `SELECT auth.process_outbox()` scheduled with `pg_cronjobs`; failed deliveries are retried with backoff. Templates are HTML with `{{ .ConfirmationURL }}`, `{{ .Token }}` (the numeric code), `{{ .TokenHash }}`, `{{ .SiteURL }}`, `{{ .Email }}`, `{{ .NewEmail }}` and `{{ .RedirectTo }}`; override them in `auth.email_templates`. Sent messages are cleared of their bodies (they contain live links). SMTP delivery and the OAuth code exchange use libcurl; a server built without it cannot deliver the outbox and has no OAuth sign-in.
+
+```sql
+SELECT auth.configure('smtp_url', 'smtps://smtp.example.com:465');   -- or smtp://host:587 with STARTTLS
+SELECT auth.configure('smtp_user', 'apikey');
+SELECT auth.configure('smtp_pass', 'secret');                         -- shown masked by auth.settings()
+SELECT auth.configure('smtp_tls', 'require');                         -- require | try | off (smtp:// only)
+SELECT auth.configure('smtp_admin_email', 'no-reply@example.com');
+INSERT INTO auth.email_templates VALUES ('recovery', 'Reset your password',
+  '<p><a href="{{ .ConfirmationURL }}">Choose a new password</a> or enter {{ .Token }}</p>');
+```
+
+**OAuth / OpenID Connect providers.** `auth.set_provider(name, client_id, client_secret, ...)` with `github` and `google` preset, or any OpenID Connect provider by issuer (`discover => true` reads its `/.well-known/openid-configuration`) or explicit endpoint URLs. Register `<api_external_url>/auth/v1/callback` as the redirect URI at the provider. pg_auth runs the authorization code flow with PKCE (S256), a random `state` and an OIDC `nonce`, exchanges the code server-side (libcurl), reads the profile from the userinfo endpoint (or the ID token received directly from the token endpoint), links to an existing account only when the provider says the e-mail address is verified, and hands the client a PKCE code or tokens on the redirect.
+
+```sql
+SELECT auth.set_provider('github', 'Iv1.abc', 'gh-secret');
+SELECT auth.set_provider('google', '123.apps.googleusercontent.com', 'g-secret');
+SELECT auth.set_provider('keycloak', 'app', 'kc-secret', issuer => 'https://sso.example.com/realms/main', discover => true);
+```
+
+**Phone sign-in.** Set `sms_hook` to a function `(phone text, otp_message text, kind text) RETURNS text` that sends the text (with `pg_http`, a queue, ...) and returns a message id, grant `auth_admin` EXECUTE on it, and enable `external_phone_enabled`. Without a hook, phone requests answer `phone_provider_disabled` / `sms_send_failed`.
+
+**Row-level security.** Requests to `pg_restapi` with a user's access token (`Authorization: Bearer <access_token>`) run as the token's role (`authenticated`) with its claims in `request.jwt.claims`:
+
+```sql
+CREATE TABLE notes (id serial PRIMARY KEY, owner uuid NOT NULL DEFAULT auth.uid(), body text);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_notes ON notes USING (owner = auth.uid()) WITH CHECK (owner = auth.uid());
+CREATE POLICY mfa_only ON notes AS RESTRICTIVE USING (auth.jwt() ->> 'aal' = 'aal2');   -- optional step-up
+GRANT SELECT, INSERT ON notes TO authenticated;
+GRANT USAGE ON SEQUENCE notes_id_seq TO authenticated;
+CREATE FUNCTION my_notes() RETURNS SETOF notes LANGUAGE sql AS 'SELECT * FROM notes';   -- POST /rpc/my_notes
+```
+
+A trigger on `auth.users` (for example one that creates a profile row) runs as `auth_admin`: make its function `SECURITY DEFINER`, or grant `auth_admin` the privileges it needs.
+
+**Endpoints** (under `/auth/v1`): `GET /health`, `GET /settings`, `POST /signup` (also anonymous sign-in), `POST /token?grant_type=password|refresh_token|pkce`, `GET`/`PUT /user`, `POST /logout?scope=`, `POST /recover`, `POST /otp`, `POST /verify`, `GET /verify` (e-mailed links), `POST /resend`, `GET /reauthenticate`, `GET /authorize?provider=`, `GET /callback`, `GET /user/identities/authorize`, `DELETE /user/identities/{id}`, `POST /factors`, `POST /factors/{id}/challenge`, `POST /factors/{id}/verify`, `DELETE /factors/{id}`, `GET`/`POST /admin/users`, `GET`/`PUT`/`DELETE /admin/users/{id}`, `GET /admin/users/{id}/factors`, `DELETE /admin/users/{id}/factors/{factor}`, `POST /admin/generate_link`, `POST /invite`, `GET /.well-known/jwks.json` (empty: tokens are HS256). Requests need the anon or service_role key in the `apikey` header, except the browser redirects (`GET /verify`, `/authorize`, `/callback`) and `/health`. Errors are `{"code": <status>, "error_code": "...", "msg": "..."}` with the error codes the Supabase clients know (`invalid_credentials`, `email_not_confirmed`, `weak_password`, `otp_expired`, `refresh_token_already_used`, `session_not_found`, `over_request_rate_limit`, ...).
+
+**Security.** Passwords are bcrypt hashes (pgcrypto, cost 10); refresh tokens, one-time links and codes are stored only as SHA-256 hashes, expire, and are single-use; codes are compared in constant time and voided after `otp_max_attempts` wrong guesses; TOTP codes cannot be replayed. Reusing a revoked refresh token after `refresh_token_reuse_interval` revokes the whole session. Redirect targets must be on the site URL's origin or match `uri_allow_list` (exact URL, URL prefix or glob), otherwise the site URL is used. Sign-up with an address that already has a confirmed account, password recovery and resend answer the same as for a new address. Per-client-address rate limits (`rate_limit_sign_in`, `rate_limit_token_refresh`, `rate_limit_verify`, `rate_limit_otp` per 5 minutes, `rate_limit_anonymous` per hour), a global `rate_limit_email_sent` per hour and `smtp_max_frequency` per user, and `password_max_failures` failed passwords per account and address (15 minutes) answer 429. A password chosen before an address was proven is dropped when the owner first signs in through a magic link, invite, recovery or OAuth. Every sign-in, sign-out, refresh, revocation, sign-up and change is recorded in `auth.audit_log_entries`. Tokens are never issued for superuser roles, and `role` may be set (admin API) only to an existing non-superuser role listed in `pg_restapi.jwt_roles`.
+
+Tests: `contrib/pg_auth/sql` (regression) and `contrib/pg_auth/test` (end-to-end with supabase-js and supabase-py against a local SMTP sink and a fake OpenID Connect provider; `sh test/run.sh`).
+
+**Use case:** Put sign-up, sign-in, MFA and social login in front of an app that talks to the database directly, with per-user row-level security and no separate auth server.
+
 ### `pg_http` — HTTP client
 
 An HTTP client for PostgreSQL, supporting GET/POST/PUT/DELETE and arbitrary methods with headers and timeouts.
