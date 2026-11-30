@@ -23,6 +23,7 @@ install_data(
   'pg_graph.control',
   'pg_graph--1.0.sql',
   'pg_graph--1.0--1.1.sql',
+  'pg_graph--1.1--1.2.sql',
   kwargs: contrib_data_args,
 )
 
@@ -38,6 +39,7 @@ tests += {
       'graph_gnn',
       'graph_cypher',
       'graph_cypher_semantics',
+      'graph_cypher_write',
     ],
   },
 }
