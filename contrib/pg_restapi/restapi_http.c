@@ -9,8 +9,12 @@
  *	  responses.
  *
  *	  When pg_restapi.otlp_grpc_port is set, a second listen socket accepts
- *	  OTLP/gRPC (cleartext HTTP/2) connections; those are handled by
+ *	  OTLP/gRPC (HTTP/2) connections; those are handled by
  *	  restapi_grpc.c (RestApiConn.h2 != NULL) inside the same event loop.
+ *
+ *	  With pg_restapi.ssl = on both ports speak TLS (restapi_tls.c): the
+ *	  handshake is driven by this loop and all socket I/O goes through
+ *	  restapi_conn_recv()/restapi_conn_send().
  *
  *	  Connection: close is used for simplicity (no keep-alive).  Request
  *	  bodies are framed by Content-Length or Transfer-Encoding: chunked
@@ -93,6 +97,16 @@ http_status_reason(int status)
 			return "Created";
 		case 204:
 			return "No Content";
+		case 206:
+			return "Partial Content";
+		case 302:
+			return "Found";
+		case 303:
+			return "See Other";
+		case 304:
+			return "Not Modified";
+		case 300:
+			return "Multiple Choices";
 		case 400:
 			return "Bad Request";
 		case 401:
@@ -103,12 +117,24 @@ http_status_reason(int status)
 			return "Not Found";
 		case 405:
 			return "Method Not Allowed";
+		case 406:
+			return "Not Acceptable";
+		case 409:
+			return "Conflict";
 		case 411:
 			return "Length Required";
+		case 412:
+			return "Precondition Failed";
 		case 413:
 			return "Content Too Large";
 		case 415:
 			return "Unsupported Media Type";
+		case 416:
+			return "Range Not Satisfiable";
+		case 422:
+			return "Unprocessable Content";
+		case 429:
+			return "Too Many Requests";
 		case 431:
 			return "Request Header Fields Too Large";
 		case 500:
@@ -424,10 +450,31 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 		p++;
 	path_end = p;
 	path_len = path_end - path_start;
-	if (path_len <= 0 || path_len >= (int) sizeof(req->path))
+	if (path_len <= 0)
 		return false;
+	if (path_len >= (int) sizeof(req->path))
+	{
+		/* object names make storage paths long: they use req->target */
+		if (strncmp(path_start, RESTAPI_STORAGE_PREFIX, strlen(RESTAPI_STORAGE_PREFIX)) != 0)
+			return false;
+		path_len = sizeof(req->path) - 1;
+	}
 	memcpy(req->path, path_start, path_len);
 	req->path[path_len] = '\0';
+
+	/* full request target and query string */
+	while (p < line_end && *p != ' ')
+		p++;
+	req->target = pnstrdup(path_start, p - path_start);
+	{
+		char	   *q = strchr(req->target, '?');
+
+		req->query = q ? pstrdup(q + 1) : NULL;
+	}
+	req->headers = pnstrdup(line_end + 2, headers_end - (line_end + 2));
+	req->headers_len = headers_end - (line_end + 2);
+	req->hdr_start = line_end + 2;
+	req->hdr_end = headers_end;
 
 	/* Framing (same rules as restapi_request_complete) */
 	{
@@ -458,6 +505,8 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 				copy_header_value(req->content_encoding, sizeof(req->content_encoding), val, vlen);
 			else if (HDR_IS(name, name_len, "Authorization"))
 				copy_header_value(req->authorization, sizeof(req->authorization), val, vlen);
+			else if (HDR_IS(name, name_len, "apikey"))
+				copy_header_value(req->apikey, sizeof(req->apikey), val, vlen);
 		}
 	}
 
@@ -493,6 +542,86 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 	return true;
 }
 
+/*
+ * http_header_value
+ *		Value of the first request header with this name (case-insensitive),
+ *		palloc'd, or NULL if absent.
+ */
+char *
+http_header_value(RestApiRequest *req, const char *name)
+{
+	const char *pos;
+	const char *end;
+	const char *hname;
+	const char *val;
+	int			name_len;
+	int			vlen;
+
+	if (req->headers == NULL)
+		return NULL;
+	pos = req->headers;
+	end = req->headers + req->headers_len;
+	while (pos < end)
+	{
+		const char *nl = memchr(pos, '\r', end - pos);
+		const char *line_end = nl ? nl : end;
+		const char *colon = memchr(pos, ':', line_end - pos);
+
+		if (colon && colon > pos)
+		{
+			hname = pos;
+			name_len = colon - pos;
+			val = colon + 1;
+			while (val < line_end && (*val == ' ' || *val == '\t'))
+				val++;
+			vlen = line_end - val;
+			while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t'))
+				vlen--;
+			if (HDR_IS(hname, name_len, name))
+				return pnstrdup(val, vlen);
+		}
+		pos = nl ? nl + 2 : end;
+	}
+	return NULL;
+}
+
+/*
+ * restapi_req_header
+ *		Value of request header "name" (case-insensitive), palloc'd; repeated
+ *		headers are joined with ", ".  NULL if absent.  Only valid while the
+ *		connection's read buffer is (during request processing).
+ */
+char *
+restapi_req_header(RestApiRequest *req, const char *name)
+{
+	const char *pos = req->hdr_start;
+	const char *hname;
+	const char *val;
+	int			name_len;
+	int			vlen;
+	StringInfoData buf;
+	bool		found = false;
+
+	if (pos == NULL || req->hdr_end == NULL)
+		return NULL;
+	initStringInfo(&buf);
+	while (next_header(&pos, req->hdr_end, &hname, &name_len, &val, &vlen))
+	{
+		if (!HDR_IS(hname, name_len, name))
+			continue;
+		if (found)
+			appendStringInfoString(&buf, ", ");
+		appendBinaryStringInfo(&buf, val, vlen);
+		found = true;
+	}
+	if (!found)
+	{
+		pfree(buf.data);
+		return NULL;
+	}
+	return buf.data;
+}
+
 /* ----------------------------------------------------------------
  * http_format_response
  *
@@ -505,6 +634,7 @@ http_format_response(RestApiResponse *resp, int *out_len)
 	StringInfoData buf;
 	const char *reason;
 	int			body_len;
+	int			content_length;
 
 	Assert(resp != NULL);
 	Assert(out_len != NULL);
@@ -512,20 +642,37 @@ http_format_response(RestApiResponse *resp, int *out_len)
 	reason = http_status_reason(resp->status_code);
 	body_len = (resp->body != NULL) ? resp->body_len : 0;
 
+	/*
+	 * A response to HEAD may leave out the body but give its length:
+	 * body == NULL with body_len > 0.
+	 */
+	content_length = (resp->body == NULL && resp->body_len > 0) ? resp->body_len : body_len;
+
 	initStringInfo(&buf);
+	/* one allocation for large bodies (the result can be big downloads) */
+	enlargeStringInfo(&buf, body_len + 2048 +
+					  (resp->extra_headers ? strlen(resp->extra_headers) : 0));
 	appendStringInfo(&buf,
 					 "HTTP/1.1 %d %s\r\n"
 					 "Content-Type: %s\r\n"
 					 "Content-Length: %d\r\n"
 					 "Connection: close\r\n"
 					 "Access-Control-Allow-Origin: *\r\n"
-					 "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
-					 "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-PG-Role\r\n",
+					 "Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n"
+					 "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-PG-Role, apikey, Prefer, Range, x-client-info, Accept-Profile, Content-Profile, Range-Unit, x-supabase-api-version\r\n",
 					 resp->status_code, reason,
 					 resp->content_type ? resp->content_type : "application/json",
-					 body_len);
+					 content_length);
 	if (resp->status_code == 401)
 		appendStringInfoString(&buf, "WWW-Authenticate: Bearer\r\n");
+	/* request headers of the Storage API (storage-js, tus) */
+	appendStringInfoString(&buf, "Access-Control-Allow-Headers: x-upsert, cache-control, x-metadata, "
+						   "tus-resumable, upload-length, upload-offset, upload-metadata, upload-defer-length, upload-concat\r\n"
+						   "Access-Control-Allow-Methods: HEAD, PATCH\r\n");
+	if (resp->extra_headers)
+		appendStringInfoString(&buf, resp->extra_headers);
+	if (resp->headers)
+		appendStringInfoString(&buf, resp->headers);
 	appendStringInfoString(&buf, "\r\n");
 
 	if (body_len > 0)
@@ -554,7 +701,10 @@ restapi_conn_init(RestApiConn *conn, pgsocket fd)
 	conn->content_length = 0;
 	conn->chunked = false;
 	conn->error_status = 0;
+	conn->body_limit = RESTAPI_MAX_BODY_BYTES();
 	conn->h2 = NULL;
+	conn->ws = NULL;
+	conn->tls = NULL;
 }
 
 static void
@@ -568,6 +718,15 @@ restapi_conn_close(RestApiConn *conn)
 		restapi_h2_free(conn);
 		drain = true;
 	}
+	/* WebSocket (Realtime): leave its channels; unread frames may follow */
+	if (conn->ws)
+	{
+		restapi_ws_free(conn);
+		drain = true;
+	}
+	/* TLS: close_notify, then the socket is closed like a cleartext one */
+	if (conn->tls)
+		restapi_tls_close(conn);
 	if (conn->fd != PGINVALID_SOCKET)
 	{
 		/*
@@ -613,7 +772,7 @@ restapi_conn_read(RestApiConn *conn)
 	if (conn->read_len >= conn->read_cap - 1)
 	{
 		int64		newcap = (int64) conn->read_cap * 2;
-		int64		limit = (int64) RESTAPI_MAX_HEADER_SIZE + RESTAPI_MAX_BODY_BYTES() +
+		int64		limit = (int64) RESTAPI_MAX_HEADER_SIZE + conn->body_limit +
 			RESTAPI_CHUNK_OVERHEAD + 2;
 
 		/* with a known Content-Length allocate exactly what is needed */
@@ -627,8 +786,8 @@ restapi_conn_read(RestApiConn *conn)
 		conn->read_cap = (int) newcap;
 	}
 
-	n = recv(conn->fd, conn->read_buf + conn->read_len,
-			 conn->read_cap - conn->read_len - 1, 0);
+	n = restapi_conn_recv(conn, conn->read_buf + conn->read_len,
+						  conn->read_cap - conn->read_len - 1);
 
 	if (n > 0)
 	{
@@ -666,7 +825,7 @@ restapi_conn_write(RestApiConn *conn)
 		return false;
 	}
 
-	n = send(conn->fd, conn->write_buf + conn->write_pos, remaining, 0);
+	n = restapi_conn_send(conn, conn->write_buf + conn->write_pos, remaining);
 
 	if (n > 0)
 	{
@@ -691,6 +850,19 @@ restapi_conn_write(RestApiConn *conn)
 	}
 }
 
+/* Does the request line target a path starting with prefix? */
+static bool
+request_targets_prefix(const char *buf, int len, const char *prefix)
+{
+	const char *sp = memchr(buf, ' ', Min(len, 16));
+	int			plen = strlen(prefix);
+
+	if (!sp)
+		return false;
+	sp++;
+	return (buf + len - sp) >= plen && strncmp(sp, prefix, plen) == 0;
+}
+
 /*
  * Check if we have received a complete HTTP request.  Once the headers are
  * in, parse the framing headers once (Content-Length / chunked / Expect),
@@ -701,11 +873,12 @@ restapi_conn_write(RestApiConn *conn)
 static bool
 restapi_request_complete(RestApiConn *conn)
 {
-	int			max_body = RESTAPI_MAX_BODY_BYTES();
+	int			max_body;
 
 	if (conn->read_len <= 0)
 		return false;
 
+	max_body = conn->body_limit;
 	if (conn->header_len == 0)
 	{
 		int			hlen = find_header_end(conn->read_buf, conn->read_len);
@@ -727,6 +900,10 @@ restapi_request_complete(RestApiConn *conn)
 			return true;
 		}
 		conn->header_len = hlen;
+		/* uploads to the Storage API have their own, usually larger, limit */
+		if (request_targets_prefix(conn->read_buf, hlen, RESTAPI_STORAGE_PREFIX))
+			conn->body_limit = Max(RESTAPI_MAX_BODY_BYTES(), restapi_storage_body_limit());
+		max_body = conn->body_limit;
 		conn->error_status = http_parse_framing(conn->read_buf, hlen, &f);
 		if (conn->error_status != 0)
 			return true;
@@ -748,8 +925,7 @@ restapi_request_complete(RestApiConn *conn)
 			 * Tiny write on an idle socket; if it fails the client just
 			 * falls back to its own expect timeout.
 			 */
-			if (send(conn->fd, cont, sizeof(cont) - 1, 0) < 0)
-				elog(DEBUG1, "pg_restapi: could not send 100 Continue: %m");
+			restapi_conn_send_small(conn, cont, sizeof(cont) - 1);
 		}
 	}
 
@@ -797,6 +973,8 @@ copy_response(const RestApiResponse *src, MemoryContext cxt)
 
 	dst->status_code = src->status_code;
 	dst->content_type = src->content_type;	/* static string */
+	if (src->headers)
+		dst->headers = MemoryContextStrdup(cxt, src->headers);
 	if (src->body && src->body_len > 0)
 	{
 		dst->body = MemoryContextAlloc(cxt, src->body_len + 1);
@@ -871,6 +1049,16 @@ request_targets_otlp(const char *buf, int len)
 		(buf + len - sp == plen || sp[plen] == ' ' || sp[plen] == '?');
 }
 
+/* http_parse_request on the connection's buffer, noting the transport */
+static bool
+conn_parse_request(RestApiConn *conn, RestApiRequest *req)
+{
+	if (!http_parse_request(conn->read_buf, conn->read_len, req))
+		return false;
+	req->tls = (conn->tls != NULL);
+	return true;
+}
+
 /*
  * Process a complete request on a connection: parse it, dispatch it,
  * format the response.
@@ -881,7 +1069,8 @@ restapi_process_conn(RestApiConn *conn)
 	MemoryContext work_cxt;
 	MemoryContext old_cxt;
 	RestApiRequest req;
-	RestApiResponse *resp;
+	RestApiResponse *resp = NULL;
+	bool		head = false;
 
 	conn->state = RESTAPI_CONN_PROCESSING;
 
@@ -930,10 +1119,17 @@ restapi_process_conn(RestApiConn *conn)
 			}
 			resp = restapi_otlp_error(conn->error_status, grpc, msg);
 		}
+		else if (request_targets_prefix(conn->read_buf, conn->header_len > 0 ?
+										conn->header_len : conn->read_len,
+										RESTAPI_STORAGE_PREFIX))
+			resp = restapi_storage_error(conn->error_status,
+										 conn->error_status == 413 ? "EntityTooLarge" : "InvalidRequest",
+										 conn->error_status == 413 ?
+										 "The object exceeded the maximum allowed size" : msg);
 		else
 			resp = restapi_error_response(conn->error_status, msg);
 	}
-	else if (!http_parse_request(conn->read_buf, conn->read_len, &req))
+	else if (!conn_parse_request(conn, &req))
 	{
 		conn->error_status = 400;
 		resp = restapi_error_response(400, "malformed HTTP request");
@@ -944,27 +1140,51 @@ restapi_process_conn(RestApiConn *conn)
 		resp = palloc0(sizeof(RestApiResponse));
 		resp->status_code = 204;
 	}
+	else if (restapi_ws_is_upgrade_path(req.path) &&
+			 (resp = restapi_ws_upgrade(conn, &req)) == NULL)
+	{
+		/* now a WebSocket connection (restapi_ws.c), 101 queued */
+		MemoryContextSwitchTo(old_cxt);
+		MemoryContextDelete(work_cxt);
+		return;
+	}
+	else if (resp != NULL)
+		;						/* WebSocket handshake refused */
 	else if (strcmp(req.path, RESTAPI_OTLP_TRACES_PATH) == 0)
 		resp = restapi_handle_otlp(&req, work_cxt);
+	else if (strncmp(req.path, "/functions/v1/", 14) == 0)
+		resp = restapi_handle_functions(&req, work_cxt);
+	else if (strcmp(req.path, RESTAPI_REST_PATH) == 0 ||
+			 strncmp(req.path, RESTAPI_REST_PATH "/", strlen(RESTAPI_REST_PATH) + 1) == 0)
+		resp = restapi_handle_postgrest(&req, work_cxt);
 	else if (strcmp(req.path, RESTAPI_RPC_PATH) == 0 ||
 			 strncmp(req.path, RESTAPI_RPC_PATH "/", strlen(RESTAPI_RPC_PATH) + 1) == 0)
 		resp = restapi_handle_rpc(&req, work_cxt);
+	else if (strncmp(req.path, RESTAPI_STORAGE_PREFIX, strlen(RESTAPI_STORAGE_PREFIX)) == 0)
+		resp = restapi_handle_storage(&req, work_cxt);
+	else if (strncmp(req.path, "/auth/v1", 8) == 0)
+		resp = restapi_handle_auth(&req, conn, work_cxt);
 	else
 		resp = restapi_run_table_request(&req, work_cxt);
+	/* a HEAD response carries the headers of the GET response only */
+	if (conn->error_status == 0 && strcmp(req.method, "HEAD") == 0)
+		head = true;
 
 	/*
-	 * Format the HTTP response and queue it for writing.  Copy into
-	 * TopMemoryContext so it survives deletion of the work context.
+	 * Format the HTTP response and queue it for writing.  It is built in
+	 * TopMemoryContext so it survives deletion of the work context without
+	 * another copy of a possibly large body.
 	 */
-	MemoryContextSwitchTo(work_cxt);
+	MemoryContextSwitchTo(TopMemoryContext);
 	{
 		char	   *formatted;
 		int			formatted_len;
 
 		formatted = http_format_response(resp, &formatted_len);
+		if (head && resp->body && resp->body_len > 0)
+			formatted_len -= resp->body_len;
 
-		conn->write_buf = MemoryContextAlloc(TopMemoryContext, formatted_len);
-		memcpy(conn->write_buf, formatted, formatted_len);
+		conn->write_buf = formatted;
 		conn->write_len = formatted_len;
 		conn->write_pos = 0;
 	}
@@ -1064,56 +1284,137 @@ restapi_listen_socket(int port, bool required)
 	return fd;
 }
 
-/* Accept one connection from listen_fd into a free slot. */
+/*
+ * Accept pending connections from listen_fd into free slots (up to 64 per
+ * round, so a burst of clients is not taken one wait at a time).
+ */
 static void
-restapi_accept(pgsocket listen_fd, RestApiConn *conns, bool http2)
+restapi_accept(pgsocket listen_fd, RestApiConn *conns, int nconns, bool http2)
 {
-	struct sockaddr_in client_addr;
-	socklen_t	client_len = sizeof(client_addr);
-	pgsocket	client_fd;
-	int			slot;
-	int			i;
-
-	client_fd = accept(listen_fd, (struct sockaddr *) &client_addr,
-					   &client_len);
-
-	if (client_fd == PGINVALID_SOCKET)
+	for (int round = 0; round < 64; round++)
 	{
-		if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-			elog(WARNING, "pg_restapi: accept() error: %m");
+		struct sockaddr_in client_addr;
+		socklen_t	client_len = sizeof(client_addr);
+		pgsocket	client_fd;
+		int			slot;
+		int			i;
+
+		client_fd = accept(listen_fd, (struct sockaddr *) &client_addr,
+						   &client_len);
+
+		if (client_fd == PGINVALID_SOCKET)
+		{
+			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+				elog(WARNING, "pg_restapi: accept() error: %m");
+			return;
+		}
+
+		/* Find a free connection slot */
+		slot = -1;
+		for (i = 0; i < nconns; i++)
+		{
+			if (conns[i].fd == PGINVALID_SOCKET)
+			{
+				slot = i;
+				break;
+			}
+		}
+
+		if (slot < 0)
+		{
+			elog(WARNING, "pg_restapi: max connections reached, rejecting");
+			closesocket(client_fd);
+		}
+		else if (!pg_set_noblock(client_fd))
+		{
+			elog(WARNING, "pg_restapi: could not set client non-blocking: %m");
+			closesocket(client_fd);
+		}
+		else
+		{
+			MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+
+			restapi_conn_init(&conns[slot], client_fd);
+			if (http2)
+				restapi_h2_init(&conns[slot]);
+			MemoryContextSwitchTo(old);
+			/* TLS handshake first, if pg_restapi.ssl (restapi_tls.c) */
+			if (!restapi_tls_attach(&conns[slot]))
+				restapi_conn_close(&conns[slot]);
+		}
+	}
+}
+
+/*
+ * Socket events the protocol layer of an open connection waits for
+ * (WL_SOCKET_READABLE / WL_SOCKET_WRITEABLE); 0 means close it, -1 means
+ * nothing to wait for.
+ */
+static int64
+restapi_conn_wanted(RestApiConn *conn)
+{
+	if (conn->h2)
+		return restapi_h2_wait_events(conn);	/* reads and writes interleave */
+	if (conn->ws)
+		return restapi_ws_wait_events(conn);	/* readable, writable while
+												 * output is queued */
+	if (conn->state == RESTAPI_CONN_READING)
+		return WL_SOCKET_READABLE;
+	if (conn->state == RESTAPI_CONN_WRITING)
+		return WL_SOCKET_WRITEABLE;
+	return -1;
+}
+
+/* Handle socket events (protocol view: readable / writeable) of a connection. */
+static void
+restapi_conn_dispatch(RestApiConn *conn, uint32 events)
+{
+	if (conn->h2)
+	{
+		bool		ok = true;
+
+		if (events & WL_SOCKET_READABLE)
+			ok = restapi_h2_read(conn);
+		if (ok && (events & WL_SOCKET_WRITEABLE))
+			ok = restapi_h2_write(conn);
+		if (!ok)
+			restapi_conn_close(conn);
 		return;
 	}
 
-	/* Find a free connection slot */
-	slot = -1;
-	for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
+	if (conn->ws)
 	{
-		if (conns[i].fd == PGINVALID_SOCKET)
+		bool		ok = true;
+
+		if (events & WL_SOCKET_READABLE)
+			ok = restapi_ws_read(conn);
+		if (ok && (events & WL_SOCKET_WRITEABLE))
+			ok = restapi_ws_write(conn);
+		if (!ok)
+			restapi_conn_close(conn);
+		return;
+	}
+
+	/* readable also covers EOF and errors: recv() reports those */
+	if ((events & WL_SOCKET_READABLE) &&
+		conn->state == RESTAPI_CONN_READING)
+	{
+		if (!restapi_conn_read(conn))
 		{
-			slot = i;
-			break;
+			restapi_conn_close(conn);
+			return;
 		}
+
+		if (restapi_request_complete(conn))
+			restapi_process_conn(conn);
 	}
 
-	if (slot < 0)
-	{
-		elog(WARNING, "pg_restapi: max connections reached, rejecting");
-		closesocket(client_fd);
-	}
-	else if (!pg_set_noblock(client_fd))
-	{
-		elog(WARNING, "pg_restapi: could not set client non-blocking: %m");
-		closesocket(client_fd);
-	}
-	else
-	{
-		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+	if ((events & WL_SOCKET_WRITEABLE) &&
+		conn->state == RESTAPI_CONN_WRITING)
+		(void) restapi_conn_write(conn);
 
-		restapi_conn_init(&conns[slot], client_fd);
-		if (http2)
-			restapi_h2_init(&conns[slot]);
-		MemoryContextSwitchTo(old);
-	}
+	if (conn->state == RESTAPI_CONN_DONE)
+		restapi_conn_close(conn);
 }
 
 /* ----------------------------------------------------------------
@@ -1130,8 +1431,9 @@ pg_restapi_worker_main(Datum main_arg)
 {
 	pgsocket			listen_fd = PGINVALID_SOCKET;
 	pgsocket			grpc_fd = PGINVALID_SOCKET;
-	RestApiConn			conns[RESTAPI_MAX_CONNECTIONS];
-	WaitEvent			events[RESTAPI_MAX_CONNECTIONS + 4];
+	RestApiConn		   *conns;
+	WaitEvent		   *events;
+	int					nconns;
 	int					i;
 
 	/* Establish signal handlers */
@@ -1157,8 +1459,18 @@ pg_restapi_worker_main(Datum main_arg)
 		 restapi_database ? restapi_database : "postgres",
 		 restapi_schema ? restapi_schema : "public");
 
-	/* Initialize connection slots */
-	for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
+	/*
+	 * Connection slots: pg_restapi.max_connections (Realtime clients keep
+	 * theirs open); on Windows at most RESTAPI_MAX_CONNECTIONS, the handle
+	 * limit of WaitForMultipleObjects().
+	 */
+	nconns = restapi_max_connections;
+#ifdef WIN32
+	nconns = Min(nconns, RESTAPI_MAX_CONNECTIONS);
+#endif
+	conns = MemoryContextAllocZero(TopMemoryContext, sizeof(RestApiConn) * nconns);
+	events = MemoryContextAllocZero(TopMemoryContext, sizeof(WaitEvent) * (nconns + 4));
+	for (i = 0; i < nconns; i++)
 	{
 		conns[i].fd = PGINVALID_SOCKET;
 		conns[i].state = RESTAPI_CONN_DONE;
@@ -1166,10 +1478,15 @@ pg_restapi_worker_main(Datum main_arg)
 		conns[i].write_buf = NULL;
 		conns[i].error_status = 0;
 		conns[i].h2 = NULL;
+		conns[i].ws = NULL;
 	}
 
+	/* TLS certificate and key (FATAL if pg_restapi.ssl is on and they fail) */
+	restapi_tls_configure(true);
+
 	listen_fd = restapi_listen_socket(restapi_port, true);
-	elog(LOG, "pg_restapi: HTTP server listening on %s:%d",
+	elog(LOG, "pg_restapi: %s server listening on %s:%d",
+		 restapi_tls_active() ? "HTTPS" : "HTTP",
 		 restapi_listen_address ? restapi_listen_address : "*", restapi_port);
 
 	/*
@@ -1180,18 +1497,22 @@ pg_restapi_worker_main(Datum main_arg)
 	{
 		grpc_fd = restapi_listen_socket(restapi_otlp_grpc_port, false);
 		if (grpc_fd != PGINVALID_SOCKET)
-			elog(LOG, "pg_restapi: OTLP/gRPC receiver listening on %s:%d (cleartext HTTP/2)",
+			elog(LOG, "pg_restapi: OTLP/gRPC receiver listening on %s:%d (%s)",
 				 restapi_listen_address ? restapi_listen_address : "*",
-				 restapi_otlp_grpc_port);
+				 restapi_otlp_grpc_port,
+				 restapi_tls_active() ? "HTTP/2 over TLS" : "cleartext HTTP/2");
 	}
 
 	/*
-	 * Main event loop.
+	 * Main event loop.  "round" numbers its iterations: a TLS connection
+	 * serviced for a socket event is not serviced again in the same round
+	 * for input buffered inside OpenSSL.
 	 */
-	for (;;)
+	for (uint64 round = 1;; round++)
 	{
 		WaitEventSet *wes;
 		int			nevents;
+		long		timeout;
 		bool		accept_ready = false;
 		bool		grpc_accept_ready = false;
 
@@ -1202,11 +1523,16 @@ pg_restapi_worker_main(Datum main_arg)
 		{
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
+			/* certificates are re-read; open connections keep theirs */
+			restapi_tls_configure(false);
 			elog(LOG, "pg_restapi: configuration reloaded, "
 				 "port = %d, schema = \"%s\"",
 				 restapi_port,
 				 restapi_schema ? restapi_schema : "public");
 		}
+
+		/* Realtime: server broadcasts, change polling, timeouts */
+		timeout = restapi_realtime_tick();
 
 		/*
 		 * Build the wait set: latch, postmaster death, the listen socket(s),
@@ -1216,39 +1542,36 @@ pg_restapi_worker_main(Datum main_arg)
 		 * sockets/handles plus the signal event, within the 64 handles of
 		 * WaitForMultipleObjects().
 		 */
-		wes = CreateWaitEventSet(NULL, RESTAPI_MAX_CONNECTIONS + 4);
+		wes = CreateWaitEventSet(NULL, nconns + 4);
 		AddWaitEventToSet(wes, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
 		AddWaitEventToSet(wes, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
 		AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, listen_fd, NULL, NULL);
 		if (grpc_fd != PGINVALID_SOCKET)
 			AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, grpc_fd, NULL, NULL);
-		for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
+		for (i = 0; i < nconns; i++)
 		{
+			int64		wanted;
 			uint32		ev;
 
 			if (conns[i].fd == PGINVALID_SOCKET)
 				continue;
-			if (conns[i].h2)
-			{
-				/* HTTP/2: reads and writes interleave */
-				ev = restapi_h2_wait_events(&conns[i]);
-				if (ev == 0)
-				{
-					restapi_conn_close(&conns[i]);
-					continue;
-				}
-			}
-			else if (conns[i].state == RESTAPI_CONN_READING)
-				ev = WL_SOCKET_READABLE;
-			else if (conns[i].state == RESTAPI_CONN_WRITING)
-				ev = WL_SOCKET_WRITEABLE;
-			else
+			wanted = restapi_conn_wanted(&conns[i]);
+			if (wanted < 0)
 				continue;
+			ev = (uint32) wanted;
+			/* TLS: handshake, and the other direction OpenSSL may need */
+			if (ev != 0 && conns[i].tls)
+				ev = restapi_tls_wait_events(&conns[i], ev, &timeout);
+			if (ev == 0)
+			{
+				restapi_conn_close(&conns[i]);
+				continue;
+			}
 			AddWaitEventToSet(wes, ev, conns[i].fd, NULL, &conns[i]);
 		}
 
-		nevents = WaitEventSetWait(wes, RESTAPI_POLL_TIMEOUT_MS, events,
-								   lengthof(events), PG_WAIT_EXTENSION);
+		nevents = WaitEventSetWait(wes, timeout, events,
+								   nconns + 4, PG_WAIT_EXTENSION);
 		FreeWaitEventSet(wes);
 
 		/*
@@ -1259,6 +1582,7 @@ pg_restapi_worker_main(Datum main_arg)
 		{
 			WaitEvent  *we = &events[i];
 			RestApiConn *conn = (RestApiConn *) we->user_data;
+			uint32		ev;
 
 			if (we->events & WL_LATCH_SET)
 			{
@@ -1276,47 +1600,42 @@ pg_restapi_worker_main(Datum main_arg)
 			if (conn == NULL || conn->fd == PGINVALID_SOCKET)
 				continue;
 
-			if (conn->h2)
+			ev = we->events;
+			if (conn->tls)
 			{
-				bool		ok = true;
-
-				if (we->events & WL_SOCKET_READABLE)
-					ok = restapi_h2_read(conn);
-				if (ok && (we->events & WL_SOCKET_WRITEABLE))
-					ok = restapi_h2_write(conn);
-				if (!ok)
-					restapi_conn_close(conn);
-				continue;
-			}
-
-			/* readable also covers EOF and errors: recv() reports those */
-			if ((we->events & WL_SOCKET_READABLE) &&
-				conn->state == RESTAPI_CONN_READING)
-			{
-				if (!restapi_conn_read(conn))
+				ev = restapi_tls_events(conn, ev, round);
+				if (ev == RESTAPI_TLS_CLOSE)
 				{
 					restapi_conn_close(conn);
 					continue;
 				}
-
-				if (restapi_request_complete(conn))
-					restapi_process_conn(conn);
 			}
+			if (ev != 0)
+				restapi_conn_dispatch(conn, ev);
+		}
 
-			if ((we->events & WL_SOCKET_WRITEABLE) &&
-				conn->state == RESTAPI_CONN_WRITING)
-				(void) restapi_conn_write(conn);
+		/*
+		 * TLS: input already decrypted inside OpenSSL does not make the
+		 * socket readable; hand it to connections still waiting to read.
+		 */
+		for (i = 0; i < nconns; i++)
+		{
+			RestApiConn *conn = &conns[i];
 
-			if (conn->state == RESTAPI_CONN_DONE)
-				restapi_conn_close(conn);
+			if (conn->fd == PGINVALID_SOCKET || conn->tls == NULL ||
+				!restapi_tls_pending(conn, round))
+				continue;
+			if (restapi_conn_wanted(conn) > 0 &&
+				(restapi_conn_wanted(conn) & WL_SOCKET_READABLE))
+				restapi_conn_dispatch(conn, WL_SOCKET_READABLE);
 		}
 
 		/*
 		 * Accept new connections.
 		 */
 		if (accept_ready)
-			restapi_accept(listen_fd, conns, false);
+			restapi_accept(listen_fd, conns, nconns, false);
 		if (grpc_accept_ready)
-			restapi_accept(grpc_fd, conns, true);
+			restapi_accept(grpc_fd, conns, nconns, true);
 	}
 }

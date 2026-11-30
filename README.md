@@ -93,7 +93,7 @@ OTEL_SERVICE_NAME=my-agent
 
 (`%20` is how the OTel spec encodes the space in that header value; most SDKs also accept a literal space.)
 
-For gRPC, use the `pg_restapi.otlp_grpc_port` endpoint without a path. The receiver speaks cleartext HTTP/2 (no TLS), so use an `http://` endpoint (or `OTEL_EXPORTER_OTLP_INSECURE=true`); put TLS in front with a proxy if the traffic leaves a trusted network:
+For gRPC, use the `pg_restapi.otlp_grpc_port` endpoint without a path. By default the receiver speaks cleartext HTTP/2, so use an `http://` endpoint (or `OTEL_EXPORTER_OTLP_INSECURE=true`). With `pg_restapi.ssl = on` (see *TLS* under the Supabase-compatible backend) it speaks gRPC over TLS (ALPN `h2`): use an `https://` endpoint, and `OTEL_EXPORTER_OTLP_CERTIFICATE=<ca.crt>` for a private CA:
 
 ```
 OTEL_EXPORTER_OTLP_PROTOCOL=grpc
@@ -683,7 +683,7 @@ SELECT graphql_schema();
 
 ### `pg_restapi` — Auto-generated REST API
 
-Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`; Linux, macOS and Windows), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP protobuf or JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). With `pg_restapi.otlp_grpc_port` set (default 0, off; changing it needs a restart), the same worker also serves OTLP/gRPC on that port, over cleartext HTTP/2 (h2c with prior knowledge, what exporters use for `http://` endpoints; no TLS, no extra libraries). It accepts only `opentelemetry.proto.collector.trace.v1.TraceService/Export`, with optional gzip compression when the server is built with zlib, the bearer token in `authorization` metadata, and the same ingest path as `/v1/traces`. HTTP/2 connections stay open between exports and share the worker's connection slots with HTTP clients (64, or 56 on Windows); each allows 16 concurrent streams. Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
+Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`; Linux, macOS and Windows), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP protobuf or JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). With `pg_restapi.otlp_grpc_port` set (default 0, off; changing it needs a restart), the same worker also serves OTLP/gRPC on that port, over HTTP/2 (h2c with prior knowledge, what exporters use for `http://` endpoints, or gRPC over TLS with `pg_restapi.ssl = on`; no extra libraries). It accepts only `opentelemetry.proto.collector.trace.v1.TraceService/Export`, with optional gzip compression when the server is built with zlib, the bearer token in `authorization` metadata, and the same ingest path as `/v1/traces`. HTTP/2 connections stay open between exports and share the worker's connection slots with HTTP clients (`pg_restapi.max_connections`, default 256; 56 on Windows); each allows 16 concurrent streams. Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
 
 **Function-call API and API keys** (`pg_restapi` 1.1). `POST /rpc/<function>` calls a SQL function with the JSON body as named arguments, and `GET /rpc` lists the callable functions. Only schemas listed in `pg_restapi.rpc_schemas` are exposed (none by default), and only functions the caller may `EXECUTE`. `pg_restapi_create_key(name, role, expires_in)` issues an API key (`Authorization: Bearer ak_...`) that acts as one non-superuser role on `/rpc` and `/api`; only its SHA-256 hash is stored, and `pg_restapi_revoke_key(name)` revokes it. Errors come back as `{"error", "sqlstate", "detail", "hint"}` with 400, 401, 403, 404 or 503. See **Client SDKs and MCP server** below for the full contract, setup and the Python/TypeScript clients.
 
@@ -697,6 +697,145 @@ SELECT * FROM pg_restapi_status();
 ```
 
 **Use case:** Stand up a CRUD REST API over your schema with no application server, or an OTLP endpoint that writes agent traces straight into the database.
+
+#### Supabase-compatible backend (`pg_restapi` 1.2, `pg_auth`, `pg_storage`)
+
+The official Supabase clients work against AlohaDB unchanged. Point `createClient()` (`@supabase/supabase-js`) or `supabase-py` at the `pg_restapi` server and use one of its keys:
+
+| Supabase client | AlohaDB endpoint | Provided by |
+|---|---|---|
+| `supabase.from()`, `.rpc()` | `/rest/v1` (PostgREST-compatible) | `pg_restapi` |
+| `supabase.auth.*` | `/auth/v1` (GoTrue-compatible) | `pg_auth` |
+| `supabase.storage.*` | `/storage/v1` | `pg_restapi` + `pg_storage` |
+| `supabase.channel()` (postgres_changes, broadcast, presence) | `/realtime/v1/websocket` | `pg_restapi` |
+| `supabase.functions.invoke()` | `/functions/v1/<name>`: database functions | `pg_restapi` |
+
+```
+shared_preload_libraries = 'pg_restapi, pg_auth'
+wal_level = logical                                   # only for realtime postgres_changes
+pg_restapi.port = 8432
+pg_restapi.jwt_secret = '...at least 32 characters...'
+pg_restapi.default_role = 'anon'
+pg_restapi.functions_schema = 'functions'             # enables /functions/v1
+pg_restapi.storage_path = '/var/lib/alohadb/storage'  # or storage_backend = 'database' / 's3'
+```
+
+```sql
+CREATE EXTENSION pg_auth CASCADE;     -- also pgcrypto and pg_restapi; creates anon, authenticated, service_role
+CREATE EXTENSION pg_storage;
+SELECT auth.sign_api_key('anon');           -- the anon key for createClient()
+SELECT auth.sign_api_key('service_role');   -- the service key: server-side only, bypasses RLS
+```
+
+**TLS (`https://`, `wss://`).** The `pg_restapi` server speaks TLS itself, with OpenSSL (part of every AlohaDB build): set `pg_restapi.ssl = on` and clients use `https://` URLs, Realtime uses `wss://`, and the OTLP/gRPC port (if any) speaks gRPC over TLS. No proxy is needed.
+
+```
+pg_restapi.ssl = on
+pg_restapi.ssl_cert_file = '/etc/alohadb/api.crt'   # PEM chain; empty = the server's ssl_cert_file
+pg_restapi.ssl_key_file = '/etc/alohadb/api.key'    # PEM, no passphrase; empty = the server's ssl_key_file
+#pg_restapi.ssl_min_protocol_version = 'TLSv1.2'    # TLSv1, TLSv1.1, TLSv1.2 (default) or TLSv1.3
+#pg_restapi.ssl_ciphers = 'HIGH:!aNULL'             # TLS 1.2 and older; TLS 1.3 uses OpenSSL's suites
+#pg_restapi.ssl_handshake_timeout = 10s             # unfinished handshakes are closed after this
+```
+
+All of these settings take effect on reload (`SELECT pg_reload_conf()`). The certificate and key are read again at each reload, so a renewed certificate (for example from certbot) is used without a restart. Open connections, including Realtime WebSockets, keep their session; new connections get the new certificate. If the files cannot be loaded at a reload, the server logs a warning and keeps the previous certificate (or stays in cleartext if TLS was off). If they cannot be loaded when the worker starts, the worker stops with an error; it never falls back to cleartext. Relative paths are relative to the data directory. Only superusers can set the paths, and the key file must pass the server's own checks: owned by the database user with mode 0600 or less, or by root with 0640 or less. The main port negotiates ALPN `http/1.1` and the gRPC port `h2`; clients without ALPN are accepted. A cleartext HTTP request sent to the TLS port gets a 400 response that tells the client to use `https://`. Client renegotiation and TLS compression are disabled, and the server sends `close_notify` when it closes a connection. Responses still carry `Connection: close`, so each HTTP request opens a new connection; clients can resume TLS sessions with tickets. If AlohaDB is built without OpenSSL, `pg_restapi.ssl = on` is rejected with an error. Behind a TLS-terminating proxy, leave `pg_restapi.ssl` off. Tests: `contrib/pg_restapi/test_tls_http.sh` (curl, openssl s_client, Python and supabase-js over https/wss, plus negative tests). The other end-to-end scripts accept an `https://` origin (`RESTAPI_URL`, `RT_URL`, `AUTH_BASE`, together with `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE` for the CA); `KEEP_TLS=1 test_tls_http.sh` leaves TLS on and prints those settings.
+
+**JSON Web Tokens.** Tokens are HS256, signed with `pg_restapi.jwt_secret`. Their `role` claim picks the database role, which must be listed in `pg_restapi.jwt_roles` (default `anon, authenticated, service_role`; superusers are always refused). `exp`, `nbf` and, if `pg_restapi.jwt_aud` is set, `aud` are enforced. Clients send the anon key in the `apikey` header and a user session in `Authorization: Bearer`, which wins when both are present. During the request, the claims are available to SQL as `request.jwt.claims`, `request.jwt.claim.sub`, `.role` and `.email`, and through `auth.uid()`, `auth.role()`, `auth.email()` and `auth.jwt()` when `pg_auth` is installed. `pg_restapi_jwt_sign()` and `pg_restapi_jwt_verify()` sign and check tokens from SQL; signing is not granted to `PUBLIC`.
+
+**Functions.** `/functions/v1/<name>` calls `<functions_schema>.<name>(request jsonb)` as the caller's role, with dashes in `<name>` turned into underscores. The function can be written in SQL, PL/pgSQL or Python (`pg_python`). The `request` argument holds `method`, `path`, `query`, `headers.content-type`, `body` (JSON or text), `claims` and `role`. The return type decides the response: `jsonb`/`json` gives JSON, `text` gives plain text, `bytea` gives binary, and `void` gives 204. Return `pg_restapi_http_response` (`status`, `headers`, `body`) to choose the status and Content-Type yourself.
+
+```sql
+CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
+  AS $$ SELECT jsonb_build_object('hello', request->'body'->>'name', 'user', request->'claims'->>'sub') $$;
+-- supabase.functions.invoke('hello', { body: { name: 'Ada' } })
+```
+
+**Migrations and types.** The `alohadb` command (`pip install "alohadb[cli]"`, see `clients/python`) applies SQL migrations with checksums (`alohadb migration new|up|status|repair`). It also generates the `Database` TypeScript type for `createClient<Database>()` (`alohadb gen types typescript`) and signs keys (`alohadb gen keys`).
+
+**Compatibility.** Each piece is a clean-room implementation written from the public API documentation and the requests the clients send; no Supabase, PostgREST or GoTrue code is used. **Not supported:**
+- Auth: `signInWithIdToken` (needs RS256/ES256 verification of third-party tokens), passkey sign-in (`signInWithPasskey`, `/passkeys`; WebAuthn works as an MFA factor), SAML encrypted assertions and Single Logout.
+- A web dashboard (Studio).
+
+The sections below list each API in detail.
+
+#### Supabase-compatible APIs → REST (`/rest/v1`)
+
+`pg_restapi` also serves a PostgREST-compatible API at `/rest/v1`, so the official clients work unchanged: `supabase.from(...)` and `supabase.rpc(...)` in `@supabase/supabase-js` (postgrest-js), and `supabase-py` / `postgrest-py`. It follows PostgREST v12's URL syntax, headers, status codes and JSON shapes. It was written from PostgREST's public documentation and the requests the clients send; no PostgREST code is used. Each request runs as one transaction under the role chosen like for the other endpoints: a Supabase-style JWT (HS256, signed with `pg_restapi.jwt_secret`, its `role` claim listed in `pg_restapi.jwt_roles`) in `Authorization: Bearer` or `apikey`, an `ak_` API key, or else `pg_restapi.default_role` as the anonymous role, so table and column privileges and row-level security apply. A JWT's claims are visible as `request.jwt.claims` and `request.jwt.claim.sub`/`.role`/`.email`, so `USING (owner = current_setting('request.jwt.claim.sub', true))` works as an RLS policy. `request.method`, `request.path` and `request.headers` (JSON, lower-case names) are set too. Every identifier is double-quoted and every value is a query parameter, never part of the SQL text. Each read is one SQL statement: embeds become `LEFT JOIN LATERAL` subqueries and `json_agg` builds the response in the database.
+
+```
+shared_preload_libraries = 'pg_restapi'
+pg_restapi.port = 8432
+pg_restapi.jwt_secret = '...at least 32 characters...'   # Supabase JWT secret
+pg_restapi.default_role = 'anon'              # requests without a token
+pg_restapi.rest_schemas = 'public'            # exposed schemas; the first is the default ('' disables /rest/v1)
+pg_restapi.rest_max_rows = 1000               # cap on rows per read (0 = none)
+pg_restapi.rest_aggregates = off              # allow count()/sum()/avg()/min()/max() in select=
+```
+
+```js
+import { createClient } from '@supabase/supabase-js'
+const supabase = createClient('http://db-host:8432', ANON_KEY)   // ANON_KEY: a JWT with "role": "anon"
+const { data, count } = await supabase.from('countries')
+  .select('name, cities!inner(name, population)', { count: 'exact' })
+  .gt('cities.population', 1000000).order('name').range(0, 9)
+await supabase.from('todos').insert({ task: 'write docs' }).select().single()
+await supabase.rpc('search_cities', { q: 'par' }).select('name').limit(5)
+```
+
+Supported (PostgREST v12 behaviour):
+
+| Area | Syntax |
+|---|---|
+| Resources | `GET/HEAD/POST/PATCH/PUT/DELETE /rest/v1/<table or view>`; `GET /rest/v1/` = OpenAPI 2.0 (Swagger) of the tables, views and functions the role can use |
+| Schemas | `pg_restapi.rest_schemas`; `Accept-Profile` (GET/HEAD) / `Content-Profile` (others) pick one, otherwise 406 `PGRST106`; `Content-Profile` answers when several are exposed |
+| `select=` | `*`, columns, `alias:col`, casts `col::text`, JSON paths `col->a->>b` / `col->0`, computed columns (functions taking the row type), quoted names `"a b"`, aggregates `count()`, `col.sum()`, `avg`, `min`, `max` (with `pg_restapi.rest_aggregates`; non-aggregated columns are grouped) |
+| Embedding | many-to-one, one-to-many, one-to-one, many-to-many (junction table whose primary key holds both foreign keys), computed relationships (functions `f(parent) RETURNS SETOF other`), views (through the foreign keys of the table a view selects from, one level), `alias:rel(...)`, hints `rel!fk_name`, `rel!column`, `rel!junction`, `!inner` / `!left`, nested embeds, `rel()` (filter only), spread `...rel(cols)` for to-one, `rel=is.null` / `rel=not.is.null`; ambiguity gives 300 `PGRST201` with the candidates |
+| Filters | `eq neq gt gte lt lte like ilike match imatch in is isdistinct fts plfts phfts wfts` (with `(config)`), `cs cd ov sl sr nxr nxl adj`, `not.`, quantifiers `eq(any).{a,b}` / `like(all).{...}`, on JSON paths too; `or=(...)`, `and=(...)`, `not.or=`, nested `and(...)`/`or(...)`, double-quoted values (`"a,b"`, `\"`); `like` takes `*` for `%`; embedded `rel.col=...`, `rel.or=(...)` |
+| Order / paging | `order=col.desc.nullslast,data->>k`, `rel.order=`, `limit`, `offset`, `rel.limit`, `rel.offset`, `Range: 0-9` (+ `Range-Unit`), `Content-Range: 0-9/123`, 206 for partial results, 416 `PGRST103` past the end |
+| `Prefer` | `count=exact\|planned\|estimated`, `return=minimal\|headers-only\|representation`, `resolution=merge-duplicates\|ignore-duplicates`, `missing=default`, `params=single-object`, `tx=rollback`, `handling=strict` + `max-affected=N` (`PGRST124`), `timezone=`; `Preference-Applied` echoes what was applied |
+| Writes | insert of an object or array (`columns=`, otherwise all objects need the same keys: `PGRST102`), upsert with `on_conflict=` (default: primary key), `PATCH` / `DELETE` with filters (and `order` + `limit` on tables), `PUT` single-row upsert by the full primary key (`PGRST105`, `PGRST115`), `Location` for `return=headers-only`, `select=` (with embeds) on the returned rows |
+| Accept | `application/json`, `application/vnd.pgrst.object+json` (exactly one row, else 406 `PGRST116`; mutations roll back), `application/vnd.pgrst.array+json`, `;nulls=stripped` on either, `text/csv` |
+| RPC | `POST /rest/v1/rpc/<fn>` with named arguments, a single unnamed `json`/`jsonb` argument (or `Prefer: params=single-object`), variadic arguments; `GET`/`HEAD` with query-string arguments in a read-only transaction (writes give 405 `25006`); set-returning and table functions take `select`, filters, `order`, `limit` and embeds; scalar results come back as the value, `void` as 204; `response.status` / `response.headers` set by the function are applied; `RAISE SQLSTATE 'PGRST' USING message = '{"code":..,"message":..}', detail = '{"status":402,"headers":{..}}'` sets a custom error |
+| Errors | `{"code","details","hint","message"}`: `PGRST100` parse errors (400), `PGRST2xx` schema cache misses (`PGRST205` unknown table, `PGRST202` unknown function: 404), SQLSTATEs mapped like PostgREST (`42501` 401 for the anonymous role / 403 otherwise, `23505`/`23503` 409, `42P01`/`42883` 404, `25006` 405, `P0001` 400, ...), JWT errors `PGRST301` (401) |
+
+Limitations: no ordering by an embedded column (`order=rel(col)`), no `application/geo+json`, `application/vnd.pgrst.plan` (`explain()`) or `Prefer: params=multiple-objects` (array bodies for RPC); a single unnamed `text`/`bytea` RPC argument does not take the raw body; RPC only by `POST`/`GET`/`HEAD`; aggregates cannot be combined with `*` or embeds in the same level (`rel(count)` works); computed relationships are not available on the rows a mutation returns; CSV renders arrays and JSON values in JSON form; one level of views for relationship detection, by column name; `db-pre-request` and role-specific settings are not applied. CORS preflight (`OPTIONS`) is answered for every path with a fixed list of allowed headers. The relationship and function lookups read the catalogs on every request (there is no schema cache to reload). Tests: `contrib/pg_restapi/test_postgrest_http.sh` (curl edge cases, then supabase-js and supabase-py against `postgrest/setup.sql`) and `contrib/pg_restapi/fuzz/run_pgrst_fuzz.sh` (parser unit tests and fuzzing, natively and under valgrind).
+
+#### Realtime: Supabase-compatible WebSocket endpoint (`pg_restapi` 1.2)
+
+`GET /realtime/v1/websocket` speaks the Supabase Realtime protocol (Phoenix channels over WebSocket, RFC 6455), so the official `@supabase/supabase-js` client works unchanged: `supabase.channel(...).on('postgres_changes', ...)`, `.on('broadcast', ...)`, `.send(...)`, presence `track()`/`untrack()`/`presenceState()`, private channels and token refresh. Both serializers are supported (`vsn=1.0.0` JSON objects and `vsn=2.0.0` JSON arrays plus binary broadcast frames, which current supabase-js uses). It runs inside the same background worker as the REST API: no extra process or port.
+
+```js
+import { createClient } from '@supabase/supabase-js'
+const supabase = createClient('http://db-host:8432', ANON_JWT, { accessToken: async () => userJwt })
+await supabase.realtime.setAuth()            // join with the user's token, not just the apikey
+supabase.channel('todos')
+  .on('postgres_changes', { event: '*', schema: 'public', table: 'todos', filter: 'list_id=eq.7' },
+      (p) => console.log(p.eventType, p.new, p.old))
+  .subscribe()
+const room = supabase.channel('room1', { config: { broadcast: { self: true, ack: true }, presence: { key: 'alice' } } })
+room.on('broadcast', { event: 'cursor' }, (m) => draw(m.payload))
+    .on('presence', { event: 'sync' }, () => show(room.presenceState()))
+    .subscribe(async (s) => { if (s === 'SUBSCRIBED') { await room.track({ name: 'Alice' }); await room.send({ type: 'broadcast', event: 'cursor', payload: { x: 1 } }) } })
+```
+
+**Setup.** In `postgresql.conf`: `shared_preload_libraries = 'pg_restapi'`, `wal_level = logical` (only needed for postgres_changes), `pg_restapi.jwt_secret` (HS256, 32+ characters) and `pg_restapi.jwt_roles = 'anon, authenticated'`; then `CREATE EXTENSION pg_restapi` (or `ALTER EXTENSION pg_restapi UPDATE`). Sign tokens with `pg_restapi_jwt_sign('{"role": "authenticated", "sub": "<user id>", "exp": ...}')` or use your auth server's tokens with the same secret. The `apikey` URL parameter (the anon key) authenticates the connection; a channel's `access_token` (supabase-js sends the user session's token) overrides it. Authentication is the REST API's: a JWT (role from its `role` claim, claims available to SQL as `request.jwt.claims` and `request.jwt.claim.sub/role/email`), an `ak_` API key, or `pg_restapi.default_role`; superuser roles are refused. When a token's `exp` passes, its channels get a `system` error and are closed unless the client refreshed the token (`access_token` message, which supabase-js sends on `setAuth()`).
+
+**Postgres changes.** Opt tables in like on Supabase: `ALTER PUBLICATION supabase_realtime ADD TABLE todos;` (the extension creates the publication; `pg_restapi.realtime_publication` names another). Subscriptions take `event` (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `*`), `schema`, `table` (or `*`) and an optional `filter` `column=op.value` with `eq`, `neq`, `lt`, `lte`, `gt`, `gte`, `in.(a,b)`, `like`, `ilike`, `is`, `match`, `imatch`, `isdistinct`, a `not.` prefix and several comma-separated conditions (AND); values are compared with the column's type. Payloads are what supabase-js expects: `{schema, table, commit_timestamp, eventType, new, old, errors}` with typed JSON values. Changes are captured by logical decoding: while anyone is subscribed the worker holds a *temporary* `pgoutput` replication slot (`pg_restapi_realtime_<pid>`, prefix `pg_restapi.realtime_slot`, dropped when the worker exits or after `pg_restapi.realtime_slot_idle_timeout`, default 60 s, without subscribers) and polls it every `pg_restapi.realtime_poll_interval` (default 100 ms) when WAL has moved. Changes arrive per transaction in commit order; changes made while nobody is subscribed are not replayed. Each change is checked for each subscriber identity (role + JWT claims) by evaluating the table's SELECT RLS policies for that role, the subscription filters and column privileges over the decoded row, as that role, in a rolled-back subtransaction: a subscriber only receives rows it could `SELECT`, and never columns it has no SELECT privilege on (a filter on such a column is refused at join). `old` carries what `REPLICA IDENTITY` provides (set it to `FULL` for complete old rows); with RLS in force it only carries the primary key, and deletes on RLS tables are only filtered by policy with `REPLICA IDENTITY FULL` (otherwise, as on Supabase, they go out with just the key to everyone who may read the table). **`TRUNCATE`** of a published table goes to subscriptions with event `TRUNCATE` or `*` on that table (in commit order with the other changes) whose role has `SELECT` on the table (or on any of its columns), with `eventType: 'TRUNCATE'`, empty `new`/`old` and the columns the role may see; no row data is involved, so RLS policies do not apply, and filtered subscriptions receive it too (the rows they were watching are gone). supabase-js dispatches it to `'*'` listeners and to `.on('postgres_changes', { event: 'TRUNCATE', ... })` (not in its TypeScript event type: cast it).
+
+**Broadcast and presence** are kept in the worker's memory (one server; state is rebuilt when clients reconnect). Broadcast supports `self` and `ack`. From SQL, `realtime.send(payload jsonb, event text, topic text, private boolean DEFAULT true)` broadcasts to channel `topic` when the transaction commits (nothing is sent on rollback; not allowed in prepared transactions) and stores the message in `realtime.messages` (its `id` is the broadcast's `meta.id`); it is not granted to PUBLIC. `realtime.broadcast_changes(topic, event, operation, table, schema, new, old, level DEFAULT 'ROW')` sends a row change `{schema, table, operation, record, old_record}` from a trigger (to a private channel), as on Supabase. **Private channels** (`config: { private: true }`) are authorised with RLS policies on `realtime.messages`, as on Supabase: `SELECT` lets a user receive and `INSERT` lets it send, per `realtime.topic()` and `extension` (`'broadcast'` or `'presence'`):
+
+```sql
+CREATE POLICY members_read ON realtime.messages FOR SELECT TO authenticated
+  USING (realtime.topic() = 'room:' || (current_setting('request.jwt.claims', true)::jsonb ->> 'team'));
+CREATE POLICY members_write ON realtime.messages FOR INSERT TO authenticated
+  WITH CHECK (realtime.topic() LIKE 'room:%' AND extension = 'broadcast');
+```
+
+**Broadcast replay.** A private channel can ask for the stored broadcasts of its topic when it joins: `supabase.channel('room:7', { config: { private: true, broadcast: { replay: { since: Date.now() - 3600_000, limit: 10 } } } })`. Right after the join reply it receives the newest `limit` messages (default and maximum 25) inserted since `since` (milliseconds since the Unix epoch), oldest first, as ordinary broadcasts with `meta: { replayed: true, id }`. The messages are read from `realtime.messages` as the joining user (its role, JWT claims and `realtime.topic()`), so the table's `SELECT` policies decide row by row what is replayed (a policy may look at `event` or `payload`); only `private` broadcast rows are replayed, and at most half of `pg_restapi.realtime_max_buffer` of them. Replay on a public channel is refused (supabase-js refuses it before sending; the server answers `UnableToReplayMessages`), as is an invalid `since`/`limit`. Messages come from `realtime.send()`/`realtime.broadcast_changes()` and from client broadcasts sent with `persist` (`channel.send({ type: 'broadcast', event, payload, persist: true })` or `persist: { ttl: seconds }`, vsn 2.0.0, JSON payloads, private channels whose user may `INSERT`; the error text is returned to `send()` otherwise; `httpSend()` is not available: there is no REST broadcast endpoint). Retention: about once a minute (and when the setting changes) the worker deletes messages older than `pg_restapi.realtime_message_retention` (default 3 days, as Supabase; 0 keeps them) and persisted messages past their ttl (`expires_at`), 10000 rows per batch. **`replication_ready`**: `config: { broadcast: { replication_ready: true } }` gets a `system` message `{ extension: 'system', status: 'ok', message: 'Replication connection established' }` after the join (database broadcasts reach the worker through shared memory, ready as soon as it runs).
+
+**Compression.** permessage-deflate (RFC 7692) is negotiated when the client offers it (browsers, Node's built-in WebSocket and the `ws` package do) and pg_restapi was built with zlib; `pg_restapi.realtime_compression = off` disables it. The server always answers with `server_no_context_takeover; client_no_context_takeover` (and honours `server_max_window_bits`; offers below 9 bits, with unknown or repeated parameters are declined), so compression keeps no per-connection state: one inflate and one deflate stream serve every connection. Messages from 128 bytes are sent compressed when that makes them smaller (a broadcast fanned out to many connections is compressed once). Received compressed messages are limited by `pg_restapi.realtime_max_message_size` both compressed and decompressed: inflation stops at the limit and the connection is closed with 1009, so a decompression bomb costs at most that much memory; corrupt data, a client keeping its compression context, or invalid UTF-8 after decompression close it with 1007.
+
+**Limits and settings** (all reloadable): `pg_restapi.max_connections` (default 256, read at worker start; WebSocket clients hold a slot; Windows is limited to 56 by `WaitForMultipleObjects()`), `pg_restapi.realtime` (on), `pg_restapi.realtime_max_message_size` (1MB per received message), `pg_restapi.realtime_max_buffer` (4MB of unsent data per connection: a client that does not keep up is disconnected instead of slowing the worker), `pg_restapi.realtime_max_channels` (100 per connection), `pg_restapi.realtime_max_events_per_second` (100 messages per connection; excess is dropped), `pg_restapi.realtime_heartbeat_timeout` (60 s without any message closes the connection; supabase-js sends a heartbeat every 25 s), `pg_restapi.realtime_max_changes_per_poll` (1000), `pg_restapi.realtime_message_retention` (3 days), `pg_restapi.realtime_compression` (on) and `pg_restapi.realtime_max_record_size` (1MB; larger records are sent empty with `errors: "Error 413: Payload Too Large"`). With `pg_restapi.ssl = on` the endpoint is `wss://` (see *TLS* above). Everything runs in the single worker: each change costs one SQL check per distinct subscriber identity, so very large fan-outs of postgres_changes are better served by Broadcast from a trigger (`realtime.send`). Tests: `contrib/pg_restapi/realtime_test/test_realtime.sh` (supabase-js end to end, 146 checks: postgres_changes incl. TRUNCATE, broadcast, presence, replay, persist, retention, compression, tokens, 270 sockets, slow clients, server restart), `contrib/pg_restapi/fuzz/run_ws_fuzz.sh` (frame parser, permessage-deflate negotiation and (de)compression fuzzing, also under valgrind).
 
 ### Client SDKs and MCP server
 
@@ -773,6 +912,237 @@ claude mcp add alohadb -e ALOHADB_URL=http://db-host:8432 -e ALOHADB_API_KEY=ak_
 For Claude Desktop and project `.mcp.json` files see `clients/examples/mcp.json`. Details: `clients/python/README.md`, `clients/typescript/README.md`.
 
 **Use case:** Give any agent (a Python or TypeScript service, or Claude through MCP) per-user long-term memory and graph queries over HTTP, with per-tenant API keys and no database driver in the agent.
+
+### `pg_storage` — Supabase-compatible file storage (`/storage/v1`)
+
+`pg_restapi` serves a file storage API at `/storage/v1` that speaks Supabase Storage's HTTP protocol, so the official `@supabase/supabase-js` client works unchanged: `supabase.storage` bucket calls (`listBuckets`, `getBucket`, `createBucket`, `updateBucket`, `emptyBucket`, `deleteBucket`) and file calls (`upload` and `update` with strings, `Buffer`s, `Blob`s or `FormData`, `upsert`, `contentType`, `cacheControl`, `metadata`; `download`, `info`, `exists`, `list`, `listV2`, `move`, `copy`, `remove`, `createSignedUrl(s)`, `createSignedUploadUrl` / `uploadToSignedUrl`, `getPublicUrl`), including image transformations (`transform` options, `/render/image/...`; see below). It also answers HEAD, `Range` (single ranges, 206/416), `If-None-Match` (304), `download=<name>` and resumable uploads over the tus 1.0 protocol (`/storage/v1/upload/resumable`, with the creation, creation-defer-length, termination and concatenation extensions, so `tus-js-client`'s `uploadLengthDeferred` and `parallelUploads` work, as does Uppy). It was written from Supabase's public API documentation and the client's observed behaviour, not from Supabase's code.
+
+The schema comes from the SQL-only `pg_storage` extension, with Supabase's names so storage policies port over: `storage.buckets` (`id`, `name`, `owner`, `owner_id`, `public`, `file_size_limit`, `allowed_mime_types`, `created_at`, `updated_at`), `storage.objects` (`id`, `bucket_id`, `name`, `owner`, `owner_id`, `metadata` with `size`, `mimetype`, `cacheControl`, `eTag`, `lastModified`, `contentLength`; `user_metadata`, `version`, `created_at`, `updated_at`, `last_accessed_at`, `path_tokens`) and the policy helpers `storage.foldername(name)`, `storage.filename(name)` and `storage.extension(name)`. Row-level security is on for both tables, and every request runs as its authenticated role (the `apikey` header and `Authorization: Bearer` JWT, an `ak_` API key, or `pg_restapi.default_role`, as for the rest of `pg_restapi`), so your policies decide everything; a role with `BYPASSRLS` (Supabase's `service_role`) sees all. Superuser roles are refused. The JWT's claims are available as `request.jwt.claims` and `request.jwt.claim.sub` / `.role` / `.email`, and uploads record `sub` as the owner. What each call needs, as in Supabase: upload `INSERT` (with `upsert` also `SELECT` and `UPDATE`), update and move `SELECT` and `UPDATE`, download, info, list and signing `SELECT`, remove `SELECT` and `DELETE`, copy `SELECT` on the source and `INSERT` on the target; bucket calls the same on `storage.buckets`.
+
+```
+shared_preload_libraries = 'pg_restapi'
+pg_restapi.jwt_secret = '...at least 32 characters...'   # JWTs; also signs signed URLs
+pg_restapi.storage_path = '/srv/alohadb-storage'         # absolute; the server must own it
+pg_restapi.storage_max_file_size = '50MB'                # global object limit (default 50MB, max 512MB)
+#pg_restapi.storage_backend = 'database'                 # bytes in storage.object_blobs instead of files
+#pg_restapi.storage_image_transformation = off           # image transformations (default on)
+#pg_restapi.storage_image_max_megapixels = 25            # largest source image transformed (1-110)
+#pg_restapi.storage_image_max_source_size = '25MB'       # largest stored object transformed
+#pg_restapi.storage_image_cache_size = '16MB'            # cache of transformed images; 0 disables it
+```
+
+Or keep the bytes in S3 or an S3-compatible store (MinIO, Cloudflare R2, Ceph, ...); this needs a server built with libcurl:
+
+```
+pg_restapi.storage_backend = 's3'
+pg_restapi.storage_s3_endpoint = 'https://<account>.r2.cloudflarestorage.com'  # empty: AWS (https://s3.<region>.amazonaws.com)
+pg_restapi.storage_s3_region = 'auto'                    # signing region (default us-east-1)
+pg_restapi.storage_s3_bucket = 'my-app-storage'
+pg_restapi.storage_s3_prefix = 'prod'                    # optional key prefix
+#pg_restapi.storage_s3_url_style = 'path'                # path, virtual or auto (virtual for AWS, else path)
+pg_restapi.storage_s3_access_key_id = 'AKIA...'          # empty: AWS_ACCESS_KEY_ID of the server's environment
+pg_restapi.storage_s3_secret_access_key = '...'          # empty: AWS_SECRET_ACCESS_KEY; always shown as ********
+#pg_restapi.storage_s3_session_token = '...'             # temporary credentials (or AWS_SESSION_TOKEN)
+#pg_restapi.storage_s3_timeout = '30s'                   # per S3 request (connecting: at most 10s)
+#pg_restapi.storage_s3_part_size = '16MB'                # multipart part size (5MB-512MB)
+```
+
+```sql
+CREATE ROLE anon NOLOGIN;  CREATE ROLE authenticated NOLOGIN;  CREATE ROLE service_role NOLOGIN BYPASSRLS;
+CREATE EXTENSION pg_storage;      -- grants the three roles access to storage.buckets/objects (create them first)
+SELECT pg_restapi_jwt_sign('{"role": "anon"}');           -- the "anon key" for createClient()
+SELECT pg_restapi_jwt_sign('{"role": "service_role"}');   -- the service key (keep it secret)
+
+-- every signed-in user owns the folder named after their user id
+CREATE POLICY "read own" ON storage.objects FOR SELECT TO authenticated
+  USING (bucket_id = 'avatars' AND (storage.foldername(name))[1] = (SELECT auth.uid())::text);
+CREATE POLICY "upload own" ON storage.objects FOR INSERT TO authenticated
+  WITH CHECK (bucket_id = 'avatars' AND (storage.foldername(name))[1] = (SELECT auth.uid())::text);
+CREATE POLICY "delete own" ON storage.objects FOR DELETE TO authenticated
+  USING (bucket_id = 'avatars' AND owner_id = (SELECT auth.uid())::text);
+CREATE POLICY "list buckets" ON storage.buckets FOR SELECT TO anon, authenticated USING (true);
+```
+
+`auth.uid()` comes from `pg_auth`. Without it, `current_setting('request.jwt.claim.sub', true)` gives the same value.
+
+```js
+const supabase = createClient('http://db-host:8432', ANON_KEY);   // sign-in session or user JWT as Authorization
+await supabase.storage.createBucket('avatars', { public: false, fileSizeLimit: '2MB', allowedMimeTypes: ['image/*'] }); // with the service key
+await supabase.storage.from('avatars').upload(`${userId}/me.png`, file, { contentType: 'image/png', upsert: true });
+const { data } = await supabase.storage.from('avatars').createSignedUrl(`${userId}/me.png`, 3600);
+```
+
+Bytes are stored under `pg_restapi.storage_path/<database oid>/<id prefix>/<object id>/<version>`: object names never reach the file system, so there is no path traversal; files are opened without following symlinks. A write stores the bytes first (temporary file, `fsync`, rename), then commits the row in the same request's transaction; the replaced or deleted version is removed after the commit, and a new file is removed if the transaction fails. A crash in between can only leave an unreferenced file, which `storage.gc(min_age interval)` (superusers; the worker also runs it about once an hour) deletes, together with unreferenced `storage.object_blobs` rows and abandoned resumable uploads (after a day). Because files are bound to the object's id, a user who may `UPDATE` a row cannot point it at another object's bytes. With `pg_restapi.storage_backend = 'database'` the bytes live in `storage.object_blobs` (uncompressed TOAST, so range reads stay cheap) and everything is transactional; that suits small deployments. Copies are hard links.
+
+**S3 backend.** With `pg_restapi.storage_backend = 's3'` the bytes go to `pg_restapi.storage_s3_bucket` under the key `<storage_s3_prefix>/<database oid>/<id prefix>/<object id>/<version>`; metadata stays in `storage.objects` exactly as with the other backends, so listings, policies and signed URLs never touch S3. Requests are signed with AWS Signature Version 4 (implemented in `pg_restapi` on OpenSSL's SHA-256/HMAC) and sent with libcurl, path-style or virtual-hosted. Objects up to `storage_s3_part_size` are one `PutObject` (with `Content-MD5`), larger ones a multipart upload; downloads are `GetObject` with the requested `Range` (HEAD first, for the size), copies are server-side `CopyObject` (multipart copy above 5GB), moves only rename the row, and removing many objects is one `DeleteObjects` per 1000 keys. The `eTag` is the MD5 of the bytes, except for resumable uploads that reached S3 in several parts, which get S3's multipart ETag (`"<md5>-<parts>"`). Consistency: the database is the truth. Every write goes to a new, unique key and completes in S3 *before* the row that points at it commits; if the transaction then fails the new key is deleted, and the bytes a committed update or delete replaced are deleted after the commit. Whatever a crash, a timeout or an unreachable S3 leaves behind is only an unreferenced key or an abandoned multipart upload, never a row without bytes; `storage.gc()` (and the hourly pass of the worker) lists the database's key prefix, deletes keys no row references that are older than `min_age`, and aborts multipart uploads no resumable upload references (it lists at most 100,000 keys per call, 10,000 per hourly pass, and never touches keys outside `<prefix>/<database oid>/`). Each S3 request is bounded by `storage_s3_timeout` and aborted on shutdown, response bodies are capped, redirects are not followed; S3 being unreachable, timing out or answering 5xx/429 gives `503 StorageUnavailable` (retryable, logged), other S3 errors (such as a signature mismatch) `500` with S3's error code in the server log. The secret access key and session token always read `********` in `SHOW`/`pg_settings`, so a configuration reload never logs them either; they never appear in messages. Reads look for a version in the file store, then the database, then S3, so changing `storage_backend` keeps old objects readable. Without libcurl at build time the `s3` setting is accepted but requests answer `501 NotSupported`.
+
+**Resumable uploads.** `POST /storage/v1/upload/resumable` with `Upload-Length` (or `Upload-Defer-Length: 1`, the length then comes with a later `PATCH`) and `Upload-Metadata` (`bucketName`, `objectName`, `contentType`, `cacheControl`, `metadata`; `x-upsert` header) creates an upload; `PATCH` appends a chunk at `Upload-Offset`, `HEAD` reports progress and `DELETE` terminates it. With `Upload-Concat: partial` an upload is one part of a parallel upload: it never becomes an object by itself (`bucketName`/`objectName` are optional; partial uploads without them are checked only against the global size limit, and together may hold at most `storage_max_file_size` per role and user). `Upload-Concat: final;<url> <url> ...` (with the bucket and object metadata, without a length) then creates the object from finished partial uploads in that order, and they are gone afterwards. Every request must come from the role and user that created the upload; size limits (global, bucket, `allowed_mime_types`) are checked at creation, on each chunk of a deferred-length upload and on the final concatenation, and the object is created as the uploader's role, so `storage.objects` policies apply exactly as for a plain upload. Each role and user may have 100 uploads in progress (429 beyond), and uploads expire after a day. The bytes collect where the backend chosen at creation keeps them: a file in `<storage_path>/<database oid>/uploads` (file), rows of `storage.resumable_upload_chunks` (database), or an S3 multipart upload whose parts are sent as chunks arrive (s3: only a tail under S3's 5MB part minimum waits in `resumable_upload_chunks`). Finishing never reads the whole object into memory: a file is hard-linked or streamed, an S3 upload is completed at the object's key, and an S3 concatenation copies parts server-side (`UploadPartCopy`) and gathers small pieces into parts of `storage_s3_part_size`.
+
+**Limits.** Object names are 1-1024 bytes of valid text without control characters or backslashes, and `/`-separated segments that are not empty, `.` or `..`; bucket ids are 1-100 letters, digits, `.`, `_` or `-` and not one of the route words (`list`, `sign`, `public`, ...). Uploads are limited by `pg_restapi.storage_max_file_size` and the bucket's `file_size_limit` (413), and by its `allowed_mime_types` (`type/subtype` or `type/*`, 415). The HTTP worker buffers whole requests and responses in memory, so `/storage/v1/` requests may be as large as `storage_max_file_size` plus 1MB even above `pg_restapi.max_body_size`; keep that in mind with up to 64 concurrent connections, and prefer resumable uploads (each chunk is one request) for large files. Larger downloads can be fetched in parts with `Range`. Signed URLs and signed upload URLs (valid two hours) are HS256 tokens bound to bucket, path and expiry, signed with a key derived from `pg_restapi.jwt_secret` (so they are never valid login tokens, and rotating the secret revokes them); a signed upload creates the object with the signer as owner and the signer's upsert choice. Downloads carry `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` and a `Content-Disposition` (`inline`, or `attachment` with `download`), so an uploaded HTML file cannot run script in the API's origin. Errors are `{"statusCode", "code", "error", "message"}` (e.g. 404 `NoSuchKey`, 409 `Duplicate`, 403 `AccessDenied`), as storage-js expects. Requests are served one at a time by the worker, like the rest of `pg_restapi`.
+
+**Image transformations.** `getPublicUrl(path, { transform })`, `download(path, { transform })` and `createSignedUrl(path, expiresIn, { transform })` work as in Supabase. They use `GET /storage/v1/render/image/public/<bucket>/<path>`, `/render/image/authenticated/<bucket>/<path>` and `/render/image/sign/<bucket>/<path>?token=`. The transform parameters on `/object/public|authenticated/...` downloads are applied too. Access checks are the same as for the plain object routes: public buckets only for `public`, your row-level security policies for `authenticated`, and the signed token for `sign`. The transformation is part of a signed token, so it cannot be changed in the URL (400). A transform token does not fetch the original, and a plain token does not cover a transformation.
+
+The parameters are:
+- `width` and `height`: integers 1-3000, Supabase's documented limit.
+- `resize`: `cover` (the default) fills the box and crops the centre, `contain` fits inside it, and `fill` stretches to exactly `width`×`height`. With only one dimension, the aspect ratio is kept. `cover`, `contain` and single-dimension requests never enlarge the image.
+- `quality`: 20-100, default 80. It applies to JPEG and WebP output.
+- `format`: `origin` keeps the source format. Without `format`, the result is WebP when the request's `Accept` header lists `image/webp` (as browsers send), otherwise the source format. `webp`, `jpeg` and `png` may also be named; JPEG output flattens transparency onto white.
+
+Invalid parameters answer 400. Responses carry `Vary: Accept`, the object's `Cache-Control` and `Last-Modified`, and the same `nosniff`/CSP/`Content-Disposition` headers as downloads. Pixels are resampled with a separable Lanczos-3 filter on premultiplied alpha, so transparent pixels do not bleed colour. Large reductions first average integer blocks of pixels (alpha-weighted), and JPEGs are decoded at 1/2, 1/4 or 1/8 scale when that is enough. The EXIF orientation of JPEGs is applied. Metadata (EXIF including GPS, ICC profiles, text chunks) is not copied to the output.
+
+**Formats and patents.** Only royalty-free formats are read and written: JPEG (baseline JPEG patents have expired; libjpeg-turbo, IJG/BSD licences), PNG (libpng) and WebP (libwebp, BSD licence with Google's royalty-free patent grant). AVIF, HEIF/HEIC and JPEG XL are refused on input and output: AVIF and HEIC are built on AV1 and HEVC video coding, which have patent pools and licensing claims around them. JPEG XL is not needed for compatibility. GIF, BMP, TIFF, SVG and animated WebP are also refused (415). Each codec library is optional at build time: meson uses `dependency(..., required: false)` and the PGXS Makefile uses pkg-config, or `make RESTAPI_IMAGE_CODECS=no` builds without codecs. A format whose library is missing answers 415, and a server without any codec answers 501.
+
+**Safety.** The worker transforms one image at a time, inside the database server, so the limits are strict:
+- **Size limits.** Objects above `pg_restapi.storage_image_max_source_size` (default 25MB) answer 413. So do images whose header declares more than `pg_restapi.storage_image_max_megapixels` (default 25; decoding takes 4 bytes per pixel) or a side over 65535. These checks run before any pixel memory is allocated, so a 400-megapixel PNG of a few kilobytes is refused at once.
+- **Decoder bounds.** libpng's ancillary-chunk memory and count, libjpeg's working memory and its number of progressive scans are bounded.
+- **Error handling.** Corrupt or truncated images answer 422 (`InvalidImage`). JPEGs with recoverable corrupt data are decoded like browsers do, up to 1000 warnings. libpng and libjpeg errors longjmp back to the codec function, which frees the library state and buffers. No PostgreSQL error is raised while library frames are on the stack, and allocations there do not throw.
+- **Cache and switch.** Results are kept in a per-worker LRU cache of `pg_restapi.storage_image_cache_size`, keyed by object id and version, so they never go stale. `pg_restapi.storage_image_transformation = off` answers 501.
+- **Cost.** A large output, such as 3000×3000 WebP at quality 100, takes about a second of the worker's time, and other requests wait meanwhile. Put a caching proxy or CDN in front for heavy public traffic, as Supabase does.
+
+Tests: `contrib/pg_restapi/test_storage_image.sh <http-port> <node_modules> <python-with-Pillow>` (supabase-js; every result is decoded to check its format and size) and `contrib/pg_restapi/fuzz/run_image_fuzz.sh <workdir> <python-with-Pillow>` (mutation fuzzing of the codecs, natively and under valgrind with leak checking, seeded with valid, truncated, corrupt, bomb and unsupported images).
+
+**Not supported:** object versioning (`versionId`), the S3 protocol endpoint, bucket lifecycle rules, analytics and vector buckets, CDN cache purging, `last_accessed_at` updates on reads, multi-range requests (answered with the whole object), the tus `concatenation-unfinished`, `creation-with-upload`, `expiration` and `checksum` extensions, and S3 server-side encryption options (use the bucket's default encryption). `auth.uid()` is not provided by `pg_storage`; use `current_setting('request.jwt.claim.sub', true)` in policies. End-to-end tests: `contrib/pg_restapi/test_storage_http.sh <port> <node_modules> file|database|s3` (supabase-js, raw tus requests, and `tus-js-client` when it is on the `NODE_PATH`), `contrib/pg_restapi/test_storage_s3.sh <port> <node_modules> <venv> <s3-port>` (the same suite and S3-specific checks against a local `moto_server`, `pip install "moto[server]"`, which verifies every request's signature); fuzzers in `contrib/pg_restapi/fuzz/`.
+
+**Use case:** User uploads (avatars, attachments, exports) for an app built on supabase-js, with access rules written as ordinary Postgres policies next to the rest of the data.
+
+### `pg_auth` — Supabase-compatible authentication
+
+User accounts, sessions and sign-in for your application, served by `pg_restapi` at `/auth/v1` with the same HTTP API as Supabase Auth, so the official `@supabase/supabase-js` and `supabase-py` clients work unchanged (`supabase.auth.*`; tested with supabase-js 2.119 and supabase-py 2.34). Everything lives in the schema `auth` of your database: `auth.users`, `auth.identities`, `auth.sessions`, `auth.refresh_tokens`, `auth.mfa_factors` / `auth.mfa_challenges` / `auth.mfa_webauthn_credentials`, `auth.one_time_tokens`, `auth.flow_state`, `auth.audit_log_entries`, `auth.providers` and a mail outbox. Access tokens are HS256 JWTs signed with `pg_restapi.jwt_secret` (claims `sub`, `role`, `aud`, `email`, `phone`, `app_metadata`, `user_metadata`, `session_id`, `aal`, `amr`, `is_anonymous`, `iat`, `exp`, `iss`), so the same token authenticates the user on `pg_restapi`'s other endpoints, and `auth.uid()`, `auth.role()`, `auth.email()` and `auth.jwt()` return its claims in row-level security policies.
+
+Features: e-mail + password sign-up (with or without confirmation) and sign-in, phone sign-up and SMS / WhatsApp one-time codes (Twilio, Twilio Verify, MessageBird, Vonage, Textlocal, a signed webhook or an SQL hook function), magic links and e-mail OTP codes, password recovery, e-mail and phone change, anonymous sign-in, refresh-token rotation, sign-out (`local`, `others`, `global`), PKCE for all redirect flows, OAuth 2.0 / OpenID Connect sign-in (GitHub, Google and any OIDC provider) with identity linking, SAML 2.0 single sign-on (`signInWithSSO`) with the SSO provider admin API, multi-factor authentication (`aal1` → `aal2`) with TOTP, phone (SMS or WhatsApp codes) and WebAuthn (security keys, platform authenticators) factors, and the admin API for the `service_role` key (list, create, get, update, ban, delete users, generate links, invite). Not supported: Web3, passkey sign-in (WebAuthn as a first factor; WebAuthn MFA is supported), recovery codes, and sign-in with a third-party ID token (`grant_type=id_token`; use the redirect flow instead). The TOTP enrollment answer carries the `otpauth://` URI and secret but no QR code image (`qr_code` is empty; render the URI with any QR library).
+
+**Setup.** pg_auth needs `pgcrypto` (bcrypt password hashes) and `pg_restapi` 1.2; `CREATE EXTENSION pg_auth CASCADE` installs both and creates the roles `anon`, `authenticated`, `service_role` (`BYPASSRLS`) and `auth_admin` when missing, all `NOLOGIN`. `/auth/v1` requests run as `auth_admin`, the only role besides superusers that can read the `auth` tables, so password hashes, TOTP secrets, OAuth client secrets and the SMTP and SMS provider credentials are not readable by other roles. In `postgresql.conf`:
+
+```
+shared_preload_libraries = 'pg_restapi, pg_auth'   # pg_auth here starts the mail worker
+pg_restapi.database = 'appdb'                       # where pg_auth is installed
+pg_restapi.jwt_secret = '...at least 32 random characters...'
+pg_restapi.rpc_schemas = 'public'                   # optional: POST /rpc/<function> with user tokens
+pg_auth.database = 'appdb'                          # the database whose mail the worker sends
+```
+
+```sql
+CREATE EXTENSION pg_auth CASCADE;
+SELECT auth.configure('site_url', 'https://app.example.com');            -- default redirect target
+SELECT auth.configure('uri_allow_list', 'https://app.example.com/**, myapp://callback');
+SELECT auth.configure('api_external_url', 'https://db.example.com');     -- public URL of pg_restapi
+SELECT auth.sign_api_key('anon');           -- the "anon key" for createClient()
+SELECT auth.sign_api_key('service_role');   -- the "service_role key": server-side only
+SELECT * FROM auth.settings();              -- every setting and its value
+```
+
+```js
+import { createClient } from '@supabase/supabase-js'
+const supabase = createClient('https://db.example.com', ANON_KEY)   // the pg_restapi URL
+await supabase.auth.signUp({ email: 'ann@example.com', password: 'correct horse' })
+await supabase.auth.signInWithPassword({ email: 'ann@example.com', password: 'correct horse' })
+```
+
+Settings (`auth.configure(name, value)`, `NULL` resets; superusers only) include `disable_signup`, `mailer_autoconfirm` (no e-mail confirmation), `external_email_enabled`, `external_phone_enabled`, `external_anonymous_users_enabled`, `jwt_exp` (3600 s), `password_min_length` and `password_required_characters` (`lower,upper,digit,symbol`), `mailer_secure_email_change_enabled` (confirm on both addresses), `secure_password_change` (password change needs a `reauthenticate()` code), `refresh_token_reuse_interval`, `sessions_timebox`, `sessions_inactivity_timeout`, `mailer_otp_exp`, `mailer_otp_length`, `mfa_max_enrolled_factors`, the rate limits below and `trust_forwarded_for` (use `X-Forwarded-For` behind a trusted proxy).
+
+**E-mail.** Messages (confirmation, invite, magic link, recovery, e-mail change, reauthentication) go to `auth.email_outbox` and are delivered over SMTP by the pg_auth background worker every `pg_auth.mail_interval` seconds, or by `SELECT auth.process_outbox()` scheduled with `pg_cronjobs`; failed deliveries are retried with backoff. Templates are HTML with `{{ .ConfirmationURL }}`, `{{ .Token }}` (the numeric code), `{{ .TokenHash }}`, `{{ .SiteURL }}`, `{{ .Email }}`, `{{ .NewEmail }}` and `{{ .RedirectTo }}`; override them in `auth.email_templates`. Sent messages are cleared of their bodies (they contain live links). SMTP delivery and the OAuth code exchange use libcurl; a server built without it cannot deliver the outbox and has no OAuth sign-in.
+
+```sql
+SELECT auth.configure('smtp_url', 'smtps://smtp.example.com:465');   -- or smtp://host:587 with STARTTLS
+SELECT auth.configure('smtp_user', 'apikey');
+SELECT auth.configure('smtp_pass', 'secret');                         -- shown masked by auth.settings()
+SELECT auth.configure('smtp_tls', 'require');                         -- require | try | off (smtp:// only)
+SELECT auth.configure('smtp_admin_email', 'no-reply@example.com');
+INSERT INTO auth.email_templates VALUES ('recovery', 'Reset your password',
+  '<p><a href="{{ .ConfirmationURL }}">Choose a new password</a> or enter {{ .Token }}</p>');
+```
+
+**OAuth / OpenID Connect providers.** `auth.set_provider(name, client_id, client_secret, ...)` with `github` and `google` preset, or any OpenID Connect provider by issuer (`discover => true` reads its `/.well-known/openid-configuration`) or explicit endpoint URLs. Register `<api_external_url>/auth/v1/callback` as the redirect URI at the provider. pg_auth runs the authorization code flow with PKCE (S256), a random `state` and an OIDC `nonce`, exchanges the code server-side (libcurl), reads the profile from the userinfo endpoint (or the ID token received directly from the token endpoint), links to an existing account only when the provider says the e-mail address is verified, and hands the client a PKCE code or tokens on the redirect.
+
+```sql
+SELECT auth.set_provider('github', 'Iv1.abc', 'gh-secret');
+SELECT auth.set_provider('google', '123.apps.googleusercontent.com', 'g-secret');
+SELECT auth.set_provider('keycloak', 'app', 'kc-secret', issuer => 'https://sso.example.com/realms/main', discover => true);
+```
+
+**Phone sign-in and SMS providers.** Enable `external_phone_enabled` and choose `sms_provider`: `twilio` (Messages API; `sms_twilio_account_sid`, `sms_twilio_auth_token`, `sms_twilio_message_service_sid` = a Messaging Service SID `MG...` or a sender number), `twilio_verify` (Verify API; Twilio makes and checks the codes: `sms_twilio_verify_service_sid` plus the account SID and token), `messagebird` (`sms_messagebird_access_key`, `sms_messagebird_originator`), `vonage` (`sms_vonage_api_key`, `sms_vonage_api_secret`, `sms_vonage_from`), `textlocal` (`sms_textlocal_api_key`, `sms_textlocal_sender`), `webhook` (a JSON `POST` of `{"user": {"id", "phone"}, "sms": {"otp", "message", "phone", "kind", "channel"}}` to `sms_webhook_url`, signed like Standard Webhooks — headers `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64 HMAC-SHA256 of id.timestamp.body>` — when `sms_webhook_secret` (`v1,whsec_<base64 key>`) is set) or `hook`: an SQL function named by `sms_hook`, `(phone text, message text, kind text) RETURNS text` (message id), on which `auth_admin` needs EXECUTE (when only `sms_hook` is set, `hook` is the default). The HTTP providers use libcurl (`sms_send_failed` on a server built without it); `sms_provider_url` replaces the provider's base URL (a proxy, or a test double). Messages are sent while the request waits, so a slow provider holds the `pg_restapi` worker for up to `http_timeout_ms`. The WhatsApp channel (`signInWithOtp({ phone, options: { channel: 'whatsapp' } })`, `mfa.challenge({ channel: 'whatsapp' })`) works with `twilio` (`whatsapp:` addresses; the sender must be a WhatsApp-enabled number), `twilio_verify`, `webhook` and `hook` (the phone is passed as `whatsapp:+...`). Codes have `sms_otp_length` digits and expire after `sms_otp_exp` seconds (60); the text is `sms_template` (`{{ .Code }}`). A new code for the same purpose is refused within `smtp_max_frequency` seconds, wrong codes count against `otp_max_attempts`, and `rate_limit_sms_sent` (30) caps the texts sent per hour. Provider credentials are shown masked by `auth.settings()`, are readable only by superusers and `auth_admin`, and never appear in error messages or the server log (set them with `log_statement` off).
+
+```sql
+SELECT auth.configure('external_phone_enabled', 'true');
+SELECT auth.configure('sms_provider', 'twilio');
+SELECT auth.configure('sms_twilio_account_sid', 'AC...');
+SELECT auth.configure('sms_twilio_auth_token', '...');                  -- masked by auth.settings()
+SELECT auth.configure('sms_twilio_message_service_sid', 'MG...');       -- or a sender number
+```
+
+**Phone and WebAuthn MFA.** Besides TOTP, `supabase.auth.mfa` enrolls phone factors (`mfa.enroll({ factorType: 'phone', phone })`, then `mfa.challenge({ factorId, channel: 'sms' | 'whatsapp' })` texts a code — `mfa_phone_template`, `sms_otp_length` digits, valid `sms_otp_exp` seconds, new codes at most every `smtp_max_frequency` seconds — and `mfa.verify({ factorId, challengeId, code })`) and WebAuthn factors (`mfa.webauthn.register({ friendlyName })` and `mfa.webauthn.authenticate({ factorId })` in the browser, or `mfa.enroll({ factorType: 'webauthn' })` / `mfa.challenge` / `mfa.verify` with your own `navigator.credentials` calls). Each needs `mfa_phone_enroll_enabled` / `mfa_webauthn_enroll_enabled` to enroll and `mfa_phone_verify_enabled` / `mfa_webauthn_verify_enabled` to sign in with a verified factor (all off by default). A verified challenge raises the session to `aal2` with the `amr` method `mfa/phone` or `mfa/webauthn` (`totp` for TOTP). Once a user has a verified factor, enrolling another factor, completing an unverified one or removing a verified one needs an `aal2` session (`insufficient_aal`).
+
+WebAuthn follows W3C Web Authentication Level 3 with the JSON option encoding auth-js uses. The challenge answer carries `PublicKeyCredentialCreationOptions` for a new factor (`pubKeyCredParams` ES256, EdDSA, RS256; `excludeCredentials` = the user's other keys; the user handle is the 16-byte user id) or `PublicKeyCredentialRequestOptions` for a verified one (`allowCredentials` = the factor's key). Settings: `mfa_webauthn_rp_id` (default: the host of `site_url`), `mfa_webauthn_rp_display_name` (default: `mfa_totp_issuer` or the RP ID), `mfa_webauthn_rp_origins` (comma-separated `scheme://host[:port]`, default: the origin of `site_url`; origins outside the RP ID's domain are ignored), `mfa_webauthn_user_verification` (`preferred`; `required` makes the UV flag mandatory) and `mfa_webauthn_attestation` (the conveyance requested, `none`). The `rpId` / `rpOrigins` that auth-js sends may only select from the configured values. The server checks, in C with OpenSSL: the client data `type`, the challenge (random 32 bytes, single-use — consumed by the first answer, successful or not — and expiring after `mfa_challenge_expiry`), the origin (exact match, no cross-origin `topOrigin`), the RP ID hash, the UP flag (and UV when required), the attested credential (credential IDs are unique across all users), the COSE key (ES256 on P-256, RS256 with 2048–4096-bit keys, EdDSA on Ed25519), the signature, the user handle, and that the signature counter grows (a counter that does not increase while either value is non-zero is rejected as a possible clone). Attestation formats: `none`, `packed` (self attestation, or full attestation whose `x5c` certificate requirements and signature are checked) and `fido-u2f`; certificates are **not** validated against a trust store or the FIDO Metadata Service, so attestation is recorded (`auth.mfa_webauthn_credentials.attestation_type`: `none`, `self` or `basic`) but does not prove the authenticator model. Other formats (`tpm`, `android-key`, `apple`, ...) are refused; browsers send `none` when `mfa_webauthn_attestation` is `none`. The CBOR decoder is strict and bounded (definite lengths only, no tags, no duplicate map keys, valid UTF-8, depth 16, 4096 items) and inputs are size-limited (64 kB attestation object, 16 kB authenticator data, 8 kB client data). Without OpenSSL, WebAuthn enrollment answers `mfa_webauthn_enroll_not_enabled`.
+
+```sql
+SELECT auth.configure('mfa_webauthn_enroll_enabled', 'true');
+SELECT auth.configure('mfa_webauthn_verify_enabled', 'true');
+SELECT auth.configure('mfa_webauthn_rp_id', 'example.com');
+SELECT auth.configure('mfa_webauthn_rp_origins', 'https://app.example.com, https://example.com');
+SELECT auth.configure('mfa_phone_enroll_enabled', 'true');
+SELECT auth.configure('mfa_phone_verify_enabled', 'true');
+```
+
+```js
+const { data, error } = await supabase.auth.mfa.webauthn.register({ friendlyName: 'YubiKey' })   // now aal2
+// later, in a new aal1 session:
+const { data: { webauthn } } = await supabase.auth.mfa.listFactors()
+await supabase.auth.mfa.webauthn.authenticate({ factorId: webauthn[0].id })
+```
+
+**SAML 2.0 single sign-on.** Enterprise sign-in through a SAML identity provider (Okta, Microsoft Entra ID, Google Workspace, Keycloak, ADFS, ...), with Supabase's SSO API: `supabase.auth.signInWithSSO({ domain })` or `({ providerId })` returns the identity provider's URL carrying an `AuthnRequest` (HTTP-Redirect binding); the provider posts its signed response to the assertion consumer service (HTTP-POST binding), which sends the browser back to `redirectTo` with a PKCE `code` (for `exchangeCodeForSession`) or with tokens in the URL fragment, like the OAuth flow. SAML needs pg_auth built with libxml2 and OpenSSL (detected automatically: meson `-Dlibxml` auto/enabled and `-Dssl=openssl`; `make` uses the server's `with_libxml`); without them the SAML endpoints answer `501` "SAML 2.0 is not available". XML parsing and signature checks are C (`auth_saml.c`); relay states, the replay cache and providers are tables in `auth` (`sso_providers`, `sso_domains`, `saml_providers`, `saml_relay_states`, `saml_assertions`).
+
+```sql
+SELECT auth.configure('saml_enabled', 'true');
+SELECT auth.configure('api_external_url', 'https://db.example.com');   -- the SP entity ID and ACS URL derive from it
+```
+
+Give the identity provider the service provider metadata at `https://db.example.com/auth/v1/sso/saml/metadata` (`?download=true` for a file): entity ID `https://db.example.com/auth/v1/sso/saml/metadata` (or `saml_entity_id`), ACS URL `https://db.example.com/auth/v1/sso/saml/acs`, NameID e-mail address or persistent. Then register the provider with the `service_role` key, by metadata URL (https, fetched with libcurl and re-read on sign-in when older than `saml_metadata_refresh` seconds) or metadata XML:
+
+```bash
+curl -X POST https://db.example.com/auth/v1/admin/sso/providers \
+  -H "apikey: $SERVICE_KEY" -H "Authorization: Bearer $SERVICE_KEY" -H 'Content-Type: application/json' \
+  -d '{"type": "saml", "metadata_url": "https://idp.example.com/app/sso/saml/metadata",
+       "domains": ["example.com"],
+       "attribute_mapping": {"keys": {"email": {"name": "mail"}, "full_name": {"names": ["displayName", "cn"]},
+                                      "groups": {"name": "memberOf", "array": true}, "plan": {"name": "plan", "default": "free"}}}}'
+```
+
+```js
+const { data } = await supabase.auth.signInWithSSO({ domain: 'example.com', options: { redirectTo: 'https://app.example.com/cb' } })
+// the browser goes to data.url, signs in at the identity provider and comes back to /cb?code=...
+await supabase.auth.exchangeCodeForSession(code)
+```
+
+The admin API (`GET`/`POST /admin/sso/providers`, `GET`/`PUT`/`DELETE /admin/sso/providers/{id}`) takes `type: "saml"`, `metadata_xml` or `metadata_url`, `domains`, `attribute_mapping`, `name_id_format`, `resource_id` and `disabled`, and answers the provider as `{id, saml: {entity_id, metadata_xml, metadata_url, attribute_mapping, name_id_format}, domains: [{id, domain}], ...}`. A signed-in user gets the identity provider `sso:<provider id>` (also `app_metadata.provider`), `is_sso_user: true`, the NameID as identity id, and the mapped attributes (without a mapping: all attributes) in `user_metadata` and `user_metadata.custom_claims`, hence in the access token. The e-mail address comes from the `email` mapping, the usual e-mail attributes or an e-mail NameID. SSO accounts are never linked to an existing account with the same address (an identity provider cannot take over an account) and can sign in only through their provider (`user_sso_managed` for passwords, magic links, ...); the access token's `amr` is `sso/saml`.
+
+Settings: `saml_enabled` (off), `saml_entity_id` (default: the metadata URL), `saml_allow_idp_initiated` (off: unsolicited responses are refused; when on, their `RelayState` is the redirect target if it passes `uri_allow_list`), `saml_allow_sha1` (off; an operating system crypto policy such as RHEL's may refuse SHA-1 signatures anyway), `saml_clock_skew` (60 s), `saml_max_response_size` (256 KiB of base64), `saml_relay_state_validity` (600 s), `saml_metadata_refresh` (86400 s, 0 = never), `saml_private_key` and `saml_certificate` (PEM, optional: AuthnRequests are then signed with RSA-SHA256 and the certificate is published in the metadata; the key is masked in `auth.settings()`).
+
+What is checked: no DTD at all (a `DOCTYPE` or entity declaration is refused before and while parsing: no entity expansion, no XXE, no network access; the response is always parsed as UTF-8); the signature must be by one of the provider's configured certificates (a `KeyInfo` in the message is ignored; RSA keys below 2048 bits are refused), RSA-SHA256/384/512 or ECDSA-SHA256/384/512 with SHA-2 digests (SHA-1 only with `saml_allow_sha1`), exclusive c14n with only the enveloped-signature and exclusive c14n transforms; the response must carry exactly one assertion, directly inside it, and the signed element must be that assertion (or the whole response) with its single `Reference` pointing at its own ID, IDs unique in the document (signature wrapping); status `Success`; issuer = the provider's entity ID; `Destination` (required when the response is signed) and the bearer `SubjectConfirmation` `Recipient` = the ACS URL; `NotOnOrAfter` / `NotBefore` of the confirmation and of `Conditions` with `saml_clock_skew`; an `AudienceRestriction` naming this service; `InResponseTo` = an outstanding request of this browser's `RelayState` (single use, expires after `saml_relay_state_validity`); each assertion ID is accepted once (replay cache until it expires); NameID text is read whole (comments inside it do not truncate it); `RelayState` and `redirect_to` must pass `uri_allow_list`; the response size is limited. Encrypted assertions (and encrypted NameIDs) are refused with a clear message: configure the identity provider to sign, not encrypt (the assertion travels over TLS). Not supported: Single Logout, the HTTP-POST binding for requests, metadata signatures (metadata comes from the administrator or over https) and certificate expiry checks (the metadata's keys are pinned, as most service providers do). libxml2 runs inside the `pg_restapi` worker (via `auth.http_request`) or a backend; its process-global error handlers and entity loader are saved and restored around every call, and all its memory is freed on errors.
+
+**Phone sign-in.** Set `sms_hook` to a function `(phone text, otp_message text, kind text) RETURNS text` that sends the text (with `pg_http`, a queue, ...) and returns a message id, grant `auth_admin` EXECUTE on it, and enable `external_phone_enabled`. Without a hook, phone requests answer `phone_provider_disabled` / `sms_send_failed`.
+
+**Row-level security.** Requests to `pg_restapi` with a user's access token (`Authorization: Bearer <access_token>`) run as the token's role (`authenticated`) with its claims in `request.jwt.claims`:
+
+```sql
+CREATE TABLE notes (id serial PRIMARY KEY, owner uuid NOT NULL DEFAULT auth.uid(), body text);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_notes ON notes USING (owner = auth.uid()) WITH CHECK (owner = auth.uid());
+CREATE POLICY mfa_only ON notes AS RESTRICTIVE USING (auth.jwt() ->> 'aal' = 'aal2');   -- optional step-up
+GRANT SELECT, INSERT ON notes TO authenticated;
+GRANT USAGE ON SEQUENCE notes_id_seq TO authenticated;
+CREATE FUNCTION my_notes() RETURNS SETOF notes LANGUAGE sql AS 'SELECT * FROM notes';   -- POST /rpc/my_notes
+```
+
+A trigger on `auth.users` (for example one that creates a profile row) runs as `auth_admin`: make its function `SECURITY DEFINER`, or grant `auth_admin` the privileges it needs.
+
+**Endpoints** (under `/auth/v1`): `GET /health`, `GET /settings`, `POST /signup` (also anonymous sign-in), `POST /token?grant_type=password|refresh_token|pkce`, `GET`/`PUT /user`, `POST /logout?scope=`, `POST /recover`, `POST /otp`, `POST /verify`, `GET /verify` (e-mailed links), `POST /resend`, `GET /reauthenticate`, `GET /authorize?provider=`, `GET /callback`, `GET /user/identities/authorize`, `DELETE /user/identities/{id}`, `POST /factors`, `POST /factors/{id}/challenge`, `POST /factors/{id}/verify`, `DELETE /factors/{id}`, `GET`/`POST /admin/users`, `GET`/`PUT`/`DELETE /admin/users/{id}`, `GET /admin/users/{id}/factors`, `DELETE /admin/users/{id}/factors/{factor}`, `POST /admin/generate_link`, `POST /invite`, `POST /sso`, `GET /sso/saml/metadata`, `POST /sso/saml/acs`, `GET`/`POST /admin/sso/providers`, `GET`/`PUT`/`DELETE /admin/sso/providers/{id}`, `GET /.well-known/jwks.json` (empty: tokens are HS256). Requests need the anon or service_role key in the `apikey` header, except the browser redirects (`GET /verify`, `/authorize`, `/callback`, `POST /sso/saml/acs`), `GET /sso/saml/metadata` and `/health`. Errors are `{"code": <status>, "error_code": "...", "msg": "..."}` with the error codes the Supabase clients know (`invalid_credentials`, `email_not_confirmed`, `weak_password`, `otp_expired`, `refresh_token_already_used`, `session_not_found`, `over_request_rate_limit`, ...).
+
+**Security.** Passwords are bcrypt hashes (pgcrypto, cost 10); refresh tokens, one-time links and codes are stored only as SHA-256 hashes, expire, and are single-use; codes are compared in constant time and voided after `otp_max_attempts` wrong guesses; TOTP codes cannot be replayed. Reusing a revoked refresh token after `refresh_token_reuse_interval` revokes the whole session. Redirect targets must be on the site URL's origin or match `uri_allow_list` (exact URL, URL prefix or glob), otherwise the site URL is used. Sign-up with an address that already has a confirmed account, password recovery and resend answer the same as for a new address. Per-client-address rate limits (`rate_limit_sign_in`, `rate_limit_token_refresh`, `rate_limit_verify`, `rate_limit_otp` per 5 minutes, `rate_limit_anonymous` per hour), a global `rate_limit_email_sent` per hour and `smtp_max_frequency` per user, and `password_max_failures` failed passwords per account and address (15 minutes) answer 429. A password chosen before an address was proven is dropped when the owner first signs in through a magic link, invite, recovery or OAuth. Every sign-in, sign-out, refresh, revocation, sign-up and change is recorded in `auth.audit_log_entries`. Tokens are never issued for superuser roles, and `role` may be set (admin API) only to an existing non-superuser role listed in `pg_restapi.jwt_roles`.
+
+Tests: `contrib/pg_auth/sql` (regression; `pg_auth_saml` checks the SAML verifier on pre-signed messages, `pg_auth_webauthn` covers the CBOR decoder and WebAuthn verification with fixed vectors and fuzzing) and `contrib/pg_auth/test` (end-to-end with supabase-js and supabase-py against a local SMTP sink, a fake OpenID Connect provider, a fake SMS gateway speaking the Twilio, Twilio Verify, MessageBird, Vonage, Textlocal and webhook APIs, and a software WebAuthn authenticator driving supabase-js's own `mfa.webauthn` API through a `navigator.credentials` stub; `sh test/run.sh`; with `SAML_PYTHON` set to a Python that has `signxml`, `lxml` and `cryptography` it also runs `saml_e2e.mjs`: `signInWithSSO` against a local identity provider, `saml_idp.py`, the provider admin API and a negative test for each SAML check).
+
+**Use case:** Put sign-up, sign-in, MFA, social login and enterprise SSO in front of an app that talks to the database directly, with per-user row-level security and no separate auth server.
 
 ### `pg_http` — HTTP client
 
@@ -1169,6 +1539,9 @@ AlohaDB builds from source with Meson + Ninja (the toolchain PostgreSQL 18 uses)
 
 ```sql
 # build deps: meson, ninja, bison, flex, readline, zlib, openssl, icu
+# optional, for Storage image transformations: libjpeg-turbo, libpng, libwebp
+#   (Debian/Ubuntu: libjpeg-turbo8-dev or libjpeg-dev, libpng-dev, libwebp-dev;
+#    Fedora/RHEL: libjpeg-turbo-devel, libpng-devel, libwebp-devel)
 git clone https://github.com/Vern-AllWorks-LLC/alohadb.git
 cd alohadb/alohadb-20.0
 meson setup builddir --prefix=/opt/alohadb -Drpath=true -Dplpython=enabled   # plpython needs python3-devel
@@ -1183,6 +1556,7 @@ sudo ninja -C builddir install
 
 ```sql
 brew install meson ninja icu4c openssl readline
+brew install jpeg-turbo libpng webp     # optional: Storage image transformations
 git clone https://github.com/Vern-AllWorks-LLC/alohadb.git
 cd alohadb/alohadb-20.0
 meson setup builddir --prefix=/opt/alohadb -Drpath=true
@@ -1190,7 +1564,7 @@ ninja -C builddir
 ninja -C builddir install
 ```
 
-**Tip:** Export `PKG_CONFIG_PATH` for keg-only Homebrew formulae (icu4c, openssl) so Meson can locate them.
+**Tip:** Export `PKG_CONFIG_PATH` for keg-only Homebrew formulae (icu4c, openssl, jpeg-turbo) so Meson can locate them.
 
 ### Windows
 
@@ -1203,7 +1577,7 @@ ninja -C builddir
 ninja -C builddir install
 ```
 
-**Tip:** Run from an "x64 Native Tools Command Prompt for VS 2022". Extensions needing ONNX/Arrow/CUDA may be excluded from Windows builds.
+**Tip:** Run from an "x64 Native Tools Command Prompt for VS 2022". Extensions needing ONNX/Arrow/CUDA may be excluded from Windows builds. With MSYS2/MinGW-w64, install `mingw-w64-x86_64-libjpeg-turbo`, `mingw-w64-x86_64-libpng` and `mingw-w64-x86_64-libwebp` for Storage image transformations.
 
 ### Automated builds (GitHub Actions)
 
@@ -1307,6 +1681,37 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### 21.5.0 — November 2026
+
+**A Supabase-compatible backend.** The official `@supabase/supabase-js` and `supabase-py` clients work against AlohaDB unchanged. Every piece is a clean-room implementation written from public documentation and the requests the clients send; see *Supabase-compatible backend* above.
+
+- **REST** (`/rest/v1`): PostgREST-compatible: embedded relations, every filter operator, counts, upserts, `Prefer` headers and an OpenAPI description, with row-level security applied.
+- **Auth** (`/auth/v1`, new extension `pg_auth`): GoTrue-compatible.
+  - Sign-up and sign-in with e-mail and password, magic links and one-time codes, phone sign-in by SMS or WhatsApp.
+  - OAuth / OpenID Connect sign-in, and SAML 2.0 single sign-on (`signInWithSSO`) with the SSO provider admin API.
+  - Multi-factor authentication with TOTP, phone and WebAuthn factors.
+  - Built-in SMS providers: Twilio, Twilio Verify, MessageBird, Vonage, Textlocal, a signed webhook or an SQL hook.
+  - Anonymous sign-in, refresh-token rotation and the admin API.
+  - HS256 JWTs; `auth.uid()` and `auth.jwt()` work in row-level-security policies.
+- **Storage** (`/storage/v1`, new extension `pg_storage`).
+  - All storage-js calls, signed URLs and signed uploads, and range requests.
+  - Resumable tus uploads, including deferred length and concatenation.
+  - Files are stored on disk, in the database or in any S3-compatible object store (`pg_restapi.storage_backend = s3`, AWS Signature V4).
+  - Image transformations (resize, quality, WebP/JPEG/PNG output). Only royalty-free formats are handled; AVIF, HEIC and JPEG XL are refused.
+- **Realtime** (`/realtime/v1/websocket`): Phoenix channels.
+  - Database change events filtered by each user's row-level security, now including `TRUNCATE`.
+  - Broadcast, including Broadcast from the database and replay of stored messages.
+  - Presence, `replication_ready`, and permessage-deflate compression.
+  - Needs `wal_level = logical`.
+- **Edge-function equivalent** (`/functions/v1/<name>`): calls a database function, so `supabase.functions.invoke()` works.
+- **Native TLS:** `pg_restapi.ssl = on` serves `https://` and `wss://`, plus gRPC over TLS on the OTLP port, without a proxy. Certificates reload on SIGHUP.
+- **CLI:** `alohadb migration new|up|status|repair`, `alohadb gen types typescript` and `alohadb gen keys` (`pip install "alohadb[cli]"`).
+- **Not supported:** the Studio dashboard, `signInWithIdToken`, passkey sign-in (WebAuthn works as a second factor), SAML encrypted assertions and Single Logout.
+- **Behaviour change for TRUNCATE:** realtime subscribers to `*` now also receive `TRUNCATE` events.
+- **Behaviour change for MFA:** once a user has a verified factor, enrolling or removing a factor needs an `aal2` session.
+- **Release builds:** they now include libxml2 (SAML), libpng, libjpeg-turbo and libwebp (image transformations).
+- **Upgrading:** a binary swap from 21.4.x, with no catalog change. Run `ALTER EXTENSION pg_restapi UPDATE` where it is used; `pg_auth` and `pg_storage` are new (`CREATE EXTENSION`).
 
 ### 21.4.1 — November 2026
 

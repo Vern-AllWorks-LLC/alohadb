@@ -1,0 +1,182 @@
+-- pg_auth: SAML 2.0 single sign-on.  SQL helpers, the HTTP endpoints, and the
+-- C verifier on fixed messages signed by contrib/pg_auth/test/saml_idp.py
+-- (signature checks do not depend on the clock; the protocol's time checks
+-- are covered by test/saml_e2e.mjs).  Without libxml2 the expected output
+-- is pg_auth_saml_1.out.
+SET client_min_messages = warning;
+CREATE EXTENSION pg_auth CASCADE;
+RESET client_min_messages;
+SET pg_restapi.jwt_secret = 'regression-secret-0123456789abcdefghijklmnop';
+SELECT auth.configure('api_external_url', 'https://sp.test');
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT auth.configure('uri_allow_list', 'https://app.example.com/**');
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT set_config('test.anon', auth.sign_api_key('anon'), false) IS NOT NULL AS anon_key,
+       set_config('test.service', auth.sign_api_key('service_role'), false) IS NOT NULL AS service_key;
+ anon_key | service_key 
+----------+-------------
+ t        | t
+(1 row)
+
+CREATE SCHEMA samltest;
+CREATE FUNCTION samltest.call(m text, p text, q jsonb, b text, key text DEFAULT 'anon', ctype text DEFAULT 'application/json')
+RETURNS auth.http_response LANGUAGE sql AS $$
+  SELECT * FROM auth.http_request(m, p, q,
+    jsonb_build_object('apikey', current_setting('test.' || key), 'content-type', ctype,
+                       'authorization', 'Bearer ' || current_setting('test.' || key)),
+    b, '192.0.2.10')
+$$;
+GRANT USAGE ON SCHEMA samltest TO auth_admin;
+-- ----------------------------------------------------------------
+-- helpers (no libxml2 needed)
+-- ----------------------------------------------------------------
+SELECT auth._deflate_stored('\x616263'::bytea) AS abc, auth._deflate_stored(''::bytea) AS empty,
+       length(auth._deflate_stored(convert_to(repeat('x', 70000), 'UTF8'))) AS two_blocks;
+        abc         |    empty     | two_blocks 
+--------------------+--------------+------------
+ \x010300fcff616263 | \x010000ffff |      70010
+(1 row)
+
+SELECT auth._form_decode('SAMLResponse=a%2Bb%3D%3D&RelayState=x+y&RelayState=dup&empty=&%C3%A9=%E2%82%AC&novalue');
+                                     _form_decode                                     
+--------------------------------------------------------------------------------------
+ {"é": "€", "empty": "", "novalue": "", "RelayState": "x y", "SAMLResponse": "a+b=="}
+(1 row)
+
+SELECT auth._form_decode('bad=%FF') AS invalid_utf8, auth._form_decode('') AS empty;
+ invalid_utf8 | empty 
+--------------+-------
+              | {}
+(1 row)
+
+SELECT auth._saml_time('2026-01-02T03:04:05Z') = '2026-01-02 03:04:05+00' AS utc,
+       auth._saml_time('2026-01-02T03:04:05.123+02:00') = '2026-01-02 01:04:05.123+00' AS offset,
+       auth._saml_time('now') AS word, auth._saml_time('2026-01-02T03:04:05') AS no_zone,
+       auth._saml_time('2026-13-02T03:04:05Z') AS bad_month;
+ utc | offset | word | no_zone | bad_month 
+-----+--------+------+---------+-----------
+ t   | t      |      |         | 
+(1 row)
+
+SELECT auth._sso_domain_list('["Example.ORG", " example.net ", "example.org"]');
+     _sso_domain_list      
+---------------------------
+ {example.org,example.net}
+(1 row)
+
+SELECT auth._sso_domain_list('["not a domain"]');
+ERROR:  invalid domain name: not a domain
+DETAIL:  {"extra": null, "status": 400, "error_code": "validation_failed"}
+CONTEXT:  PL/pgSQL function auth._raise(integer,text,text,jsonb) line 3 at RAISE
+SQL statement "SELECT auth._raise(400, 'validation_failed', 'invalid domain name: ' || COALESCE(d, 'null'))"
+PL/pgSQL function auth._sso_domain_list(jsonb) line 15 at PERFORM
+SELECT auth._sso_domain_list('"example.org"');
+ERROR:  domains must be an array of (at most 100) domain names
+DETAIL:  {"extra": null, "status": 400, "error_code": "validation_failed"}
+CONTEXT:  PL/pgSQL function auth._raise(integer,text,text,jsonb) line 3 at RAISE
+SQL statement "SELECT auth._raise(400, 'validation_failed', 'domains must be an array of (at most 100) domain names')"
+PL/pgSQL function auth._sso_domain_list(jsonb) line 10 at PERFORM
+SELECT auth._saml_check_mapping('{"keys": {"email": {"name": "mail"}, "g": {"names": ["a", "b"], "array": true}}}') IS NOT NULL;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT auth._saml_check_mapping('{"keys": {"email": {"name": 1}}}');
+ERROR:  invalid attribute_mapping for key email
+DETAIL:  {"extra": null, "status": 400, "error_code": "validation_failed"}
+CONTEXT:  PL/pgSQL function auth._raise(integer,text,text,jsonb) line 3 at RAISE
+SQL statement "SELECT auth._raise(400, 'validation_failed', 'invalid attribute_mapping for key ' || e.key)"
+PL/pgSQL function auth._saml_check_mapping(jsonb) line 19 at PERFORM
+SELECT auth._saml_check_name_id_format('urn:oasis:names:tc:SAML:2.0:nameid-format:persistent'),
+       auth._saml_check_name_id_format('');
+              _saml_check_name_id_format              | _saml_check_name_id_format 
+------------------------------------------------------+----------------------------
+ urn:oasis:names:tc:SAML:2.0:nameid-format:persistent | 
+(1 row)
+
+SELECT auth._saml_check_name_id_format('email');
+ERROR:  name_id_format must be a SAML persistent, transient, emailAddress or unspecified NameID format
+DETAIL:  {"extra": null, "status": 400, "error_code": "validation_failed"}
+CONTEXT:  PL/pgSQL function auth._raise(integer,text,text,jsonb) line 3 at RAISE
+SQL statement "SELECT auth._raise(400, 'validation_failed', 'name_id_format must be a SAML persistent, transient, emailAddress or unspecified NameID format')"
+PL/pgSQL function auth._saml_check_name_id_format(text) line 10 at PERFORM
+SELECT key, value, is_default FROM auth.settings() WHERE key LIKE 'saml%' ORDER BY key;
+            key            | value  | is_default 
+---------------------------+--------+------------
+ saml_allow_idp_initiated  | false  | t
+ saml_allow_sha1           | false  | t
+ saml_certificate          |        | t
+ saml_clock_skew           | 60     | t
+ saml_enabled              | false  | t
+ saml_entity_id            |        | t
+ saml_max_response_size    | 262144 | t
+ saml_metadata_refresh     | 86400  | t
+ saml_private_key          |        | t
+ saml_relay_state_validity | 600    | t
+(10 rows)
+
+SELECT auth.configure('saml_private_key', 'secret-key-material');
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT value FROM auth.settings() WHERE key = 'saml_private_key';
+  value   
+----------
+ ********
+(1 row)
+
+SELECT auth.configure('saml_private_key', NULL);
+ configure 
+-----------
+ 
+(1 row)
+
+-- ----------------------------------------------------------------
+-- endpoints while SAML is off
+-- ----------------------------------------------------------------
+SET ROLE auth_admin;
+SELECT status, body ->> 'error_code', body ->> 'msg' FROM samltest.call('POST', '/sso', '{}', '{"domain": "example.org"}');
+ status |        ?column?        |                           ?column?                           
+--------+------------------------+--------------------------------------------------------------
+    501 | saml_provider_disabled | SAML 2.0 is not available: pg_auth was built without libxml2
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM auth.http_request('GET', '/sso/saml/metadata', '{}', '{}', NULL, NULL);
+ status |        ?column?        
+--------+------------------------
+    501 | saml_provider_disabled
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM samltest.call('GET', '/admin/sso/providers', '{}', NULL, 'service');
+ status |        ?column?        
+--------+------------------------
+    501 | saml_provider_disabled
+(1 row)
+
+SELECT body ->> 'saml_enabled' FROM samltest.call('GET', '/settings', '{}', NULL);
+ ?column? 
+----------
+ false
+(1 row)
+
+RESET ROLE;
+SELECT auth._saml_available() AS saml_available \gset
+\if :saml_available
+\else
+\echo 'pg_auth was built without SAML support: skipping the rest'
+pg_auth was built without SAML support: skipping the rest
+DROP SCHEMA samltest CASCADE;
+NOTICE:  drop cascades to function samltest.call(text,text,jsonb,text,text,text)
+DROP EXTENSION pg_auth;
+\quit

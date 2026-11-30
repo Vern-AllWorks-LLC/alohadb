@@ -157,3 +157,18 @@ ALOHADB_TEST_URL=http://127.0.0.1:8432 ALOHADB_TEST_KEY=ak_... pytest tests/test
 The integration tests need a tenant-bound key; optional variables enable more of them (`ALOHADB_TEST_OTHER_KEY`, `ALOHADB_TEST_INGEST=1`, `ALOHADB_TEST_GRAPH`, `ALOHADB_TEST_TRACES=1`, see the module docstring).
 
 Why httpx: one dependency gives both the sync and the async client the same API, timeouts, connection pooling and a mock transport for tests; the standard library has no async HTTP client.
+
+## Command-line tool
+
+`pip install "alohadb[cli]"` adds the `alohadb` command (it needs psycopg 3 and a database connection from `--db`, `ALOHADB_DB_URL` or `DATABASE_URL`):
+
+```
+alohadb migration new add_profiles         # migrations/<UTC timestamp>_add_profiles.sql
+alohadb migration up                       # apply pending migrations in order, one transaction each
+alohadb migration status                   # applied / pending / CHANGED after it was applied
+alohadb migration repair 20261130085214 --status applied   # record an edited migration as applied
+alohadb gen types typescript --out database.types.ts       # Database type for createClient<Database>()
+alohadb gen keys                           # anon and service_role API keys (superuser connection)
+```
+
+Applied migrations are recorded with a SHA-256 checksum in `alohadb_migrations.schema_migrations`; `up` refuses to run while an applied file has changed, and a failing migration is rolled back. The generated TypeScript follows the layout of Supabase's generated types (Tables with Row/Insert/Update and Relationships, Views, Functions, Enums), so `supabase-js` infers column, embedded-relation and RPC types from it; identity-always and generated columns are typed `never` on insert.

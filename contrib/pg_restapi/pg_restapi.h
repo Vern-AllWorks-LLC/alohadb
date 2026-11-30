@@ -30,11 +30,13 @@
 
 #define RESTAPI_DEFAULT_PORT		8432
 #ifdef WIN32
-/* WaitForMultipleObjects() waits on at most 64 handles, a few are taken */
+/* WaitForMultipleObjects() waits on at most 64 handles, a few are taken;
+ * pg_restapi.max_connections is capped to this */
 #define RESTAPI_MAX_CONNECTIONS		56
 #else
-#define RESTAPI_MAX_CONNECTIONS		64
+#define RESTAPI_MAX_CONNECTIONS		64	/* unused: pg_restapi.max_connections */
 #endif
+#define RESTAPI_DEFAULT_MAX_CONNECTIONS	256
 #define RESTAPI_PATH_PREFIX			"/api/"
 #define RESTAPI_PATH_PREFIX_LEN		5
 #define RESTAPI_MAX_HEADER_SIZE		(64 * 1024)		/* request line + headers */
@@ -43,7 +45,7 @@
 #define RESTAPI_MAX_MAX_BODY_KB		(512 * 1024)	/* stays below MaxAllocSize */
 #define RESTAPI_READ_BUF_SIZE		8192
 #define RESTAPI_WRITE_BUF_SIZE		(1024 * 1024)
-#define RESTAPI_LISTEN_BACKLOG		16
+#define RESTAPI_LISTEN_BACKLOG		128
 #define RESTAPI_POLL_TIMEOUT_MS		1000
 #define RESTAPI_DEFAULT_LIMIT		100
 #define RESTAPI_OTLP_TRACES_PATH	"/v1/traces"
@@ -76,7 +78,17 @@ typedef struct RestApiRequest
 	bool		chunked;			/* Transfer-Encoding: chunked */
 	char		content_type[128];	/* Content-Type header */
 	char		content_encoding[64];	/* Content-Encoding header */
-	char		authorization[1024];	/* Authorization header */
+	char		authorization[8192];	/* Authorization header (JWTs can be long) */
+	char		apikey[8192];		/* apikey header (Supabase-style anon/service key) */
+	char	   *target;				/* full request target incl. query (palloc'd);
+									 * path[] may be truncated for /storage/v1/ */
+	char	   *query;				/* query string after '?' (palloc'd), or NULL */
+	char	   *headers;			/* raw header block, CRLF-separated (palloc'd) */
+	int			headers_len;
+	const char *hdr_start;			/* raw header lines (into the connection's
+									 * read buffer; see restapi_req_header) */
+	const char *hdr_end;			/* final CRLF of the header block */
+	bool		tls;				/* received over TLS (https://) */
 } RestApiRequest;
 
 /* ----------------------------------------------------------------
@@ -89,6 +101,10 @@ typedef struct RestApiResponse
 	char	   *body;				/* response body, palloc'd */
 	int			body_len;			/* length of body */
 	const char *content_type;		/* static string; NULL = application/json */
+	const char *extra_headers;		/* optional extra header lines, each ending
+									 * in CRLF, emitted verbatim; or NULL */
+	char	   *headers;			/* extra header lines, each ending in CRLF,
+									 * palloc'd; NULL if none */
 } RestApiResponse;
 
 /* ----------------------------------------------------------------
@@ -110,7 +126,11 @@ typedef struct RestApiConn
 	int				content_length;	/* declared body length */
 	bool			chunked;		/* Transfer-Encoding: chunked */
 	int				error_status;	/* early error (400/411/413/431), or 0 */
+	int				body_limit;		/* max body bytes for this request (set
+									 * once the headers are in) */
 	struct RestApiH2 *h2;			/* HTTP/2 (gRPC) state, NULL for HTTP/1.1 */
+	struct RestApiWs *ws;			/* WebSocket (Realtime) state, or NULL */
+	struct RestApiTls *tls;			/* TLS state (restapi_tls.c), or NULL */
 } RestApiConn;
 
 /* ----------------------------------------------------------------
@@ -128,6 +148,11 @@ extern char *restapi_otlp_token;
 extern char *restapi_api_token;
 extern char *restapi_allowed_roles;
 extern char *restapi_rpc_schemas;
+extern char *restapi_jwt_secret;
+extern char *restapi_functions_schema;
+extern char *restapi_jwt_aud;
+extern char *restapi_jwt_roles;
+extern int	restapi_jwt_leeway;
 extern int	restapi_otlp_grpc_port;
 
 /* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
@@ -160,6 +185,8 @@ extern Datum pg_restapi_endpoints(PG_FUNCTION_ARGS);
 extern bool http_parse_request(const char *raw, int raw_len,
 							   RestApiRequest *req);
 extern char *http_format_response(RestApiResponse *resp, int *out_len);
+extern char *http_header_value(RestApiRequest *req, const char *name);
+extern char *restapi_req_header(RestApiRequest *req, const char *name);
 
 /* ----------------------------------------------------------------
  * Handler layer (restapi_handler.c)
@@ -214,7 +241,45 @@ extern RestApiResponse *restapi_handle_otlp(RestApiRequest *req,
 #define RESTAPI_RPC_PATH	"/rpc"
 
 extern RestApiResponse *restapi_authenticate(RestApiRequest *req, const char *what);
+extern void restapi_set_request_claims(const char *claims);
+extern RestApiResponse *restapi_error_from_edata(ErrorData *edata);
+
+/* HTTP-triggered functions, /functions/v1/<name> (restapi_functions.c) */
+extern RestApiResponse *restapi_handle_functions(RestApiRequest *req, MemoryContext resp_cxt);
+
+/* JSON Web Tokens (restapi_jwt.c) */
+extern bool restapi_jwt_verify(const char *token, char **role, char **claims, const char **err);
+extern char *restapi_jwt_sign(const char *payload_json, const char *secret);
 extern RestApiResponse *restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt);
+
+/* Supabase-compatible /auth/v1, served by pg_auth (restapi_auth.c) */
+extern RestApiResponse *restapi_handle_auth(RestApiRequest *req, RestApiConn *conn,
+											MemoryContext resp_cxt);
+
+/* ----------------------------------------------------------------
+ * Supabase-compatible Storage API at /storage/v1 (restapi_storage.c)
+ * ---------------------------------------------------------------- */
+
+#define RESTAPI_STORAGE_PREFIX	"/storage/v1/"
+
+extern char *restapi_storage_path;
+extern int	restapi_storage_backend;
+extern int	restapi_storage_max_file_size;	/* kB */
+
+#define RESTAPI_STORAGE_BACKEND_FILE		0
+#define RESTAPI_STORAGE_BACKEND_DATABASE	1
+#define RESTAPI_STORAGE_BACKEND_S3			2	/* restapi_s3.c */
+
+extern void restapi_storage_define_gucs(void);
+extern int	restapi_storage_body_limit(void);
+extern RestApiResponse *restapi_storage_error(int status, const char *code,
+											  const char *message);
+extern RestApiResponse *restapi_handle_storage(RestApiRequest *req,
+											   MemoryContext resp_cxt);
+
+/* verify an HS256 token's signature only (restapi_jwt.c) */
+extern bool restapi_jwt_decode(const char *token, const char *secret,
+							   char **payload_json, const char **err);
 
 /* ----------------------------------------------------------------
  * OTLP/gRPC receiver: HTTP/2 connections (restapi_grpc.c)
@@ -225,5 +290,57 @@ extern uint32 restapi_h2_wait_events(RestApiConn *conn);
 extern bool restapi_h2_read(RestApiConn *conn);
 extern bool restapi_h2_write(RestApiConn *conn);
 extern void restapi_h2_free(RestApiConn *conn);
+
+/* ----------------------------------------------------------------
+ * PostgREST-compatible API at /rest/v1 (restapi_postgrest.c)
+ * ---------------------------------------------------------------- */
+
+#define RESTAPI_REST_PATH	"/rest/v1"
+
+extern char *restapi_rest_schemas;
+extern int	restapi_rest_max_rows;
+extern bool restapi_rest_aggregates;
+
+extern RestApiResponse *restapi_handle_postgrest(RestApiRequest *req, MemoryContext resp_cxt);
+
+/* ----------------------------------------------------------------
+ * Realtime: WebSocket endpoint /realtime/v1/websocket (restapi_ws.c,
+ * restapi_realtime*.c)
+ * ---------------------------------------------------------------- */
+
+extern int	restapi_max_connections;	/* pg_restapi.max_connections */
+
+extern bool restapi_ws_is_upgrade_path(const char *path);
+extern RestApiResponse *restapi_ws_upgrade(RestApiConn *conn, RestApiRequest *req);
+extern uint32 restapi_ws_wait_events(RestApiConn *conn);
+extern bool restapi_ws_read(RestApiConn *conn);
+extern bool restapi_ws_write(RestApiConn *conn);
+extern void restapi_ws_free(RestApiConn *conn);
+extern void restapi_realtime_define_gucs(void);
+extern long restapi_realtime_tick(void);	/* returns ms until the next tick */
+
+/* ----------------------------------------------------------------
+ * TLS (restapi_tls.c) and the socket I/O of all connections
+ * ---------------------------------------------------------------- */
+
+typedef struct RestApiTls RestApiTls;
+
+#define RESTAPI_TLS_CLOSE	0x80000000U	/* restapi_tls_events: close it */
+
+extern bool restapi_ssl;			/* pg_restapi.ssl */
+
+extern void restapi_tls_define_gucs(void);
+extern void restapi_tls_configure(bool worker_start);
+extern bool restapi_tls_active(void);
+extern bool restapi_tls_attach(RestApiConn *conn);
+extern void restapi_tls_close(RestApiConn *conn);
+extern uint32 restapi_tls_wait_events(RestApiConn *conn, uint32 wanted, long *timeout_ms);
+extern uint32 restapi_tls_events(RestApiConn *conn, uint32 events, uint64 round);
+extern bool restapi_tls_pending(RestApiConn *conn, uint64 round);
+
+/* recv()/send() of a client connection, through TLS when it has it */
+extern ssize_t restapi_conn_recv(RestApiConn *conn, void *buf, size_t len);
+extern ssize_t restapi_conn_send(RestApiConn *conn, const void *buf, size_t len);
+extern void restapi_conn_send_small(RestApiConn *conn, const char *data, int len);
 
 #endif							/* ALOHADB_RESTAPI_H */

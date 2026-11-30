@@ -66,7 +66,18 @@ char	   *restapi_otlp_token = NULL;
 char	   *restapi_api_token = NULL;
 char	   *restapi_allowed_roles = NULL;
 char	   *restapi_rpc_schemas = NULL;
+char	   *restapi_jwt_secret = NULL;
+char	   *restapi_functions_schema = NULL;
+char	   *restapi_jwt_aud = NULL;
+char	   *restapi_jwt_roles = NULL;
+int			restapi_jwt_leeway = 30;
 int			restapi_otlp_grpc_port = 0;
+int			restapi_max_connections = RESTAPI_DEFAULT_MAX_CONNECTIONS;
+
+/* PostgREST-compatible API (/rest/v1) */
+char	   *restapi_rest_schemas = NULL;
+int			restapi_rest_max_rows = 1000;
+bool		restapi_rest_aggregates = false;
 
 /* ----------------------------------------------------------------
  * _PG_init
@@ -183,8 +194,50 @@ _PG_init(void)
 							   GUC_LIST_INPUT,
 							   NULL, NULL, NULL);
 
+	DefineCustomStringVariable("pg_restapi.functions_schema",
+							   "Schema of the functions served at /functions/v1/<name>; empty disables them.",
+							   "Each function takes (request jsonb); see the README.",
+							   &restapi_functions_schema,
+							   "",
+							   PGC_SUSET,
+							   0,
+							   NULL, NULL, NULL);
+
+	DefineCustomStringVariable("pg_restapi.jwt_secret",
+							   "HS256 secret for JSON Web Tokens (at least 32 characters); empty disables JWT authentication.",
+							   NULL,
+							   &restapi_jwt_secret,
+							   "",
+							   PGC_SUSET,
+							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
+							   NULL, NULL, NULL);
+	DefineCustomStringVariable("pg_restapi.jwt_aud",
+							   "Required JWT audience (\"aud\" claim); empty accepts any.",
+							   NULL,
+							   &restapi_jwt_aud,
+							   "",
+							   PGC_SUSET,
+							   0,
+							   NULL, NULL, NULL);
+	DefineCustomStringVariable("pg_restapi.jwt_roles",
+							   "Roles a JWT may act as through its \"role\" claim (comma-separated).",
+							   "Superuser roles are always refused.",
+							   &restapi_jwt_roles,
+							   "anon,authenticated,service_role",
+							   PGC_SUSET,
+							   GUC_LIST_INPUT,
+							   NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_restapi.jwt_leeway",
+							"Clock skew allowed when checking JWT exp/nbf.",
+							NULL,
+							&restapi_jwt_leeway,
+							30, 0, 3600,
+							PGC_SUSET,
+							GUC_UNIT_S,
+							NULL, NULL, NULL);
+
 	DefineCustomIntVariable("pg_restapi.otlp_grpc_port",
-							"TCP port for the OTLP/gRPC trace receiver (cleartext HTTP/2); 0 disables it.",
+							"TCP port for the OTLP/gRPC trace receiver (HTTP/2, over TLS when pg_restapi.ssl is on); 0 disables it.",
 							"Read when the background worker starts (server restart).  Listens "
 							"on pg_restapi.listen_address and uses the same ingest function, "
 							"role and token as /v1/traces.",
@@ -200,6 +253,51 @@ _PG_init(void)
 							PGC_SIGHUP,
 							0,
 							NULL, NULL, NULL);
+
+	/* Storage API settings (pg_restapi.storage_*, restapi_storage.c) */
+	restapi_storage_define_gucs();
+	/* PostgREST-compatible API (/rest/v1, restapi_postgrest.c) */
+	DefineCustomStringVariable("pg_restapi.rest_schemas",
+							   "Schemas exposed by the PostgREST-compatible API at /rest/v1 (comma-separated).",
+							   "The first is the default; Accept-Profile / Content-Profile select another.  "
+							   "Empty disables /rest/v1.",
+							   &restapi_rest_schemas,
+							   "public",
+							   PGC_SIGHUP,
+							   GUC_LIST_INPUT,
+							   NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_restapi.rest_max_rows",
+							"Maximum rows returned by one /rest/v1 read (PostgREST db-max-rows); 0 means no limit.",
+							NULL,
+							&restapi_rest_max_rows,
+							1000, 0, INT_MAX,
+							PGC_SIGHUP,
+							0,
+							NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_restapi.rest_aggregates",
+							 "Allow aggregate functions (count(), col.sum(), ...) in /rest/v1 select= (PostgREST db-aggregates-enabled).",
+							 NULL,
+							 &restapi_rest_aggregates,
+							 false,
+							 PGC_SIGHUP,
+							 0,
+							 NULL, NULL, NULL);
+	/* ---- Realtime (WebSocket) and connection limit ---- */
+	DefineCustomIntVariable("pg_restapi.max_connections",
+							"Maximum simultaneous client connections of the pg_restapi worker.",
+							"Read when the background worker starts (server restart).  "
+							"Realtime WebSocket clients keep their connection open.  "
+							"Always at most 56 on Windows.",
+							&restapi_max_connections,
+							RESTAPI_DEFAULT_MAX_CONNECTIONS,
+							8,
+							100000,
+							PGC_SIGHUP,	/* see pg_restapi.otlp_grpc_port */
+							0,
+							NULL, NULL, NULL);
+	restapi_realtime_define_gucs();
+	/* TLS (pg_restapi.ssl*, restapi_tls.c) */
+	restapi_tls_define_gucs();
 
 	if (!process_shared_preload_libraries_in_progress)
 		return;

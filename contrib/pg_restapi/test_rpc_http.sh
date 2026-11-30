@@ -16,7 +16,8 @@
 set -u
 HTTP=$1 DB=${DB:-postgres}
 export PGOPTIONS='-c client_min_messages=warning'
-BASE=http://127.0.0.1:$HTTP
+# RESTAPI_URL overrides the origin (https: also set CURL_CA_BUNDLE)
+BASE=${RESTAPI_URL:-http://127.0.0.1:$HTTP}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail=0
@@ -134,6 +135,90 @@ q "DROP TABLE IF EXISTS public.rpc_items; CREATE TABLE public.rpc_items (id int 
    INSERT INTO public.rpc_items VALUES (1, 'one'); GRANT SELECT ON public.rpc_items TO rpc_acme" >/dev/null
 check "table API with an API key" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KA" "$BASE/api/rpc_items/1")"
 check "table API without credentials" 403 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/rpc_items/1")"
+
+# ---- JWT (Supabase-style: apikey header + Authorization: Bearer <jwt>)
+q "ALTER EXTENSION pg_restapi UPDATE" >/dev/null
+q "ALTER SYSTEM SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'" >/dev/null
+q "SELECT pg_reload_conf()" >/dev/null
+sleep 1
+q "DO \$\$BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
+   DO \$\$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
+   DROP TABLE IF EXISTS public.jwt_notes CASCADE;
+   CREATE TABLE public.jwt_notes (id serial PRIMARY KEY,
+       owner text NOT NULL DEFAULT current_setting('request.jwt.claim.sub', true), body text);
+   ALTER TABLE public.jwt_notes ENABLE ROW LEVEL SECURITY;
+   CREATE POLICY own ON public.jwt_notes USING (owner = current_setting('request.jwt.claim.sub', true));
+   GRANT SELECT, INSERT ON public.jwt_notes TO authenticated; GRANT USAGE ON SEQUENCE public.jwt_notes_id_seq TO authenticated;
+   CREATE OR REPLACE FUNCTION public.jwt_add_note(body text) RETURNS int LANGUAGE sql
+       AS 'INSERT INTO public.jwt_notes (body) VALUES (body) RETURNING id';
+   CREATE OR REPLACE FUNCTION public.jwt_my_notes() RETURNS SETOF public.jwt_notes LANGUAGE sql STABLE
+       AS 'SELECT * FROM public.jwt_notes ORDER BY id';
+   CREATE OR REPLACE FUNCTION public.jwt_whoami() RETURNS jsonb LANGUAGE sql STABLE
+       AS \$f\$SELECT jsonb_build_object('role', current_user, 'sub', current_setting('request.jwt.claim.sub', true),
+                                      'email', current_setting('request.jwt.claim.email', true),
+                                      'claims', current_setting('request.jwt.claims', true)::jsonb)\$f\$" >/dev/null
+sign() { q "SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'; SELECT pg_restapi_jwt_sign('$1')" | tail -1; }
+T1=$(sign '{"role": "authenticated", "sub": "user-1", "email": "a@x.io", "exp": 4102444800}')
+T2=$(sign '{"role": "authenticated", "sub": "user-2", "exp": 4102444800}')
+TA=$(sign '{"role": "anon", "exp": 4102444800}')
+TX=$(sign '{"role": "authenticated", "sub": "user-1", "exp": 1000}')
+TS=$(sign '{"role": "otto", "sub": "boss", "exp": 4102444800}')
+rpcj() { curl -s -o "$tmp/out" -w '%{http_code}' --max-time 30 "${@:3}" -H 'Content-Type: application/json' -X POST --data-binary "$2" "$BASE/rpc/$1"; }
+check "jwt: whoami" 200 "$(rpcj jwt_whoami '{}' -H "Authorization: Bearer $T1")"
+check "jwt: role and sub from claims" "authenticated user-1 a@x.io" "$(js "d['role']+' '+d['sub']+' '+d['email']")"
+check "jwt: add note" 200 "$(rpcj jwt_add_note '{"body": "mine"}' -H "Authorization: Bearer $T1")"
+check "jwt: owner from sub" "user-1" "$(q "SELECT owner FROM public.jwt_notes ORDER BY id DESC LIMIT 1")"
+check "jwt: user-1 sees own note" 1 "$(rpcj jwt_my_notes '{}' -H "Authorization: Bearer $T1" >/dev/null; js "len(d)")"
+check "jwt: user-2 sees nothing (RLS)" 0 "$(rpcj jwt_my_notes '{}' -H "Authorization: Bearer $T2" >/dev/null; js "len(d)")"
+check "jwt: anon via apikey header only" 200 "$(rpcj jwt_whoami '{}' -H "apikey: $TA")"
+check "jwt: anon role" "anon" "$(js "d['role']")"
+check "jwt: Authorization wins over apikey" "authenticated" "$(rpcj jwt_whoami '{}' -H "apikey: $TA" -H "Authorization: Bearer $T2" >/dev/null; js "d['role']")"
+check "jwt: anon has no table access" 403 "$(rpcj jwt_my_notes '{}' -H "apikey: $TA")"
+check "jwt: expired" 401 "$(rpcj jwt_whoami '{}' -H "Authorization: Bearer $TX")"
+check "jwt: expired message" "JWT expired" "$(js "d['error']")"
+check "jwt: tampered" 401 "$(rpcj jwt_whoami '{}' -H "Authorization: Bearer ${T1%?}A")"
+check "jwt: role not in jwt_roles" 401 "$(rpcj jwt_whoami '{}' -H "Authorization: Bearer $TS")"
+check "jwt: claims do not leak into an API-key request" '{}' "$(rpc "$KA" jwt_whoami '{}' >/dev/null; js "json.dumps(d['claims'])")"
+q "ALTER SYSTEM RESET pg_restapi.jwt_secret" >/dev/null
+q "SELECT pg_reload_conf()" >/dev/null
+q "DROP TABLE public.jwt_notes CASCADE; DROP FUNCTION public.jwt_whoami(), public.jwt_add_note(text)" >/dev/null 2>&1
+
+# ---- HTTP-triggered functions (/functions/v1/<name>)
+q "ALTER SYSTEM SET pg_restapi.functions_schema = 'functions'" >/dev/null
+q "ALTER SYSTEM SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'" >/dev/null
+q "SELECT pg_reload_conf()" >/dev/null
+sleep 1
+q "DROP SCHEMA IF EXISTS functions CASCADE; CREATE SCHEMA functions; GRANT USAGE ON SCHEMA functions TO authenticated, anon;
+   CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
+     AS \$f\$SELECT jsonb_build_object('hello', COALESCE(request->'body'->>'name', 'world'),
+                                       'method', request->>'method', 'path', request->>'path',
+                                       'query', request->'query', 'sub', request->'claims'->>'sub', 'role', request->>'role')\$f\$;
+   CREATE FUNCTION functions.echo_text(request jsonb) RETURNS text LANGUAGE sql AS \$f\$SELECT 'got ' || (request->>'body')\$f\$;
+   CREATE FUNCTION functions.teapot(request jsonb) RETURNS pg_restapi_http_response LANGUAGE sql
+     AS \$f\$SELECT ROW(418, '{\"Content-Type\": \"application/xml\"}'::jsonb, '<tea/>')::pg_restapi_http_response\$f\$;
+   CREATE FUNCTION functions.boom(request jsonb) RETURNS jsonb LANGUAGE plpgsql
+     AS \$f\$BEGIN RAISE EXCEPTION 'bad input' USING HINT = 'send a name'; END\$f\$;
+   CREATE FUNCTION functions.nothing(request jsonb) RETURNS void LANGUAGE sql AS 'SELECT';
+   CREATE FUNCTION functions.secret(request jsonb) RETURNS text LANGUAGE sql AS \$f\$SELECT 'classified'\$f\$;
+   REVOKE EXECUTE ON FUNCTION functions.secret(jsonb) FROM PUBLIC" >/dev/null
+TU=$(q "SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'; SELECT pg_restapi_jwt_sign('{\"role\": \"authenticated\", \"sub\": \"fn-user\", \"exp\": 4102444800}')" | tail -1)
+fn() { curl -s -o "$tmp/out" -w '%{http_code} %{content_type}' --max-time 30 -H "Authorization: Bearer $TU" "$@"; }
+check "fn: json in/out" "200 application/json" "$(fn -H 'Content-Type: application/json' --data-binary '{"name": "Ada"}' "$BASE/functions/v1/hello/sub/path?x=1&y=two+words")"
+check "fn: request object" "Ada POST /sub/path two words fn-user authenticated" "$(js "' '.join([d['hello'], d['method'], d['path'], d['query']['y'], d['sub'], d['role']])")"
+check "fn: dashes map to underscores" 200 "$(fn --data-binary 'hi' "$BASE/functions/v1/echo-text" | cut -d' ' -f1)"
+check "fn: text result" "got hi" "$(cat "$tmp/out")"
+check "fn: custom status + content type" "418 application/xml" "$(fn "$BASE/functions/v1/teapot")"
+check "fn: raised error" 400 "$(fn "$BASE/functions/v1/boom" | cut -d' ' -f1)"
+check "fn: error hint" "send a name" "$(js "d['hint']")"
+check "fn: void -> 204" 204 "$(fn -X POST "$BASE/functions/v1/nothing" | cut -d' ' -f1)"
+check "fn: no EXECUTE -> 404" 404 "$(fn "$BASE/functions/v1/secret" | cut -d' ' -f1)"
+check "fn: unknown function" 404 "$(fn "$BASE/functions/v1/nope" | cut -d' ' -f1)"
+check "fn: bad name" 400 "$(fn "$BASE/functions/v1/a%2e%2e" | cut -d' ' -f1)"
+check "fn: needs credentials" 403 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/functions/v1/hello")"
+q "ALTER SYSTEM RESET pg_restapi.functions_schema" >/dev/null
+q "ALTER SYSTEM RESET pg_restapi.jwt_secret" >/dev/null
+q "SELECT pg_reload_conf()" >/dev/null
+q "DROP SCHEMA functions CASCADE" >/dev/null 2>&1
 
 # ---- cleanup
 q "DROP TABLE public.rpc_items, rpc_people, rpc_knows CASCADE; SELECT graph_drop('rpcg');

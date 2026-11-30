@@ -48,6 +48,7 @@ subdir('pg_approx')
 if host_system != 'windows'
   subdir('pg_branch')
 endif
+subdir('pg_auth')
 subdir('pg_cache')
 subdir('pg_kv')
 subdir('pg_agenttrace')
@@ -79,6 +80,7 @@ if host_system != 'windows'
   subdir('pg_remote_config')
 endif
 subdir('pg_restapi')
+subdir('pg_storage')
 subdir('pg_scale')
 subdir('pg_schema_change')
 subdir('pg_ftsearch')

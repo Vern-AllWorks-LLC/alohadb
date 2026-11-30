@@ -20,12 +20,17 @@
  *	  array (rows as objects), others with the JSON value; void with null.
  *	  GET /rpc lists the callable functions with their arguments.
  *
- *	  Authentication (shared with the /api/ table endpoints), first match:
+ *	  Authentication (shared by all endpoints), first match (the "apikey"
+ *	  header is used when there is no Authorization bearer token):
  *	    1. "Authorization: Bearer ak_..." naming a live key in
  *	       pg_restapi_api_keys -> that key's role (X-PG-Role is ignored);
  *	       an unknown, expired or revoked ak_ key -> 401;
- *	    2. pg_restapi.api_token set -> the bearer token must equal it (401);
- *	    3. X-PG-Role (must be in pg_restapi.allowed_roles) or
+ *	    2. a JWT (header.payload.signature) when pg_restapi.jwt_secret is
+ *	       set -> verified (HS256, exp/nbf/aud), role from its "role" claim
+ *	       (must be in pg_restapi.jwt_roles), claims exposed as
+ *	       request.jwt.claims; invalid -> 401;
+ *	    3. pg_restapi.api_token set -> the bearer token must equal it (401);
+ *	    4. X-PG-Role (must be in pg_restapi.allowed_roles) or
  *	       pg_restapi.default_role; with neither -> 403.
  *	  Requests never run as a superuser role.
  *
@@ -86,8 +91,8 @@ http_status_for_sqlstate(int sqlerrcode)
 	return 500;
 }
 
-static RestApiResponse *
-error_from_edata(ErrorData *edata)
+RestApiResponse *
+restapi_error_from_edata(ErrorData *edata)
 {
 	StringInfoData buf;
 	RestApiResponse *resp = palloc0(sizeof(RestApiResponse));
@@ -131,6 +136,22 @@ bearer_token(const char *authorization)
 	while (*t == ' ')
 		t++;
 	return *t ? t : NULL;
+}
+
+/* header.payload.signature with base64url parts */
+static bool
+looks_like_jwt(const char *t)
+{
+	int			dots = 0;
+
+	for (; *t; t++)
+	{
+		if (*t == '.')
+			dots++;
+		else if (!(isalnum((unsigned char) *t) || *t == '-' || *t == '_'))
+			return false;
+	}
+	return dots == 2;
 }
 
 /* Is name listed in pg_restapi.allowed_roles? (default_role always is) */
@@ -211,13 +232,27 @@ restapi_authenticate(RestApiRequest *req, const char *what)
 {
 	const char *token = bearer_token(req->authorization);
 	char	   *role = NULL;
+	char	   *claims = NULL;
 	char	   *cmd;
+
+	/* Supabase clients send the anon/service key as "apikey" and the user
+	 * session as "Authorization: Bearer"; the latter wins when present. */
+	if (token == NULL && req->apikey[0] != '\0')
+		token = req->apikey;
 
 	if (token && strncmp(token, API_KEY_PREFIX, strlen(API_KEY_PREFIX)) == 0)
 	{
 		role = api_key_role(token);
 		if (role == NULL)
 			return restapi_error_response(401, "invalid, expired or revoked API key");
+	}
+	else if (token && looks_like_jwt(token) &&
+			 restapi_jwt_secret && restapi_jwt_secret[0] != '\0')
+	{
+		const char *err;
+
+		if (!restapi_jwt_verify(token, &role, &claims, &err))
+			return restapi_error_response(401, err);
 	}
 	else
 	{
@@ -244,7 +279,30 @@ restapi_authenticate(RestApiRequest *req, const char *what)
 	if (superuser())
 		return restapi_error_response(403, "refusing to serve requests as a superuser role");
 	strlcpy(req->role, role, NAMEDATALEN);
+	restapi_set_request_claims(claims);
 	return NULL;
+}
+
+/*
+ * Make the JWT claims visible to SQL for the rest of the transaction,
+ * PostgREST-style: request.jwt.claims (JSON) and request.jwt.claim.sub /
+ * .role / .email.  Without a JWT they are set to empty values, so a policy
+ * can never see claims left over from another request.
+ */
+void
+restapi_set_request_claims(const char *claims)
+{
+	Oid			argtypes[1] = {TEXTOID};
+	Datum		values[1];
+
+	values[0] = CStringGetTextDatum(claims ? claims : "{}");
+	if (SPI_execute_with_args(
+							  "SELECT pg_catalog.set_config('request.jwt.claims', $1, true), "
+							  "pg_catalog.set_config('request.jwt.claim.sub', COALESCE($1::jsonb ->> 'sub', ''), true), "
+							  "pg_catalog.set_config('request.jwt.claim.role', COALESCE($1::jsonb ->> 'role', ''), true), "
+							  "pg_catalog.set_config('request.jwt.claim.email', COALESCE($1::jsonb ->> 'email', ''), true)",
+							  1, argtypes, values, NULL, false, 1) != SPI_OK_SELECT)
+		elog(ERROR, "could not set request.jwt.claims");
 }
 
 /* ----------------------------------------------------------------
@@ -589,7 +647,7 @@ restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt)
 
 	if (edata)
 	{
-		resp = error_from_edata(edata);
+		resp = restapi_error_from_edata(edata);
 		if (resp->status_code >= 500)
 			ereport(LOG,
 					(errmsg("pg_restapi: RPC %s failed: %s", fname ? fname : "list",

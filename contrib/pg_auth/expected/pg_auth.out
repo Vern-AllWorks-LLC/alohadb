@@ -1,0 +1,890 @@
+-- pg_auth: SQL layer.  The HTTP API itself (auth.http_request) is called
+-- directly here, as pg_restapi does, running as auth_admin.
+SET client_min_messages = warning;
+CREATE EXTENSION pg_auth CASCADE;
+RESET client_min_messages;
+-- roles
+SELECT rolname, rolsuper, rolcanlogin, rolbypassrls FROM pg_roles
+ WHERE rolname IN ('anon', 'authenticated', 'service_role', 'auth_admin') ORDER BY 1;
+    rolname    | rolsuper | rolcanlogin | rolbypassrls 
+---------------+----------+-------------+--------------
+ anon          | f        | f           | f
+ auth_admin    | f        | f           | f
+ authenticated | f        | f           | f
+ service_role  | f        | f           | t
+(4 rows)
+
+-- nobody but auth_admin (and superusers) can read the tables
+SELECT has_table_privilege('authenticated', 'auth.users', 'SELECT') AS users,
+       has_table_privilege('anon', 'auth.config', 'SELECT') AS config,
+       has_table_privilege('service_role', 'auth.providers', 'SELECT') AS providers,
+       has_table_privilege('auth_admin', 'auth.users', 'SELECT') AS admin_users,
+       has_function_privilege('anon', 'auth.uid()', 'EXECUTE') AS uid,
+       has_function_privilege('anon', 'auth.http_request(text,text,jsonb,jsonb,text,text)', 'EXECUTE') AS http,
+       has_function_privilege('auth_admin', 'auth.configure(text,text)', 'EXECUTE') AS admin_configure;
+ users | config | providers | admin_users | uid | http | admin_configure 
+-------+--------+-----------+-------------+-----+------+-----------------
+ f     | f      | f         | t           | t   | f    | f
+(1 row)
+
+-- ----------------------------------------------------------------
+-- helpers
+-- ----------------------------------------------------------------
+-- HOTP test values of RFC 4226 (appendix D)
+SELECT c, auth._hotp(convert_to('12345678901234567890', 'UTF8'), c) FROM generate_series(0, 4) c;
+ c | _hotp  
+---+--------
+ 0 | 755224
+ 1 | 287082
+ 2 | 359152
+ 3 | 969429
+ 4 | 338314
+(5 rows)
+
+-- TOTP (RFC 6238 appendix B, SHA-1, 8 digits) at T = 59 s and 1111111109 s
+SELECT auth._hotp(convert_to('12345678901234567890', 'UTF8'), 59 / 30, 8),
+       auth._hotp(convert_to('12345678901234567890', 'UTF8'), 1111111109 / 30, 8);
+  _hotp   |  _hotp   
+----------+----------
+ 94287082 | 07081804
+(1 row)
+
+SELECT auth._base32_encode('\x48656c6c6f21deadbeef'::bytea),
+       auth._base32_decode(auth._base32_encode('\x48656c6c6f21deadbeef'::bytea)) = '\x48656c6c6f21deadbeef'::bytea;
+  _base32_encode  | ?column? 
+------------------+----------
+ JBSWY3DPEHPK3PXP | t
+(1 row)
+
+SELECT auth._b64url('\xfbff'::bytea), auth._b64url_decode('-_8') = '\xfbff'::bytea;
+ _b64url | ?column? 
+---------+----------
+ -_8     | t
+(1 row)
+
+SELECT auth._urlencode('a b&c=d/é~'), auth._form('{"x": "1 2", "y": null, "z": "ü"}');
+       _urlencode        |      _form       
+-------------------------+------------------
+ a%20b%26c%3Dd%2F%C3%A9~ | x=1%202&z=%C3%BC
+(1 row)
+
+SELECT auth._url_with_query('http://h/p?a=1#frag', '{"code": "x"}'),
+       auth._url_with_fragment('http://h/p#old', '{"access_token": "t"}');
+    _url_with_query    |    _url_with_fragment     
+-----------------------+---------------------------
+ http://h/p?a=1&code=x | http://h/p#access_token=t
+(1 row)
+
+SELECT auth._parse_duration('24h'), auth._parse_duration('1h30m'), auth._parse_duration('90s');
+ _parse_duration | _parse_duration  | _parse_duration 
+-----------------+------------------+-----------------
+ @ 24 hours      | @ 1 hour 30 mins | @ 1 min 30 secs
+(1 row)
+
+SELECT auth._secure_eq('abc', 'abc'), auth._secure_eq('abc', 'abd'), auth._secure_eq(NULL, 'x');
+ _secure_eq | _secure_eq | _secure_eq 
+------------+------------+------------
+ t          | f          | f
+(1 row)
+
+SELECT length(auth._random_digits(6)), auth._random_digits(8) ~ '^[0-9]{8}$';
+ length | ?column? 
+--------+----------
+      6 | t
+(1 row)
+
+SELECT auth._html_escape('<a href="x">&''</a>');
+                   _html_escape                   
+--------------------------------------------------
+ &lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;
+(1 row)
+
+-- redirect allow-list
+SELECT auth.configure('site_url', 'https://app.example.com');
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT auth.configure('uri_allow_list', 'https://*.example.org/cb, myapp://login, http://localhost:3000/**');
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT u, auth._redirect_allowed(u)
+FROM unnest(ARRAY[
+  'https://app.example.com/welcome',
+  'https://app.example.com.evil.net/',
+  'https://evil.net/?https://app.example.com',
+  'https://user@app.example.com/',
+  'https://a.example.org/cb',
+  'https://a.b.example.org/cb',
+  'https://a.example.org/cb/../x',
+  'myapp://login',
+  'myapp://login?next=1',
+  'myapp://loginx',
+  'http://localhost:3000/a/b?c=d',
+  'http://localhost:30000/',
+  'javascript:alert(1)',
+  '//evil.net',
+  'https://app.example.com\@evil.net']) u;
+                     u                     | _redirect_allowed 
+-------------------------------------------+-------------------
+ https://app.example.com/welcome           | t
+ https://app.example.com.evil.net/         | f
+ https://evil.net/?https://app.example.com | f
+ https://user@app.example.com/             | f
+ https://a.example.org/cb                  | t
+ https://a.b.example.org/cb                | f
+ https://a.example.org/cb/../x             | f
+ myapp://login                             | t
+ myapp://login?next=1                      | t
+ myapp://loginx                            | f
+ http://localhost:3000/a/b?c=d             | t
+ http://localhost:30000/                   | f
+ javascript:alert(1)                       | f
+ //evil.net                                | f
+ https://app.example.com\@evil.net         | f
+(15 rows)
+
+SELECT auth._redirect_target('https://evil.net/'), auth._redirect_target(NULL);
+    _redirect_target     |    _redirect_target     
+-------------------------+-------------------------
+ https://app.example.com | https://app.example.com
+(1 row)
+
+-- configure() checks its input
+SELECT auth.configure('no_such_setting', 'x');
+ERROR:  unknown pg_auth setting "no_such_setting"
+HINT:  SELECT * FROM auth.settings() lists them.
+CONTEXT:  PL/pgSQL function auth.configure(text,text) line 6 at RAISE
+SELECT auth.configure('jwt_exp', 'soon');
+ERROR:  setting "jwt_exp" must be a non-negative integer
+CONTEXT:  PL/pgSQL function auth.configure(text,text) line 20 at RAISE
+SELECT auth.configure('mailer_autoconfirm', 'maybe');
+ERROR:  invalid input syntax for type boolean: "maybe"
+CONTEXT:  SQL statement "SELECT p_value::boolean"
+PL/pgSQL function auth.configure(text,text) line 17 at PERFORM
+SELECT auth.configure('site_url', 'ftp://x');
+ERROR:  setting "site_url" must be an http(s) URL
+CONTEXT:  PL/pgSQL function auth.configure(text,text) line 24 at RAISE
+SELECT auth.configure('smtp_tls', 'sometimes');
+ERROR:  smtp_tls must be require, try or off
+CONTEXT:  PL/pgSQL function auth.configure(text,text) line 30 at RAISE
+SELECT auth.configure('smtp_pass', 'hunter2');
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT key, value, is_default FROM auth.settings() WHERE key IN ('smtp_pass', 'jwt_exp', 'site_url');
+    key    |          value          | is_default 
+-----------+-------------------------+------------
+ jwt_exp   | 3600                    | t
+ site_url  | https://app.example.com | f
+ smtp_pass | ********                | f
+(3 rows)
+
+-- RLS helpers read the request's JWT claims (set by pg_restapi)
+SELECT auth.uid(), auth.role(), auth.email(), auth.jwt();
+ uid | role | email | jwt 
+-----+------+-------+-----
+     |      |       | {}
+(1 row)
+
+BEGIN;
+SELECT set_config('request.jwt.claims', '{"sub": "8d3c6f0e-1a52-4c49-a8c6-6b7c2b0d2f11", "role": "authenticated", "email": "x@example.com", "aal": "aal2"}', true);
+                                                    set_config                                                     
+-------------------------------------------------------------------------------------------------------------------
+ {"sub": "8d3c6f0e-1a52-4c49-a8c6-6b7c2b0d2f11", "role": "authenticated", "email": "x@example.com", "aal": "aal2"}
+(1 row)
+
+SELECT auth.uid(), auth.role(), auth.email(), auth.jwt() ->> 'aal';
+                 uid                  |     role      |     email     | ?column? 
+--------------------------------------+---------------+---------------+----------
+ 8d3c6f0e-1a52-4c49-a8c6-6b7c2b0d2f11 | authenticated | x@example.com | aal2
+(1 row)
+
+ROLLBACK;
+-- ----------------------------------------------------------------
+-- the HTTP API
+-- ----------------------------------------------------------------
+SET pg_restapi.jwt_secret = 'regression-secret-0123456789abcdefghijklmnop';
+SELECT auth.configure('api_external_url', 'https://db.example.com');
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT auth.configure('uri_allow_list', 'https://app.example.com/**');
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT set_config('test.anon', auth.sign_api_key('anon'), false) IS NOT NULL AS anon_key,
+       set_config('test.service', auth.sign_api_key('service_role'), false) IS NOT NULL AS service_key;
+ anon_key | service_key 
+----------+-------------
+ t        | t
+(1 row)
+
+SELECT auth.sign_api_key('authenticated');
+ERROR:  API keys are for the anon and service_role roles
+CONTEXT:  PL/pgSQL function auth.sign_api_key(text,interval) line 6 at RAISE
+-- call(method, path, query, body[, bearer]): as pg_restapi would
+CREATE SCHEMA authtest;
+CREATE FUNCTION authtest.call(m text, p text, q jsonb, b jsonb, bearer text DEFAULT NULL)
+RETURNS auth.http_response LANGUAGE sql AS $$
+  SELECT * FROM auth.http_request(m, p, q,
+    jsonb_build_object('apikey', current_setting('test.anon'), 'user-agent', 'regress',
+                       'authorization', 'Bearer ' || COALESCE(bearer, current_setting('test.anon'))),
+    b::text, '192.0.2.10')
+$$;
+-- the latest mail to an address: its code and link token
+CREATE FUNCTION authtest.mail(addr text, OUT code text, OUT link text, OUT subject text)
+LANGUAGE sql AS $$
+  SELECT substring(body_text FROM 'code: ([0-9]+)'), substring(body_text FROM 'token=(?:pkce_)?([0-9a-f]+)'), subject
+  FROM auth.email_outbox WHERE to_email = addr ORDER BY id DESC LIMIT 1
+$$;
+GRANT USAGE ON SCHEMA authtest TO auth_admin;
+SET ROLE auth_admin;
+SELECT status, body ->> 'name' FROM authtest.call('GET', '/health', '{}', NULL);
+ status | ?column? 
+--------+----------
+    200 | pg_auth
+(1 row)
+
+-- API key required (except for browser redirects and health)
+SELECT status, body ->> 'error_code' FROM auth.http_request('GET', '/settings', '{}', '{}', NULL, NULL);
+ status |  ?column?  
+--------+------------
+    401 | no_api_key
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM auth.http_request('GET', '/settings', '{}', '{"apikey": "x.y.z"}', NULL, NULL);
+ status |  ?column?  
+--------+------------
+    401 | no_api_key
+(1 row)
+
+SELECT status, body -> 'external' ->> 'email', body ->> 'mailer_autoconfirm' FROM authtest.call('GET', '/settings', '{}', NULL);
+ status | ?column? | ?column? 
+--------+----------+----------
+    200 | true     | false
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('GET', '/nope', '{}', NULL);
+ status | ?column?  
+--------+-----------
+    404 | not_found
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM auth.http_request('POST', '/signup', '{}',
+  jsonb_build_object('apikey', current_setting('test.anon')), '{not json', NULL);
+ status | ?column? 
+--------+----------
+    400 | bad_json
+(1 row)
+
+-- sign-up with e-mail confirmation
+SELECT status, body ->> 'error_code', body -> 'weak_password' FROM authtest.call('POST', '/signup', '{}', '{"email": "Ann@Example.com", "password": "123"}');
+ status |   ?column?    |                                    ?column?                                     
+--------+---------------+---------------------------------------------------------------------------------
+    422 | weak_password | {"message": "Password should be at least 6 characters.", "reasons": ["length"]}
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/signup', '{}', '{"email": "not-an-email", "password": "secret-1"}');
+ status |       ?column?        
+--------+-----------------------
+    400 | email_address_invalid
+(1 row)
+
+SELECT status, body ->> 'email', body ->> 'email_confirmed_at' IS NULL AS unconfirmed, body -> 'user_metadata',
+       body -> 'app_metadata', jsonb_array_length(body -> 'identities') AS identities, body ? 'access_token' AS session
+  FROM authtest.call('POST', '/signup', '{"redirect_to": "https://app.example.com/hi"}',
+                    '{"email": "Ann@Example.com", "password": "secret-1", "data": {"name": "Ann"}}');
+ status |    ?column?     | unconfirmed |    ?column?     |                   ?column?                    | identities | session 
+--------+-----------------+-------------+-----------------+-----------------------------------------------+------------+---------
+    200 | ann@example.com | t           | {"name": "Ann"} | {"provider": "email", "providers": ["email"]} |          1 | f
+(1 row)
+
+SELECT to_email, subject, status, body_text ~ 'code: [0-9]{6}' AS has_code,
+       body_text ~ 'https://db\.example\.com/auth/v1/verify\?' AS has_link,
+       body_text ~ 'redirect_to=https%3A%2F%2Fapp\.example\.com%2Fhi' AS has_redirect
+  FROM auth.email_outbox;
+    to_email     |       subject        | status  | has_code | has_link | has_redirect 
+-----------------+----------------------+---------+----------+----------+--------------
+ ann@example.com | Confirm your sign-up | pending | t        | t        | t
+(1 row)
+
+-- only hashes are stored
+SELECT token_type, length(token_hash), length(otp_hash), relates_to,
+       token_hash <> (SELECT link FROM authtest.mail('ann@example.com')) AS hashed
+  FROM auth.one_time_tokens;
+  token_type  | length | length |   relates_to    | hashed 
+--------------+--------+--------+-----------------+--------
+ confirmation |     64 |     64 | ann@example.com | t
+(1 row)
+
+SELECT status, body ->> 'error_code', body ->> 'msg' FROM authtest.call('POST', '/token', '{"grant_type": "password"}',
+  '{"email": "ann@example.com", "password": "secret-1"}');
+ status |      ?column?       |      ?column?       
+--------+---------------------+---------------------
+    400 | email_not_confirmed | Email not confirmed
+(1 row)
+
+-- wrong code, then the right one
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/verify', '{}', '{"type": "signup", "email": "ann@example.com", "token": "000000"}');
+ status |  ?column?   
+--------+-------------
+    403 | otp_expired
+(1 row)
+
+SELECT status, body ->> 'token_type', body ->> 'expires_in', body ? 'refresh_token' AS refresh,
+       body -> 'user' ->> 'email_confirmed_at' IS NOT NULL AS confirmed
+  FROM authtest.call('POST', '/verify', '{}',
+       jsonb_build_object('type', 'signup', 'email', 'ann@example.com', 'token', (SELECT code FROM authtest.mail('ann@example.com'))));
+ status | ?column? | ?column? | refresh | confirmed 
+--------+----------+----------+---------+-----------
+    200 | bearer   | 3600     | t       | t
+(1 row)
+
+SELECT count(*) AS tokens_left FROM auth.one_time_tokens;
+ tokens_left 
+-------------
+           0
+(1 row)
+
+-- an existing confirmed address: same answer as a new sign-up, no session
+SELECT status, body ->> 'email', body -> 'identities', body ? 'access_token' FROM authtest.call('POST', '/signup', '{}',
+  '{"email": "ann@example.com", "password": "other-pass"}');
+ status |    ?column?     | ?column? | ?column? 
+--------+-----------------+----------+----------
+    200 | ann@example.com | []       | f
+(1 row)
+
+-- password sign-in and the access token's claims
+SELECT status, body ->> 'error_code', body ->> 'msg' FROM authtest.call('POST', '/token', '{"grant_type": "password"}',
+  '{"email": "ann@example.com", "password": "wrong"}');
+ status |      ?column?       |         ?column?          
+--------+---------------------+---------------------------
+    400 | invalid_credentials | Invalid login credentials
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "password"}',
+  '{"email": "nobody@example.com", "password": "wrong"}');
+ status |      ?column?       
+--------+---------------------
+    400 | invalid_credentials
+(1 row)
+
+SELECT set_config('test.s1', body::text, false) IS NOT NULL AS signed_in
+  FROM authtest.call('POST', '/token', '{"grant_type": "password"}', '{"email": "ann@example.com", "password": "secret-1"}');
+ signed_in 
+-----------
+ t
+(1 row)
+
+SELECT c ->> 'role', c ->> 'aud', c ->> 'aal', c -> 'amr' -> 0 ->> 'method', c ->> 'email', c ->> 'iss',
+       c ->> 'sub' = (current_setting('test.s1')::jsonb -> 'user' ->> 'id') AS sub, c ? 'session_id',
+       (c ->> 'exp')::bigint - (c ->> 'iat')::bigint AS lifetime, c -> 'user_metadata', c ->> 'is_anonymous'
+  FROM (SELECT public.pg_restapi_jwt_verify(current_setting('test.s1')::jsonb ->> 'access_token') c) x;
+   ?column?    |   ?column?    | ?column? | ?column? |    ?column?     |            ?column?            | sub | ?column? | lifetime |    ?column?     | ?column? 
+---------------+---------------+----------+----------+-----------------+--------------------------------+-----+----------+----------+-----------------+----------
+ authenticated | authenticated | aal1     | password | ann@example.com | https://db.example.com/auth/v1 | t   | t        |     3600 | {"name": "Ann"} | false
+(1 row)
+
+SELECT status, body ->> 'email', body -> 'user_metadata'
+  FROM authtest.call('GET', '/user', '{}', NULL, current_setting('test.s1')::jsonb ->> 'access_token');
+ status |    ?column?     |    ?column?     
+--------+-----------------+-----------------
+    200 | ann@example.com | {"name": "Ann"}
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('GET', '/user', '{}', NULL);   -- the anon key is no session
+ status | ?column? 
+--------+----------
+    403 | bad_jwt
+(1 row)
+
+SELECT status, body -> 'user_metadata' FROM authtest.call('PUT', '/user', '{}', '{"data": {"name": null, "plan": "free"}}',
+  current_setting('test.s1')::jsonb ->> 'access_token');
+ status |     ?column?     
+--------+------------------
+    200 | {"plan": "free"}
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('PUT', '/user', '{}', '{"password": "secret-1"}',
+  current_setting('test.s1')::jsonb ->> 'access_token');
+ status |   ?column?    
+--------+---------------
+    422 | same_password
+(1 row)
+
+-- refresh token rotation and reuse detection
+SELECT set_config('test.s2', body::text, false) IS NOT NULL AS refreshed, status
+  FROM authtest.call('POST', '/token', '{"grant_type": "refresh_token"}',
+       jsonb_build_object('refresh_token', current_setting('test.s1')::jsonb ->> 'refresh_token'));
+ refreshed | status 
+-----------+--------
+ t         |    200
+(1 row)
+
+SELECT (current_setting('test.s2')::jsonb ->> 'refresh_token') <> (current_setting('test.s1')::jsonb ->> 'refresh_token') AS rotated;
+ rotated 
+---------
+ t
+(1 row)
+
+SELECT revoked, parent IS NULL AS root FROM auth.refresh_tokens ORDER BY id;
+ revoked | root 
+---------+------
+ f       | t
+ t       | t
+ f       | f
+(3 rows)
+
+-- within refresh_token_reuse_interval a revoked token still works (concurrent tabs)
+SELECT status FROM authtest.call('POST', '/token', '{"grant_type": "refresh_token"}',
+       jsonb_build_object('refresh_token', current_setting('test.s1')::jsonb ->> 'refresh_token'));
+ status 
+--------
+    200
+(1 row)
+
+RESET ROLE;
+SELECT auth.configure('refresh_token_reuse_interval', '0');
+ configure 
+-----------
+ 
+(1 row)
+
+SET ROLE auth_admin;
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "refresh_token"}',
+       jsonb_build_object('refresh_token', current_setting('test.s1')::jsonb ->> 'refresh_token'));
+ status |          ?column?          
+--------+----------------------------
+    400 | refresh_token_already_used
+(1 row)
+
+-- ... which revoked the whole session
+SELECT count(*) AS sessions FROM auth.sessions;
+ sessions 
+----------
+        1
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "refresh_token"}',
+       jsonb_build_object('refresh_token', current_setting('test.s2')::jsonb ->> 'refresh_token'));
+ status |        ?column?         
+--------+-------------------------
+    400 | refresh_token_not_found
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('GET', '/user', '{}', NULL, current_setting('test.s2')::jsonb ->> 'access_token');
+ status |     ?column?      
+--------+-------------------
+    403 | session_not_found
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "refresh_token"}', '{"refresh_token": "made-up"}');
+ status |        ?column?         
+--------+-------------------------
+    400 | refresh_token_not_found
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "id_token"}', '{}');
+ status |     ?column?      
+--------+-------------------
+    400 | provider_disabled
+(1 row)
+
+-- logout
+SELECT set_config('test.s3', body::text, false) IS NOT NULL
+  FROM authtest.call('POST', '/token', '{"grant_type": "password"}', '{"email": "ann@example.com", "password": "secret-1"}');
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT status, body FROM authtest.call('POST', '/logout', '{"scope": "local"}', NULL, current_setting('test.s3')::jsonb ->> 'access_token');
+ status | body 
+--------+------
+    204 | 
+(1 row)
+
+SELECT count(*) AS sessions FROM auth.sessions;
+ sessions 
+----------
+        1
+(1 row)
+
+-- recovery: same answer for unknown addresses; PKCE code exchange
+SELECT status, body FROM authtest.call('POST', '/recover', '{}', '{"email": "ghost@example.com"}');
+ status | body 
+--------+------
+    200 | {}
+(1 row)
+
+SELECT status, body FROM authtest.call('POST', '/recover', '{"redirect_to": "https://app.example.com/reset"}',
+  '{"email": "ann@example.com", "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "code_challenge_method": "s256"}');
+ status | body 
+--------+------
+    200 | {}
+(1 row)
+
+SELECT (SELECT subject FROM authtest.mail('ann@example.com')), (SELECT link FROM authtest.mail('ann@example.com')) IS NOT NULL;
+       subject       | ?column? 
+---------------------+----------
+ Reset your password | t
+(1 row)
+
+-- the e-mailed link (GET /verify) redirects with an authorization code
+SELECT status, split_part(headers ->> 'Location', '?', 1) AS location,
+       set_config('test.code', substring(headers ->> 'Location' FROM '[?&]code=([^&#]+)'), false) IS NOT NULL AS has_code
+  FROM auth.http_request('GET', '/verify', jsonb_build_object('type', 'recovery',
+         'token', 'pkce_' || (SELECT link FROM authtest.mail('ann@example.com'))), '{}', NULL, '192.0.2.10');
+ status |           location            | has_code 
+--------+-------------------------------+----------
+    303 | https://app.example.com/reset | t
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "pkce"}',
+  jsonb_build_object('auth_code', current_setting('test.code'), 'code_verifier', 'wrong-verifier-wrong-verifier-wrong-verifier'));
+ status |     ?column?      
+--------+-------------------
+    400 | bad_code_verifier
+(1 row)
+
+-- a failed exchange uses the code up
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "pkce"}',
+  jsonb_build_object('auth_code', current_setting('test.code'), 'code_verifier', 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'));
+ status |       ?column?       
+--------+----------------------
+    404 | flow_state_not_found
+(1 row)
+
+-- the RFC 7636 example verifier/challenge pair, through a fresh link
+RESET ROLE;
+SELECT auth.configure('smtp_max_frequency', '0');
+ configure 
+-----------
+ 
+(1 row)
+
+SET ROLE auth_admin;
+SELECT status FROM authtest.call('POST', '/recover', '{}',
+  '{"email": "ann@example.com", "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "code_challenge_method": "s256"}');
+ status 
+--------
+    200
+(1 row)
+
+SELECT set_config('test.code', substring(headers ->> 'Location' FROM '[?&]code=([^&#]+)'), false) IS NOT NULL AS has_code
+  FROM auth.http_request('GET', '/verify', jsonb_build_object('type', 'recovery',
+         'token', 'pkce_' || (SELECT link FROM authtest.mail('ann@example.com'))), '{}', NULL, '192.0.2.10');
+ has_code 
+----------
+ t
+(1 row)
+
+SELECT status, body -> 'user' ->> 'email', body ? 'access_token'
+  FROM authtest.call('POST', '/token', '{"grant_type": "pkce"}',
+  jsonb_build_object('auth_code', current_setting('test.code'), 'code_verifier', 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'));
+ status |    ?column?     | ?column? 
+--------+-----------------+----------
+    200 | ann@example.com | t
+(1 row)
+
+-- an expired or used link redirects with an error, to the site URL
+SELECT status, headers ->> 'Location' FROM auth.http_request('GET', '/verify',
+  '{"type": "recovery", "token": "deadbeef", "redirect_to": "https://evil.net/"}', '{}', NULL, NULL);
+ status |                                                               ?column?                                                                
+--------+---------------------------------------------------------------------------------------------------------------------------------------
+    303 | https://app.example.com#error=access_denied&error_code=otp_expired&error_description=Email%20link%20is%20invalid%20or%20has%20expired
+(1 row)
+
+-- e-mail OTP sign-in; signups through /otp can be refused
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/otp', '{}', '{"email": "new@example.com", "create_user": false}');
+ status |   ?column?   
+--------+--------------
+    422 | otp_disabled
+(1 row)
+
+SELECT status FROM authtest.call('POST', '/otp', '{}', '{"email": "ann@example.com"}');
+ status 
+--------
+    200
+(1 row)
+
+SELECT status, body -> 'user' ->> 'email', public.pg_restapi_jwt_verify(body ->> 'access_token') -> 'amr' -> 0 ->> 'method'
+  FROM authtest.call('POST', '/verify', '{}',
+       jsonb_build_object('type', 'email', 'email', 'ann@example.com', 'token', (SELECT code FROM authtest.mail('ann@example.com'))));
+ status |    ?column?     | ?column? 
+--------+-----------------+----------
+    200 | ann@example.com | otp
+(1 row)
+
+-- account pre-hijacking: a password set before the address was proven
+-- does not survive the owner's first magic-link sign-in
+SELECT status FROM authtest.call('POST', '/signup', '{}', '{"email": "dave@example.com", "password": "attacker-pw"}');
+ status 
+--------
+    200
+(1 row)
+
+SELECT status FROM authtest.call('POST', '/otp', '{}', '{"email": "dave@example.com"}');
+ status 
+--------
+    200
+(1 row)
+
+SELECT status, body -> 'user' ->> 'email_confirmed_at' IS NOT NULL AS confirmed FROM authtest.call('POST', '/verify', '{}',
+       jsonb_build_object('type', 'email', 'email', 'dave@example.com', 'token', (SELECT code FROM authtest.mail('dave@example.com'))));
+ status | confirmed 
+--------+-----------
+    200 | t
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "password"}',
+  '{"email": "dave@example.com", "password": "attacker-pw"}');
+ status |      ?column?       
+--------+---------------------
+    400 | invalid_credentials
+(1 row)
+
+-- phone OTP needs an SMS hook
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/otp', '{}', '{"phone": "+15555550100"}');
+ status |        ?column?         
+--------+-------------------------
+    422 | phone_provider_disabled
+(1 row)
+
+-- anonymous sign-in is off by default
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/signup', '{}', '{}');
+ status |          ?column?           
+--------+-----------------------------
+    422 | anonymous_provider_disabled
+(1 row)
+
+-- MFA (TOTP)
+SELECT set_config('test.s4', body::text, false) IS NOT NULL
+  FROM authtest.call('POST', '/token', '{"grant_type": "password"}', '{"email": "ann@example.com", "password": "secret-1"}');
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT status, body ->> 'type', body -> 'totp' ->> 'uri' ~ '^otpauth://totp/app\.example\.com:ann%40example\.com\?secret=[A-Z2-7]{32}&issuer=app\.example\.com$' AS uri,
+       set_config('test.factor', body ->> 'id', false) IS NOT NULL
+  FROM authtest.call('POST', '/factors', '{}', '{"factor_type": "totp", "friendly_name": "app"}',
+                    current_setting('test.s4')::jsonb ->> 'access_token');
+ status | ?column? | uri | ?column? 
+--------+----------+-----+----------
+    200 | totp     | t   | t
+(1 row)
+
+SELECT status, set_config('test.challenge', body ->> 'id', false) IS NOT NULL
+  FROM authtest.call('POST', '/factors/' || current_setting('test.factor') || '/challenge', '{}', '{}',
+                    current_setting('test.s4')::jsonb ->> 'access_token');
+ status | ?column? 
+--------+----------
+    200 | t
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/factors/' || current_setting('test.factor') || '/verify', '{}',
+  jsonb_build_object('challenge_id', current_setting('test.challenge'), 'code', 'abcdef'),
+  current_setting('test.s4')::jsonb ->> 'access_token');
+ status |        ?column?         
+--------+-------------------------
+    422 | mfa_verification_failed
+(1 row)
+
+SELECT status, public.pg_restapi_jwt_verify(body ->> 'access_token') ->> 'aal' AS aal,
+       (SELECT array_agg(m ->> 'method' ORDER BY m ->> 'method')
+          FROM jsonb_array_elements(public.pg_restapi_jwt_verify(body ->> 'access_token') -> 'amr') m) AS amr
+  FROM authtest.call('POST', '/factors/' || current_setting('test.factor') || '/verify', '{}',
+       jsonb_build_object('challenge_id', current_setting('test.challenge'),
+                          'code', (SELECT auth._hotp(auth._base32_decode(secret),
+                                                     floor(extract(epoch FROM clock_timestamp()) / 30)::bigint)
+                                     FROM auth.mfa_factors)),
+       current_setting('test.s4')::jsonb ->> 'access_token');
+ status | aal  |       amr       
+--------+------+-----------------
+    200 | aal2 | {password,totp}
+(1 row)
+
+SELECT factor_type, status, last_used_step IS NOT NULL AS replay_guard FROM auth.mfa_factors;
+ factor_type |  status  | replay_guard 
+-------------+----------+--------------
+ totp        | verified | t
+(1 row)
+
+SELECT status, body -> 'factors' -> 0 ->> 'status' FROM authtest.call('GET', '/user', '{}', NULL, current_setting('test.s4')::jsonb ->> 'access_token');
+ status | ?column? 
+--------+----------
+    200 | verified
+(1 row)
+
+-- admin API: service_role only
+SELECT status, body ->> 'error_code' FROM authtest.call('GET', '/admin/users', '{}', NULL);
+ status | ?column?  
+--------+-----------
+    403 | not_admin
+(1 row)
+
+SELECT status, body ->> 'email', body -> 'app_metadata' ->> 'plan', body ->> 'email_confirmed_at' IS NOT NULL
+  FROM authtest.call('POST', '/admin/users', '{}',
+       '{"email": "bob@example.com", "password": "bob-pass-1", "email_confirm": true, "app_metadata": {"plan": "pro"}}',
+       current_setting('test.service'));
+ status |    ?column?     | ?column? | ?column? 
+--------+-----------------+----------+----------
+    200 | bob@example.com | pro      | t
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/admin/users', '{}',
+       '{"email": "bob@example.com", "password": "bob-pass-1"}', current_setting('test.service'));
+ status |   ?column?   
+--------+--------------
+    422 | email_exists
+(1 row)
+
+SELECT status, jsonb_array_length(body -> 'users'), headers ->> 'X-Total-Count', headers ->> 'Link'
+  FROM authtest.call('GET', '/admin/users', '{"page": "1", "per_page": "1"}', NULL, current_setting('test.service'));
+ status | jsonb_array_length | ?column? |                                          ?column?                                          
+--------+--------------------+----------+--------------------------------------------------------------------------------------------
+    200 |                  1 | 3        | </admin/users?page=2&per_page=1>; rel="next", </admin/users?page=3&per_page=1>; rel="last"
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('PUT', '/admin/users/' || (SELECT id FROM auth.users WHERE email = 'bob@example.com'),
+       '{}', '{"role": "auth_admin"}', current_setting('test.service'));
+ status |     ?column?      
+--------+-------------------
+    400 | validation_failed
+(1 row)
+
+SELECT status, body ->> 'banned_until' IS NOT NULL FROM authtest.call('PUT', '/admin/users/' || (SELECT id FROM auth.users WHERE email = 'bob@example.com'),
+       '{}', '{"ban_duration": "1h"}', current_setting('test.service'));
+ status | ?column? 
+--------+----------
+    200 | t
+(1 row)
+
+SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "password"}', '{"email": "bob@example.com", "password": "bob-pass-1"}');
+ status |  ?column?   
+--------+-------------
+    400 | user_banned
+(1 row)
+
+SELECT status, body ->> 'verification_type', body ->> 'email', body ->> 'action_link' ~ '^https://db\.example\.com/auth/v1/verify\?'
+  FROM authtest.call('POST', '/admin/generate_link', '{}', '{"type": "recovery", "email": "bob@example.com"}', current_setting('test.service'));
+ status | ?column? |    ?column?     | ?column? 
+--------+----------+-----------------+----------
+    200 | recovery | bob@example.com | t
+(1 row)
+
+SELECT status, body ->> 'email' FROM authtest.call('DELETE', '/admin/users/' || (SELECT id FROM auth.users WHERE email = 'bob@example.com'),
+       '{}', '{}', current_setting('test.service'));
+ status |    ?column?     
+--------+-----------------
+    200 | bob@example.com
+(1 row)
+
+SELECT count(*) FROM auth.users WHERE email = 'bob@example.com';
+ count 
+-------
+     0
+(1 row)
+
+-- per-address rate limit
+RESET ROLE;
+SELECT auth.configure('rate_limit_verify', '2');
+ configure 
+-----------
+ 
+(1 row)
+
+SET ROLE auth_admin;
+SELECT i, status, body ->> 'error_code' FROM generate_series(1, 3) i,
+  LATERAL auth.http_request('POST', '/verify', '{}', jsonb_build_object('apikey', current_setting('test.anon')),
+                            '{"type": "signup", "email": "zed@example.com", "token": "12345' || i || '"}', '198.51.100.7');
+ i | status |        ?column?         
+---+--------+-------------------------
+ 1 |    403 | otp_expired
+ 2 |    403 | otp_expired
+ 3 |    429 | over_request_rate_limit
+(3 rows)
+
+RESET ROLE;
+-- audit log
+SELECT payload ->> 'action' AS action, count(*) > 0 AS logged FROM auth.audit_log_entries GROUP BY 1 ORDER BY 1;
+         action          | logged 
+-------------------------+--------
+ factor_enrolled         | t
+ generate_link           | t
+ login                   | t
+ login_failed            | t
+ logout                  | t
+ token_refreshed         | t
+ token_revoked           | t
+ user_deleted            | t
+ user_modified           | t
+ user_recovery_requested | t
+ user_signedup           | t
+ verification_attempted  | t
+(12 rows)
+
+-- SQL administration
+SELECT auth.admin_create_user('{"email": "carol@example.com", "password": "carol-pass-1", "email_confirm": true}') ->> 'email';
+     ?column?      
+-------------------
+ carol@example.com
+(1 row)
+
+SELECT auth.admin_create_user('{"email": "carol@example.com"}');
+ERROR:  A user with this email address has already been registered
+CONTEXT:  PL/pgSQL function auth.admin_create_user(jsonb) line 8 at RAISE
+SELECT auth.set_provider('github', 'gh-client', 'gh-secret');
+ set_provider 
+--------------
+ 
+(1 row)
+
+SELECT name, kind, authorize_url, token_url, userinfo_url, scopes FROM auth.providers;
+  name  |  kind  |              authorize_url               |                  token_url                  |        userinfo_url         |        scopes        
+--------+--------+------------------------------------------+---------------------------------------------+-----------------------------+----------------------
+ github | github | https://github.com/login/oauth/authorize | https://github.com/login/oauth/access_token | https://api.github.com/user | read:user user:email
+(1 row)
+
+SELECT auth.set_provider('corp', 'c', 's', authorize_url => 'file:///etc/passwd', token_url => 'https://x/token');
+ERROR:  provider endpoints must be http(s) URLs
+CONTEXT:  PL/pgSQL function auth.set_provider(text,text,text,text,text,text,text,text,text,boolean,boolean,text) line 44 at RAISE
+SET ROLE auth_admin;
+SELECT status, split_part(headers ->> 'Location', '?', 1),
+       headers ->> 'Location' ~ 'code_challenge_method=S256' AS pkce, headers ->> 'Location' ~ 'state=[A-Za-z0-9_-]{43}' AS state
+  FROM authtest.call('GET', '/authorize', '{"provider": "github", "redirect_to": "https://app.example.com/cb"}', NULL);
+ status |                split_part                | pkce | state 
+--------+------------------------------------------+------+-------
+    302 | https://github.com/login/oauth/authorize | t    | t
+(1 row)
+
+SELECT kind, provider_type, redirect_to, length(state_hash) FROM auth.flow_state WHERE kind = 'oauth';
+ kind  | provider_type |        redirect_to         | length 
+-------+---------------+----------------------------+--------
+ oauth | github        | https://app.example.com/cb |     64
+(1 row)
+
+SELECT status, headers ->> 'Location' FROM authtest.call('GET', '/callback', '{"code": "x", "state": "forged"}', NULL);
+ status |                                                                   ?column?                                                                    
+--------+-----------------------------------------------------------------------------------------------------------------------------------------------
+    302 | https://app.example.com?error=invalid_request&error_code=bad_oauth_state&error_description=OAuth%20state%20parameter%20missing%20or%20invalid
+(1 row)
+
+RESET ROLE;
+DROP SCHEMA authtest CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to function authtest.call(text,text,jsonb,jsonb,text)
+drop cascades to function authtest.mail(text)
+DROP EXTENSION pg_auth;
