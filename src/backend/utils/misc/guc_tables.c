@@ -147,6 +147,12 @@ static const struct config_enum_entry bytea_output_options[] = {
 StaticAssertDecl(lengthof(bytea_output_options) == (BYTEA_OUTPUT_HEX + 2),
 				 "array length mismatch");
 
+static const struct config_enum_entry extension_abi_compat_options[] = {
+	{"none", EXTENSION_ABI_COMPAT_NONE, false},
+	{"pg18", EXTENSION_ABI_COMPAT_PG18, false},
+	{NULL, 0, false}
+};
+
 /*
  * We have different sets for client and server message level options because
  * they sort slightly different (see "log" level), and because "fatal"/"panic"
@@ -5221,6 +5227,19 @@ struct config_string ConfigureNamesString[] =
 
 struct config_enum ConfigureNamesEnum[] =
 {
+	{
+		{"extension_abi_compat", PGC_SIGHUP, CLIENT_CONN_OTHER,
+			gettext_noop("Allows loading extension libraries built for another server ABI."),
+			gettext_noop("\"pg18\" also accepts libraries built for PostgreSQL 18. "
+						 "AlohaDB changes some internal structures, so such libraries "
+						 "can misbehave; rebuilding them against AlohaDB is safer."),
+			GUC_SUPERUSER_ONLY
+		},
+		&extension_abi_compat,
+		EXTENSION_ABI_COMPAT_NONE, extension_abi_compat_options,
+		NULL, NULL, NULL
+	},
+
 	{
 		{"backslash_quote", PGC_USERSET, COMPAT_OPTIONS_PREVIOUS,
 			gettext_noop("Sets whether \"\\'\" is allowed in string literals."),

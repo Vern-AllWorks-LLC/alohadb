@@ -1,7 +1,7 @@
 \echo Use "CREATE EXTENSION pg_intent" to load this file. \quit
 
 -- Intent type registry: defines what intents exist and how to recognize them.
--- Addresses HydraDB's "understands the 'why' behind documents."
+-- Captures the purpose (the "why") behind a document, not just its content.
 CREATE TABLE pg_intent_registry (
     intent_name   text    NOT NULL PRIMARY KEY,
     description   text    NOT NULL,

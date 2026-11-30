@@ -293,6 +293,23 @@ jobs:
           bash .github/scripts/otlp_smoke.sh "$B" "$T/data" "$T" 54329 || { cat "$T/server.log"; exit 1; }
           bash .github/scripts/supabase_smoke.sh "$B" "$T/data" "$T" 54329 || { cat "$T/server.log"; exit 1; }
           "$B/pg_ctl" -D "$T/data" -m fast -w stop
+          # pg_install: packages, removal, conflicts.  On Linux also libraries
+          # built for stock PostgreSQL 18 (from apt.postgresql.org).
+          PG18_CONFIG=""
+          if [ "$(uname -s)" = "Linux" ]; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+              | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-server-dev-18 postgresql-18-ip4r postgresql-18-semver postgresql-18-hypopg >/dev/null
+            PG18_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+          fi
+          PGUSER=ci bash src/bin/pg_install/test/test_pg_install.sh "$B" "$T/pgi" $PG18_CONFIG
+          if [ -n "$PG18_CONFIG" ]; then
+            bash .github/scripts/pg18_ext_smoke.sh "$B" "$T/pg18ext" \
+              || echo "::warning title=PostgreSQL 18 extensions::real PostgreSQL 18 extension builds did not all work with extension_abi_compat = pg18"
+          fi
 
       # ---- Build: Windows (MSYS2 shell) -------------------------------------
       - name: Configure (Windows)
@@ -403,6 +420,8 @@ jobs:
           PATH="$PATH:/usr/bin" CURL=/usr/bin/curl /usr/bin/bash .github/scripts/supabase_smoke.sh "$B" "$T/data" localhost 54329 \
             || { /usr/bin/cat "$T/server.log"; exit 1; }
           "$B/pg_ctl.exe" -D "$T/data" -m fast -w stop
+          # pg_install (without building a C extension: PGXS is not tested on Windows)
+          PATH="$PATH:/usr/bin" SKIP_BUILD=1 PGUSER=ci /usr/bin/bash src/bin/pg_install/test/test_pg_install.sh "$B" "$T/pgi"
 
       # ---- Artifacts (always) and GitHub Release (tags / publish=true) ------
       - name: Upload build artifact

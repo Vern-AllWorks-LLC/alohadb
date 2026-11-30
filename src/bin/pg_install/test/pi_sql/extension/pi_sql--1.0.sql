@@ -1,0 +1,1 @@
+CREATE FUNCTION pi_sql_answer() RETURNS int LANGUAGE sql AS 'SELECT 42';

@@ -37,6 +37,8 @@ extern ObjectAddress CreateExtension(ParseState *pstate, CreateExtensionStmt *st
 
 extern void RemoveExtensionById(Oid extId);
 
+extern bool extension_control_file_exists(const char *name);
+
 extern ObjectAddress InsertExtensionTuple(const char *extName, Oid extOwner,
 										  Oid schemaOid, bool relocatable, const char *extVersion,
 										  Datum extConfig, Datum extCondition,
