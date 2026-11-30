@@ -48,6 +48,7 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/json.h"
+#include "utils/jsonb.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
@@ -608,7 +609,7 @@ Datum
 pg_restapi_rpc(PG_FUNCTION_ARGS)
 {
 	char	   *fname = text_to_cstring(PG_GETARG_TEXT_PP(0));
-	char	   *args = PG_ARGISNULL(1) ? pstrdup("{}") : TextDatumGetCString(DirectFunctionCall1(jsonb_out, PG_GETARG_DATUM(1)));
+	char	   *args = PG_ARGISNULL(1) ? pstrdup("{}") : DatumGetCString(DirectFunctionCall1(jsonb_out, PG_GETARG_DATUM(1)));
 	char	   *schemas = rpc_schema_array();
 	RestApiResponse *r;
 	char	   *result;
@@ -625,9 +626,23 @@ pg_restapi_rpc(PG_FUNCTION_ARGS)
 	SPI_connect();
 	r = rpc_call(schemas, fname, args);
 	if (r->status_code >= 400)
+	{
+		/* the response body is {"error": "..."}: report the message itself */
+		Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(r->body)));
+		JsonbValue	k;
+		JsonbValue *v;
+		char	   *msg = r->body;
+
+		k.type = jbvString;
+		k.val.string.val = "error";
+		k.val.string.len = 5;
+		v = findJsonbValueFromContainer(&jb->root, JB_FOBJECT, &k);
+		if (v && v->type == jbvString)
+			msg = pnstrdup(v->val.string.val, v->val.string.len);
 		ereport(ERROR,
 				(errcode(r->status_code == 404 ? ERRCODE_UNDEFINED_FUNCTION : ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("%s", r->body)));
+				 errmsg("%s", msg)));
+	}
 	result = SPI_palloc(r->body_len + 1);
 	memcpy(result, r->body, r->body_len);
 	result[r->body_len] = '\0';

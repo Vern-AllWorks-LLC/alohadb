@@ -179,7 +179,7 @@ _PG_init(void)
 							   "Empty disables the RPC API.  Calls run as the request's role and need EXECUTE.",
 							   &restapi_rpc_schemas,
 							   "",
-							   PGC_SIGHUP,
+							   PGC_SUSET,	/* superusers may also SET it (pg_restapi_rpc tests) */
 							   GUC_LIST_INPUT,
 							   NULL, NULL, NULL);
 

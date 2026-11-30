@@ -1308,6 +1308,12 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
+### 21.4.1 — November 2026
+
+- **`pg_restapi`:** `pg_restapi_rpc()`, the SQL form of the RPC API, failed on every call with arguments ("invalid input syntax for type json"), because it read its `jsonb` argument incorrectly. The HTTP `/rpc` endpoint, the SDKs and the MCP server were not affected. Its errors now carry the plain message.
+- **`pg_restapi.rpc_schemas`** can now also be set by a superuser in a session. It is still read from the configuration file on reload.
+- **Upgrading:** a binary swap from 21.4; no SQL or catalog changes.
+
 ### 21.4.0 — November 2026
 
 - **HTTP API for agents** (`pg_restapi` 1.1).
