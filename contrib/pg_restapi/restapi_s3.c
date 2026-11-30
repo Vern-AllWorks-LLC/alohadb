@@ -150,12 +150,12 @@ restapi_s3_define_gucs(void)
 	DefineCustomStringVariable("pg_restapi.storage_s3_secret_access_key",
 							   "S3 secret access key (empty: AWS_SECRET_ACCESS_KEY).  Always shown as ********.",
 							   NULL,
-							   &s3_secret_shown, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
+							   &s3_secret_shown, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 							   check_secret, assign_secret, NULL);
 	DefineCustomStringVariable("pg_restapi.storage_s3_session_token",
 							   "S3 session token for temporary credentials (empty: AWS_SESSION_TOKEN).  Always shown as ********.",
 							   NULL,
-							   &s3_token_shown, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
+							   &s3_token_shown, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 							   check_secret, assign_token, NULL);
 	DefineCustomIntVariable("pg_restapi.storage_s3_timeout",
 							"Time limit for one S3 request (connecting: at most 10 s).",

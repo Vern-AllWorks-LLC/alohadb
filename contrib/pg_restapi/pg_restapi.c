@@ -209,7 +209,7 @@ _PG_init(void)
 							   &restapi_jwt_secret,
 							   "",
 							   PGC_SUSET,
-							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
+							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 							   NULL, NULL, NULL);
 	DefineCustomStringVariable("pg_restapi.jwt_aud",
 							   "Required JWT audience (\"aud\" claim); empty accepts any.",
