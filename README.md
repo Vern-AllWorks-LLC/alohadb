@@ -679,6 +679,82 @@ SELECT * FROM pg_restapi_status();
 
 **Use case:** Stand up a CRUD REST API over your schema with no application server, or an OTLP endpoint that writes agent traces straight into the database.
 
+### Client SDKs and MCP server
+
+Agents reach AlohaDB over HTTP through the `pg_restapi` function-call API: `POST /rpc/<function>` with a JSON object of named arguments calls a SQL function (set-returning functions answer with an array of row objects, scalar ones with the value), and `GET /rpc` lists the callable functions with their arguments. Only functions in the schemas listed in `pg_restapi.rpc_schemas` are reachable, and only those the caller's role may EXECUTE. Requests authenticate with an API key (`Authorization: Bearer ak_...`) that acts as one non-superuser role; only the key's SHA-256 hash is stored. Errors come back as `{"error", "sqlstate", "detail", "hint"}` with status 400 (bad input, or the function raised), 401 (bad key), 403 (privilege, or another tenant: SQLSTATE 42501), 404 (unknown function or no EXECUTE), 503 (retryable: serialization failure, deadlock, lock timeout) or 500. The SDKs in `clients/` wrap this API:
+
+| Package | Contents |
+|---|---|
+| `clients/python` (`alohadb`) | sync and async client (Python 3.9+, one dependency: httpx), `alohadb-mcp` MCP server (`alohadb[mcp]`, Python 3.10+) |
+| `clients/typescript` (`@alohadb/client`) | TypeScript client with no runtime dependencies (global `fetch`, Node 18+), ESM + type declarations |
+| `clients/examples` | a Claude agent loop with memory, MCP configuration for Claude Code / Claude Desktop, OpenTelemetry setup |
+
+Both clients have the same surface: `rpc()` and `functions()`; `memory` (remember, recall with per-signal scores, context, ingest, enqueue, update, forget, history, entity, link, unlink, queue stats, add a document); `graph` (`graph_cypher` reads, `graph_cypher_exec` writes); `traces` (trace summaries, span tree, rollups, cost, and `otel_config()` for the OpenTelemetry exporter); a bound default scope (`memory.scoped(user_id=...)`); typed errors by status and SQLSTATE; and automatic retries of 503 responses with exponential backoff.
+
+**Server setup.** In `postgresql.conf` (the RPC API is off while `rpc_schemas` is empty; add `agenttrace` to expose the trace analysis functions):
+
+```
+shared_preload_libraries = 'pg_restapi'
+pg_restapi.port = 8432
+pg_restapi.rpc_schemas = 'public, agenttrace'
+pg_restapi.default_role = ''                  # API keys only: no anonymous requests
+```
+
+Then create a role per tenant (or per application), bind it to its tenant and issue a key. `agentmem_grant(role, tenant)` gives the role access to agent memory and binds it to the tenant: row-level security limits it to that tenant's rows, the memory functions fill in `tenant_id` from the binding and refuse any other tenant, so a leaked key exposes one tenant only.
+
+```sql
+CREATE EXTENSION pg_restapi;  CREATE EXTENSION pg_agentmem;  CREATE EXTENSION pg_graph;  CREATE EXTENSION pg_agenttrace;
+CREATE ROLE acme_agent;
+SELECT agentmem_grant('acme_agent', 'acme');                 -- read_only => true for recall/context only
+SELECT agenttrace.agenttrace_grant_reader('acme_agent');     -- optional: trace analysis
+SELECT pg_restapi_create_key('acme-prod', 'acme_agent');     -- returns ak_... once; optional expiry: , '90 days'
+SELECT pg_restapi_revoke_key('acme-prod');                   -- later, to revoke it
+SELECT agentmem_schedule('* * * * *');                       -- work the ingest queue every minute (pg_cronjobs)
+```
+
+Graph writes through `graph_cypher_exec` need ordinary table privileges on the label tables (`GRANT SELECT, INSERT, UPDATE, DELETE ON ... TO acme_agent`).
+
+**Python:**
+
+```
+pip install alohadb
+```
+
+```python
+from alohadb import AlohaDB
+
+db = AlohaDB("http://db-host:8432", api_key="ak_...", user_id="u42")   # or ALOHADB_URL / ALOHADB_API_KEY
+db.memory.remember("Ada prefers morning meetings", kind="preference", entities=["Ada"])
+hits = db.memory.recall("When should I meet Ada?", k=5)     # RecallHit: score, semantic, keyword, graph, recency, importance
+block = db.memory.context("When should I meet Ada?", token_budget=500)
+db.memory.enqueue(messages=[{"role": "user", "content": "I moved to Berlin."}])   # background extraction
+db.memory.add_document(url="https://example.com/handbook.html")   # text/Markdown/HTML, chunked and queued
+rows = db.graph.cypher("memory", "MATCH (e:Entity) RETURN e.name AS name LIMIT 5")
+env = db.traces.otel_config("otlp-token", service_name="my-agent")   # OTEL_EXPORTER_OTLP_* variables
+```
+
+`AsyncAlohaDB` has the same methods as coroutines. Errors are `BadRequest`, `AuthenticationError`, `PermissionDenied`, `NotFound`, `RetryableError` and `ServerError`, with `.sqlstate`, `.detail` and `.hint`.
+
+**TypeScript:**
+
+```ts
+import { AlohaDB } from "@alohadb/client";
+const db = new AlohaDB({ baseUrl: "http://db-host:8432", apiKey: "ak_...", userId: "u42" });
+await db.memory.remember("Ada prefers morning meetings", { kind: "preference" });
+const hits = await db.memory.recall("When should I meet Ada?", { k: 5 });
+await db.memory.addDocument({ path: "./handbook.md" });
+```
+
+**MCP server.** `pip install 'alohadb[mcp]'` installs `alohadb-mcp`, an MCP server (stdio, or `--transport streamable-http`) built on the official MCP Python SDK. It is configured with `ALOHADB_URL`, `ALOHADB_API_KEY` and the default scope `ALOHADB_USER_ID` / `ALOHADB_AGENT_ID` (optionally `ALOHADB_GRAPH`), and offers the tools `remember`, `recall`, `get_context`, `ingest_conversation` (queued, or `now=true` to extract at once), `forget`, `update_memory`, `memory_history`, `link_entities`, `add_document` and `graph_query` (read-only Cypher), a queue-status resource and an `answer_with_memory` prompt. In Claude Code:
+
+```
+claude mcp add alohadb -e ALOHADB_URL=http://db-host:8432 -e ALOHADB_API_KEY=ak_... -e ALOHADB_USER_ID=u42 -- alohadb-mcp
+```
+
+For Claude Desktop and project `.mcp.json` files see `clients/examples/mcp.json`. Details: `clients/python/README.md`, `clients/typescript/README.md`.
+
+**Use case:** Give any agent (a Python or TypeScript service, or Claude through MCP) per-user long-term memory and graph queries over HTTP, with per-tenant API keys and no database driver in the agent.
+
 ### `pg_http` — HTTP client
 
 An HTTP client for PostgreSQL, supporting GET/POST/PUT/DELETE and arbitrary methods with headers and timeouts.

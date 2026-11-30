@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "alohadb": {
+      "command": "alohadb-mcp",
+      "args": [],
+      "env": {
+        "ALOHADB_URL": "http://db-host:8432",
+        "ALOHADB_API_KEY": "ak_replace_with_your_key",
+        "ALOHADB_USER_ID": "u42",
+        "ALOHADB_AGENT_ID": "claude",
+        "ALOHADB_GRAPH": "memory"
+      }
+    }
+  }
+}

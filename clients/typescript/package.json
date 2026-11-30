@@ -1,0 +1,35 @@
+{
+  "name": "@alohadb/client",
+  "version": "0.1.0",
+  "description": "Client SDK for AlohaDB: agent memory, Cypher graphs and agent traces over HTTP (zero dependencies)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "engines": {
+    "node": ">=18"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:unit": "npm run build && node --test test/unit.test.mjs"
+  },
+  "keywords": ["alohadb", "postgresql", "agent-memory", "llm", "rag", "opentelemetry", "cypher"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Vern-AllWorks-LLC/alohadb.git",
+    "directory": "clients/typescript"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "typescript": "^5.4.0"
+  }
+}
