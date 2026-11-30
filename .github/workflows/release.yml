@@ -66,6 +66,7 @@ jobs:
             build-essential ninja-build pkg-config \
             libreadline-dev libssl-dev libzstd-dev liblz4-dev \
             zlib1g-dev libicu-dev libcurl4-openssl-dev \
+            libxml2-dev libpng-dev libjpeg-turbo8-dev libwebp-dev \
             python3 python3-pip bison flex patchelf file
           # Ubuntu 22.04's meson (0.61) cannot introspect Python 3.12 (no distutils).
           sudo pip3 install meson==1.5.2
@@ -77,6 +78,7 @@ jobs:
         run: |
           brew install meson ninja pkg-config \
             readline openssl zstd lz4 icu4c curl \
+            libxml2 libpng jpeg-turbo webp \
             bison flex dylibbundler
           # Brew bison/flex are newer than the system versions; put them first
           echo "$(brew --prefix bison)/bin" >> $GITHUB_PATH
@@ -100,6 +102,10 @@ jobs:
             mingw-w64-x86_64-lz4
             mingw-w64-x86_64-icu
             mingw-w64-x86_64-curl-winssl
+            mingw-w64-x86_64-libxml2
+            mingw-w64-x86_64-libpng
+            mingw-w64-x86_64-libjpeg-turbo
+            mingw-w64-x86_64-libwebp
             mingw-w64-x86_64-python
             bison
             perl
@@ -142,6 +148,10 @@ jobs:
           $(brew --prefix zstd)/lib/pkgconfig:\
           $(brew --prefix lz4)/lib/pkgconfig:\
           $(brew --prefix curl)/lib/pkgconfig:\
+          $(brew --prefix libxml2)/lib/pkgconfig:\
+          $(brew --prefix libpng)/lib/pkgconfig:\
+          $(brew --prefix jpeg-turbo)/lib/pkgconfig:\
+          $(brew --prefix webp)/lib/pkgconfig:\
           ${PKG_CONFIG_PATH:-}"
           fi
           export PKG_CONFIG_PATH="$PYROOT/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
@@ -151,6 +161,7 @@ jobs:
             --libdir=lib \
             -Drpath=true \
             -Dssl=openssl \
+            -Dlibxml=enabled \
             -Dplpython=enabled \
             -DPYTHON="$PYROOT/bin/python3"
 
@@ -293,6 +304,7 @@ jobs:
             --prefix=/c/alohadb \
             -Drpath=true \
             -Dssl=openssl \
+            -Dlibxml=enabled \
             -Dplpython=enabled \
             -DPYTHON="$(cygpath -m "$PYROOT")/python.exe"
 
