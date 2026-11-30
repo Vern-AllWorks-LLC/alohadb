@@ -45,4 +45,45 @@ SELECT pg_restapi_handle('GET', '/v1/traces');
 (1 row)
 
 DROP TABLE restapi_items;
+-- pg_restapi_rpc(): the RPC API from SQL, as the current role
+SELECT pg_restapi_rpc('rpc_add', '{}');            -- refused: rpc_schemas is empty
+ERROR:  RPC API disabled: set pg_restapi.rpc_schemas
+CREATE FUNCTION rpc_add(a int, b int DEFAULT 10) RETURNS int LANGUAGE sql AS 'SELECT a + b';
+CREATE FUNCTION rpc_rows(n int) RETURNS TABLE (i int, label text) LANGUAGE sql
+    AS 'SELECT g, ''row '' || g FROM generate_series(1, n) g';
+CREATE FUNCTION rpc_tags(tags text[], meta jsonb) RETURNS jsonb LANGUAGE sql
+    AS 'SELECT jsonb_build_object(''n'', cardinality(tags), ''first'', tags[1], ''meta'', meta)';
+SET pg_restapi.rpc_schemas = 'public';
+SELECT pg_restapi_rpc('rpc_add', '{"a": 1, "b": 2}');
+ pg_restapi_rpc 
+----------------
+ 3
+(1 row)
+
+SELECT pg_restapi_rpc('rpc_add', '{"a": 5}');       -- default for b
+ pg_restapi_rpc 
+----------------
+ 15
+(1 row)
+
+SELECT pg_restapi_rpc('rpc_rows', '{"n": 2}');      -- set-returning: array of rows
+                      pg_restapi_rpc                      
+----------------------------------------------------------
+ [{"i": 1, "label": "row 1"}, {"i": 2, "label": "row 2"}]
+(1 row)
+
+SELECT pg_restapi_rpc('rpc_tags', '{"tags": ["x", "y"], "meta": {"k": [1, 2]}}');
+                pg_restapi_rpc                 
+-----------------------------------------------
+ {"n": 2, "meta": {"k": [1, 2]}, "first": "x"}
+(1 row)
+
+SELECT pg_restapi_rpc('rpc_add', '{"c": 1}');       -- unknown argument
+ERROR:  no version of "rpc_add" takes these arguments (unknown or missing argument names; see GET /rpc)
+SELECT pg_restapi_rpc('rpc_add', '[1]');            -- not an object
+ERROR:  request body must be a JSON object of named arguments
+SELECT pg_restapi_rpc('nope', '{}');                -- unknown function
+ERROR:  function "nope" not found or not executable (see pg_restapi.rpc_schemas)
+RESET pg_restapi.rpc_schemas;
+DROP FUNCTION rpc_add(int, int), rpc_rows(int), rpc_tags(text[], jsonb);
 DROP EXTENSION pg_restapi;
