@@ -698,6 +698,56 @@ SELECT * FROM pg_restapi_status();
 
 **Use case:** Stand up a CRUD REST API over your schema with no application server, or an OTLP endpoint that writes agent traces straight into the database.
 
+#### Supabase-compatible backend (`pg_restapi` 1.2, `pg_auth`, `pg_storage`)
+
+The official Supabase clients work against AlohaDB unchanged. Point `createClient()` (`@supabase/supabase-js`) or `supabase-py` at the `pg_restapi` server and use one of its keys:
+
+| Supabase client | AlohaDB endpoint | Provided by |
+|---|---|---|
+| `supabase.from()`, `.rpc()` | `/rest/v1` (PostgREST-compatible) | `pg_restapi` |
+| `supabase.auth.*` | `/auth/v1` (GoTrue-compatible) | `pg_auth` |
+| `supabase.storage.*` | `/storage/v1` | `pg_restapi` + `pg_storage` |
+| `supabase.channel()` (postgres_changes, broadcast, presence) | `/realtime/v1/websocket` | `pg_restapi` |
+| `supabase.functions.invoke()` | `/functions/v1/<name>`: database functions | `pg_restapi` |
+
+```
+shared_preload_libraries = 'pg_restapi, pg_auth'
+wal_level = logical                                   # only for realtime postgres_changes
+pg_restapi.port = 8432
+pg_restapi.jwt_secret = '...at least 32 characters...'
+pg_restapi.default_role = 'anon'
+pg_restapi.functions_schema = 'functions'             # enables /functions/v1
+pg_restapi.storage_path = '/var/lib/alohadb/storage'  # or pg_restapi.storage_backend = 'database'
+```
+
+```sql
+CREATE EXTENSION pg_auth CASCADE;     -- also pgcrypto and pg_restapi; creates anon, authenticated, service_role
+CREATE EXTENSION pg_storage;
+SELECT auth.sign_api_key('anon');           -- the anon key for createClient()
+SELECT auth.sign_api_key('service_role');   -- the service key: server-side only, bypasses RLS
+```
+
+**JSON Web Tokens.** Tokens are HS256, signed with `pg_restapi.jwt_secret`. Their `role` claim picks the database role, which must be listed in `pg_restapi.jwt_roles` (default `anon, authenticated, service_role`; superusers are always refused). `exp`, `nbf` and, if `pg_restapi.jwt_aud` is set, `aud` are enforced. Clients send the anon key in the `apikey` header and a user session in `Authorization: Bearer`, which wins when both are present. During the request, the claims are available to SQL as `request.jwt.claims`, `request.jwt.claim.sub`, `.role` and `.email`, and through `auth.uid()`, `auth.role()`, `auth.email()` and `auth.jwt()` when `pg_auth` is installed. `pg_restapi_jwt_sign()` and `pg_restapi_jwt_verify()` sign and check tokens from SQL; signing is not granted to `PUBLIC`.
+
+**Functions.** `/functions/v1/<name>` calls `<functions_schema>.<name>(request jsonb)` as the caller's role, with dashes in `<name>` turned into underscores. The function can be written in SQL, PL/pgSQL or Python (`pg_python`). The `request` argument holds `method`, `path`, `query`, `headers.content-type`, `body` (JSON or text), `claims` and `role`. The return type decides the response: `jsonb`/`json` gives JSON, `text` gives plain text, `bytea` gives binary, and `void` gives 204. Return `pg_restapi_http_response` (`status`, `headers`, `body`) to choose the status and Content-Type yourself.
+
+```sql
+CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
+  AS $$ SELECT jsonb_build_object('hello', request->'body'->>'name', 'user', request->'claims'->>'sub') $$;
+-- supabase.functions.invoke('hello', { body: { name: 'Ada' } })
+```
+
+**Migrations and types.** The `alohadb` command (`pip install "alohadb[cli]"`, see `clients/python`) applies SQL migrations with checksums (`alohadb migration new|up|status|repair`). It also generates the `Database` TypeScript type for `createClient<Database>()` (`alohadb gen types typescript`) and signs keys (`alohadb gen keys`).
+
+**Compatibility.** Each piece is a clean-room implementation written from the public API documentation and the requests the clients send; no Supabase, PostgREST or GoTrue code is used. **Not supported:**
+- Storage: image transformations (they would need codec libraries with mixed licences and patent-encumbered formats).
+- Auth: `signInWithIdToken` (needs RS256/ES256 verification of third-party tokens), SAML/SSO, WebAuthn and phone MFA.
+- Realtime: broadcast replay and TRUNCATE events.
+- A web dashboard (Studio).
+- TLS: put a TLS proxy in front for `https://` / `wss://`.
+
+The sections below list each API in detail.
+
 #### Supabase-compatible APIs → REST (`/rest/v1`)
 
 `pg_restapi` also serves a PostgREST-compatible API at `/rest/v1`, so the official clients work unchanged: `supabase.from(...)` and `supabase.rpc(...)` in `@supabase/supabase-js` (postgrest-js), and `supabase-py` / `postgrest-py`. It follows PostgREST v12's URL syntax, headers, status codes and JSON shapes. It was written from PostgREST's public documentation and the requests the clients send; no PostgREST code is used. Each request runs as one transaction under the role chosen like for the other endpoints: a Supabase-style JWT (HS256, signed with `pg_restapi.jwt_secret`, its `role` claim listed in `pg_restapi.jwt_roles`) in `Authorization: Bearer` or `apikey`, an `ak_` API key, or else `pg_restapi.default_role` as the anonymous role, so table and column privileges and row-level security apply. A JWT's claims are visible as `request.jwt.claims` and `request.jwt.claim.sub`/`.role`/`.email`, so `USING (owner = current_setting('request.jwt.claim.sub', true))` works as an RLS policy. `request.method`, `request.path` and `request.headers` (JSON, lower-case names) are set too. Every identifier is double-quoted and every value is a query parameter, never part of the SQL text. Each read is one SQL statement: embeds become `LEFT JOIN LATERAL` subqueries and `json_agg` builds the response in the database.
@@ -871,13 +921,15 @@ SELECT pg_restapi_jwt_sign('{"role": "service_role"}');   -- the service key (ke
 
 -- every signed-in user owns the folder named after their user id
 CREATE POLICY "read own" ON storage.objects FOR SELECT TO authenticated
-  USING (bucket_id = 'avatars' AND (storage.foldername(name))[1] = current_setting('request.jwt.claim.sub', true));
+  USING (bucket_id = 'avatars' AND (storage.foldername(name))[1] = (SELECT auth.uid())::text);
 CREATE POLICY "upload own" ON storage.objects FOR INSERT TO authenticated
-  WITH CHECK (bucket_id = 'avatars' AND (storage.foldername(name))[1] = current_setting('request.jwt.claim.sub', true));
+  WITH CHECK (bucket_id = 'avatars' AND (storage.foldername(name))[1] = (SELECT auth.uid())::text);
 CREATE POLICY "delete own" ON storage.objects FOR DELETE TO authenticated
-  USING (bucket_id = 'avatars' AND owner_id = current_setting('request.jwt.claim.sub', true));
+  USING (bucket_id = 'avatars' AND owner_id = (SELECT auth.uid())::text);
 CREATE POLICY "list buckets" ON storage.buckets FOR SELECT TO anon, authenticated USING (true);
 ```
+
+`auth.uid()` comes from `pg_auth`. Without it, `current_setting('request.jwt.claim.sub', true)` gives the same value.
 
 ```js
 const supabase = createClient('http://db-host:8432', ANON_KEY);   // sign-in session or user JWT as Authorization
