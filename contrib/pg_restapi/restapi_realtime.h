@@ -40,6 +40,7 @@ extern int	rt_heartbeat_timeout_s;
 extern int	rt_max_changes_per_poll;
 extern int	rt_max_record_kb;
 extern int	rt_slot_idle_s;
+extern int	rt_max_events_per_second;
 
 /* ----------------------------------------------------------------
  * WebSocket connections (restapi_ws.c)

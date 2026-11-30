@@ -48,11 +48,17 @@ COMMENT ON TYPE pg_restapi_http_response IS
 -- Tables in this publication send postgres_changes events (opt-in as in
 -- Supabase: ALTER PUBLICATION supabase_realtime ADD TABLE t).  Not part of
 -- the extension, so DROP EXTENSION keeps it.
+-- (Its warning about wal_level is silenced: postgres_changes report that
+-- themselves, and broadcast/presence do not need logical decoding.)
 DO $rt$
+DECLARE
+    saved text := pg_catalog.current_setting('client_min_messages');
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_publication
                    WHERE pubname = 'supabase_realtime') THEN
+        PERFORM pg_catalog.set_config('client_min_messages', 'error', true);
         CREATE PUBLICATION supabase_realtime;
+        PERFORM pg_catalog.set_config('client_min_messages', saved, true);
     END IF;
 END
 $rt$;

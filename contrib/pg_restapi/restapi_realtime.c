@@ -86,6 +86,7 @@ int			rt_heartbeat_timeout_s = 60;
 int			rt_max_changes_per_poll = 1000;
 int			rt_max_record_kb = 1024;
 int			rt_slot_idle_s = 60;
+int			rt_max_events_per_second = 100;
 
 void
 restapi_realtime_define_gucs(void)
@@ -131,6 +132,11 @@ restapi_realtime_define_gucs(void)
 							"Larger postgres_changes records are sent without their column values.",
 							NULL, &rt_max_record_kb, 1024, 1, 65536,
 							PGC_SIGHUP, GUC_UNIT_KB, NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_restapi.realtime_max_events_per_second",
+							"Messages per second one realtime connection may send (bursts up to as many); excess messages are dropped.",
+							"0 disables the limit.",
+							&rt_max_events_per_second, 100, 0, 1000000,
+							PGC_SIGHUP, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("pg_restapi.realtime_slot_idle_timeout",
 							"Drop the replication slot after this long without postgres_changes subscribers.",
 							NULL, &rt_slot_idle_s, 60, 0, 86400,
@@ -149,6 +155,10 @@ struct RtClient
 	char	   *apikey;			/* from the URL, may be "" */
 	dlist_head	channels;
 	int			nchannels;
+	/* rate limit (token bucket, pg_restapi.realtime_max_events_per_second) */
+	double		tokens;
+	TimestampTz refill_at;
+	bool		limited_logged;
 };
 
 struct RtTopic
@@ -505,10 +515,17 @@ rt_run_in_xact(void (*fn) (void *arg), void *arg, const char *what)
 	}
 	PG_CATCH();
 	{
+		ErrorData  *edata;
+
+		/* report after the abort, which also undoes SET LOCAL log levels */
 		MemoryContextSwitchTo(cxt);
-		EmitErrorReport();
+		edata = CopyErrorData();
 		FlushErrorState();
 		AbortCurrentTransaction();
+		MemoryContextSwitchTo(cxt);
+		edata->elevel = WARNING;
+		ThrowErrorData(edata);
+		FreeErrorData(edata);
 		ok = false;
 	}
 	PG_END_TRY();
@@ -1226,12 +1243,10 @@ rt_handle_access_token(RtChannel *ch, JsonbContainer *payload)
 static void
 rt_handle_binary(RtClient *c, const uint8 *d, size_t len)
 {
-	size_t		jl,
-				rl,
-				tl,
+	WsBroadcastPush bp;
+	size_t		tl,
 				el,
-				ml,
-				off = 7;
+				ml;
 	char	   *join_ref,
 			   *ref,
 			   *topic,
@@ -1242,37 +1257,27 @@ rt_handle_binary(RtClient *c, const uint8 *d, size_t len)
 	uint8		enc;
 	RtChannel  *ch;
 
-	if (len < 7 || d[0] != 0x03)
-		return;					/* only user broadcast pushes are defined */
-	jl = d[1];
-	rl = d[2];
-	tl = d[3];
-	el = d[4];
-	ml = d[5];
-	enc = d[6];
-	if (len < off + jl + rl + tl + el + ml)
+	/* only user broadcast pushes are defined for clients */
+	if (!ws_parse_broadcast_push(d, len, &bp))
 		return;
-	join_ref = pnstrdup((const char *) d + off, jl);
-	off += jl;
-	ref = pnstrdup((const char *) d + off, rl);
-	off += rl;
-	topic = pnstrdup((const char *) d + off, tl);
-	off += tl;
-	event = pnstrdup((const char *) d + off, el);
-	off += el;
-	meta = pnstrdup((const char *) d + off, ml);
-	off += ml;
-	pl = d + off;
-	plen = len - off;
+	join_ref = pnstrdup(bp.join_ref, bp.join_ref_len);
+	ref = bp.ref_len ? pnstrdup(bp.ref, bp.ref_len) : NULL;
+	topic = pnstrdup(bp.topic, bp.topic_len);
+	event = pnstrdup(bp.event, bp.event_len);
+	meta = pnstrdup(bp.meta, bp.meta_len);
+	tl = bp.topic_len;
+	el = bp.event_len;
+	ml = bp.meta_len;
+	pl = bp.payload;
+	plen = bp.payload_len;
+	enc = bp.encoding;
 
 	ch = rt_find_channel(c, topic);
 	if (ch == NULL)
 	{
-		rt_reply_error(c, join_ref, rl ? ref : NULL, topic, "reason", "unmatched topic");
+		rt_reply_error(c, join_ref, ref, topic, "reason", "unmatched topic");
 		return;
 	}
-	if (!ws_utf8_valid((const uint8 *) event, el) || !ws_utf8_valid((const uint8 *) topic, tl))
-		return;
 
 	if (enc == 1)
 	{
@@ -1313,7 +1318,6 @@ rt_handle_binary(RtClient *c, const uint8 *d, size_t len)
 			rt_reply_error(c, join_ref, ref, topic, "error", "Unauthorized");
 		return;
 	}
-	if (tl <= 255 && el <= 255 && ml <= 255)
 	{
 		StringInfoData f;
 		dlist_iter	it;
@@ -1429,6 +1433,8 @@ rt_client_open(RestApiWs *ws, const char *query)
 	apikey = url_param(query, "apikey");
 	c->apikey = MemoryContextStrdup(RealtimeContext, apikey ? apikey : "");
 	dlist_init(&c->channels);
+	c->tokens = rt_max_events_per_second;
+	c->refill_at = GetCurrentTimestamp();
 	dlist_push_tail(&rt_clients, &c->node);
 	return c;
 }
@@ -1556,8 +1562,28 @@ rt_dispatch(RtClient *c, char *text)
 void
 rt_client_message(RtClient *c, char *data, size_t len, bool binary)
 {
-	MemoryContext old = MemoryContextSwitchTo(rt_msg_cxt);
+	MemoryContext old;
 
+	if (rt_max_events_per_second > 0)
+	{
+		TimestampTz now = GetCurrentTimestamp();
+
+		c->tokens = Min((double) rt_max_events_per_second,
+						c->tokens + (double) (now - c->refill_at) / USECS_PER_SEC *
+						rt_max_events_per_second);
+		c->refill_at = now;
+		if (c->tokens < 1.0)
+		{
+			if (!c->limited_logged)
+				elog(LOG, "pg_restapi: realtime client over pg_restapi.realtime_max_events_per_second (%d), dropping messages",
+					 rt_max_events_per_second);
+			c->limited_logged = true;
+			return;
+		}
+		c->tokens -= 1.0;
+	}
+
+	old = MemoryContextSwitchTo(rt_msg_cxt);
 	if (binary)
 		rt_handle_binary(c, (const uint8 *) data, len);
 	else

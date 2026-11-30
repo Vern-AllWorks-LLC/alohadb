@@ -94,8 +94,8 @@ ws_parse_frame(uint8 *buf, size_t len, uint64 max_payload, WsFrame *f)
 			return -WS_CLOSE_PROTOCOL;
 		pos = 10;
 	}
-	if (plen > max_payload)
-		return -WS_CLOSE_TOO_BIG;
+	if (plen > max_payload && op < WS_OP_CLOSE)
+		return -WS_CLOSE_TOO_BIG;	/* control frames are <= 125 anyway */
 	if (len < pos + 4)
 		return 0;
 	mask = buf + pos;
@@ -331,4 +331,117 @@ ws_frame_header(uint8 *out, uint8 opcode, uint64 len)
 	for (int i = 0; i < 8; i++)
 		out[2 + i] = (uint8) (len >> (56 - 8 * i));
 	return 10;
+}
+
+/*
+ * Binary broadcast push: type 0x03, then 1-byte sizes of join_ref, ref,
+ * topic, event and metadata, the payload encoding, the five fields and the
+ * payload (rest of the message).
+ */
+bool
+ws_parse_broadcast_push(const uint8 *d, size_t len, WsBroadcastPush *p)
+{
+	size_t		off = 7;
+
+	memset(p, 0, sizeof(*p));
+	if (len < 7 || d[0] != 0x03 || d[6] > 1)
+		return false;
+	p->join_ref_len = d[1];
+	p->ref_len = d[2];
+	p->topic_len = d[3];
+	p->event_len = d[4];
+	p->meta_len = d[5];
+	p->encoding = d[6];
+	if (len < off + (size_t) p->join_ref_len + p->ref_len + p->topic_len +
+		p->event_len + p->meta_len)
+		return false;
+	p->join_ref = (const char *) d + off;
+	off += p->join_ref_len;
+	p->ref = (const char *) d + off;
+	off += p->ref_len;
+	p->topic = (const char *) d + off;
+	off += p->topic_len;
+	p->event = (const char *) d + off;
+	off += p->event_len;
+	p->meta = (const char *) d + off;
+	off += p->meta_len;
+	p->payload = d + off;
+	p->payload_len = len - off;
+	return ws_utf8_valid((const uint8 *) p->topic, p->topic_len) &&
+		ws_utf8_valid((const uint8 *) p->event, p->event_len) &&
+		ws_utf8_valid((const uint8 *) p->join_ref, p->join_ref_len) &&
+		ws_utf8_valid((const uint8 *) p->ref, p->ref_len) &&
+		ws_utf8_valid((const uint8 *) p->meta, p->meta_len) &&
+		memchr(p->topic, 0, p->topic_len) == NULL &&
+		memchr(p->event, 0, p->event_len) == NULL &&
+		memchr(p->join_ref, 0, p->join_ref_len) == NULL &&
+		memchr(p->ref, 0, p->ref_len) == NULL &&
+		memchr(p->meta, 0, p->meta_len) == NULL;
+}
+
+/*
+ * Value of header "name" in a raw HTTP/1.1 header block of hlen bytes (the
+ * request line is skipped), trimmed, palloc'd; NULL if absent.
+ */
+char *
+ws_header_value(const char *raw, int hlen, const char *name)
+{
+	const char *p = memchr(raw, '\n', hlen);
+	const char *end = raw + hlen;
+	size_t		nlen = strlen(name);
+
+	if (!p)
+		return NULL;
+	p++;
+	while (p < end)
+	{
+		const char *eol = memchr(p, '\n', end - p);
+		const char *v;
+		const char *ve;
+
+		if (!eol)
+			break;
+		if ((size_t) (eol - p) > nlen && p[nlen] == ':' &&
+			pg_strncasecmp(p, name, nlen) == 0)
+		{
+			v = p + nlen + 1;
+			ve = eol;
+			if (ve > v && ve[-1] == '\r')
+				ve--;
+			while (v < ve && (*v == ' ' || *v == '\t'))
+				v++;
+			while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t'))
+				ve--;
+			return pnstrdup(v, ve - v);
+		}
+		p = eol + 1;
+	}
+	return NULL;
+}
+
+/* Does a comma-separated header value contain token (case-insensitive)? */
+bool
+ws_header_has_token(const char *value, const char *token)
+{
+	size_t		tlen = strlen(token);
+	const char *p = value;
+
+	while (p && *p)
+	{
+		const char *e;
+		const char *s;
+
+		while (*p == ' ' || *p == '\t' || *p == ',')
+			p++;
+		s = p;
+		e = strchr(p, ',');
+		if (!e)
+			e = p + strlen(p);
+		p = e;
+		while (e > s && (e[-1] == ' ' || e[-1] == '\t'))
+			e--;
+		if (e > s && (size_t) (e - s) == tlen && pg_strncasecmp(s, token, tlen) == 0)
+			return true;
+	}
+	return false;
 }

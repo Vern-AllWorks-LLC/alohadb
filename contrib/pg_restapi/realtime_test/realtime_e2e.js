@@ -143,6 +143,15 @@ async function testPostgresChanges() {
   check('RLS table: UPDATE old record = primary key only', todosA[1] && JSON.stringify(todosA[1].old) === '{"id":1}', todosA[1] && todosA[1].old);
   check('RLS table: DELETE old record = primary key only', todosA[2] && todosA[2].eventType === 'DELETE' && JSON.stringify(todosA[2].old) === '{"id":1}', todosA[2]);
 
+  // a policy that raises an error only affects that change, for that role
+  psql(`CREATE OR REPLACE FUNCTION rt_boom(t text) RETURNS boolean LANGUAGE plpgsql AS $$
+        BEGIN IF t = 'boom' THEN RAISE EXCEPTION 'boom'; END IF; RETURN true; END $$`);
+  psql(`CREATE POLICY boom ON rt_todos AS RESTRICTIVE FOR SELECT TO authenticated USING (rt_boom(title))`);
+  psql(`INSERT INTO rt_todos VALUES (3, 'alice', 'boom', 's'), (4, 'alice', 'fine', 's')`);
+  await waitFor(() => todosA.some((p) => p.new.id === 4));
+  check('policy error skips only the failing change', todosA.some((p) => p.new.id === 4) && !todosA.some((p) => p.new.id === 3), todosA.map((p) => p.new.id));
+  psql(`DROP POLICY boom ON rt_todos; DELETE FROM rt_todos`);
+
   // errors at join
   const cp = sa.channel('no-priv').on('postgres_changes', { event: '*', schema: 'public', table: 'rt_private_tab' }, () => {});
   const st = await subscribe(cp);
@@ -334,6 +343,17 @@ async function testProtocol() {
   check('binary broadcast relayed as type 0x04', await waitFor(() => b2.msgs.some((x) => Buffer.isBuffer(x) && x[0] === 0x04 && x.slice(-4).equals(Buffer.from([1, 2, 3, 255])))), b2.msgs);
   check('binary broadcast ack', await waitFor(() => b1.msgs.map((x) => (Buffer.isBuffer(x) ? {} : arr(x))).some((x) => x.ref === '2' && x.payload.status === 'ok')), b1.msgs);
   b1.close(); b2.close();
+
+  // per-connection rate limit (pg_restapi.realtime_max_events_per_second = 100)
+  const rl = await raw();
+  for (let i = 0; i < 300; i++) rl.send(JSON.stringify([null, 'h' + i, 'phoenix', 'heartbeat', {}]));
+  await sleep(1000);
+  const replies = rl.msgs.length;
+  check('rate limit: burst above the limit is dropped', replies >= 100 && replies < 200, replies);
+  await sleep(1100);
+  rl.send(JSON.stringify([null, 'again', 'phoenix', 'heartbeat', {}]));
+  check('rate limit: allowed again after refill', await waitFor(() => rl.msgs.some((m) => arr(m).ref === 'again')));
+  rl.close();
 
   // bad handshakes
   const r1 = await httpRaw('GET /realtime/v1/websocket HTTP/1.1\r\nHost: x\r\n\r\n');

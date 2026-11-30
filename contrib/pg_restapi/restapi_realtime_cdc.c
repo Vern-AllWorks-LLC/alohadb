@@ -92,6 +92,7 @@ static TimestampTz cdc_last_poll = 0;
 static TimestampTz cdc_idle_since = 0;
 static XLogRecPtr cdc_last_flush = InvalidXLogRecPtr;
 static bool cdc_warned = false;
+static int	cdc_backoff_s = 0;
 static MemoryContext CdcContext = NULL;
 static HTAB *rt_rels = NULL;
 
@@ -587,7 +588,31 @@ typedef struct SlotCtx
 {
 	bool		create;
 	bool		missing_pub;
+	bool		exists;
 } SlotCtx;
+
+static void
+slot_exists_xact(void *arg)
+{
+	SlotCtx    *s = arg;
+	Oid			types[1] = {TEXTOID};
+	Datum		vals[1] = {CStringGetTextDatum(cdc_slot)};
+
+	if (SPI_execute_with_args("SELECT 1 FROM pg_catalog.pg_replication_slots WHERE slot_name = $1::name",
+							  1, types, vals, NULL, true, 1) != SPI_OK_SELECT)
+		elog(ERROR, "catalog lookup failed");
+	s->exists = SPI_processed == 1;
+}
+
+/* after a failed poll: is our slot still there? (if unsure, say yes) */
+static bool
+cdc_slot_exists(void)
+{
+	SlotCtx		s = {false, false, true};
+
+	(void) rt_run_in_xact(slot_exists_xact, &s, "pg_restapi: realtime slot");
+	return s.exists;
+}
 
 static void
 slot_xact(void *arg)
@@ -611,7 +636,7 @@ slot_xact(void *arg)
 		}
 		/* waits for running transactions: bounded, retried later */
 		SPI_execute("SET LOCAL lock_timeout = '500ms'", false, 0);
-		SPI_execute("SET LOCAL log_min_messages = warning", false, 0);
+		SPI_execute("SET LOCAL log_min_messages = fatal", false, 0);
 		if (SPI_execute_with_args("SELECT pg_catalog.pg_create_logical_replication_slot($1::name, 'pgoutput', true)",
 								  1, types, vals, NULL, false, 1) != SPI_OK_SELECT)
 			elog(ERROR, "could not create replication slot");
@@ -625,7 +650,7 @@ slot_xact(void *arg)
 static void
 cdc_create_slot(void)
 {
-	SlotCtx		s = {true, false};
+	SlotCtx		s = {true, false, false};
 	dlist_iter	it;
 
 	snprintf(cdc_slot, sizeof(cdc_slot), "%s_%d",
@@ -646,10 +671,13 @@ cdc_create_slot(void)
 					 errhint("CREATE PUBLICATION %s; ALTER PUBLICATION %s ADD TABLE ...",
 							 rt_publication, rt_publication)));
 		cdc_warned = true;
-		cdc_retry_at = GetCurrentTimestamp() + 2 * USECS_PER_SEC;
+		/* back off: 2 s, doubling up to 60 s (e.g. max_replication_slots) */
+		cdc_backoff_s = Min(Max(cdc_backoff_s * 2, 2), 60);
+		cdc_retry_at = GetCurrentTimestamp() + (int64) cdc_backoff_s * USECS_PER_SEC;
 		return;
 	}
 	cdc_warned = false;
+	cdc_backoff_s = 0;
 	cdc_state = CDC_READY;
 	cdc_last_flush = InvalidXLogRecPtr;
 	elog(LOG, "pg_restapi: realtime replication slot \"%s\" created", cdc_slot);
@@ -669,7 +697,7 @@ cdc_create_slot(void)
 static void
 cdc_drop_slot(void)
 {
-	SlotCtx		s = {false, false};
+	SlotCtx		s = {false, false, false};
 
 	(void) rt_run_in_xact(slot_xact, &s, "pg_restapi: realtime slot");
 	cdc_state = CDC_NOSLOT;
@@ -1510,10 +1538,14 @@ poll_xact(void *arg)
 				   quote_literal_cstr(rt_publication ? rt_publication : ""));
 	vals[0] = CStringGetTextDatum(cdc_slot);
 	vals[1] = Int32GetDatum(rt_max_changes_per_poll);
-	/* logical decoding LOGs two lines per call */
-	SPI_execute("SET LOCAL log_min_messages = warning", false, 0);
+	/*
+	 * Logical decoding LOGs two lines per call (for the server log LOG ranks
+	 * above ERROR, so only "fatal" hides them).  The changes are decoded at
+	 * the first fetch; errors are still raised and reported.
+	 */
+	SPI_execute("SET LOCAL log_min_messages = fatal", false, 0);
 	portal = SPI_cursor_open_with_args(NULL, sql, 2, types, vals, NULL, false, 0);
-	for (;;)
+	for (bool first = true;; first = false)
 	{
 		List	   *rows = NIL;
 		ListCell   *lc;
@@ -1521,7 +1553,11 @@ poll_xact(void *arg)
 
 		SPI_cursor_fetch(portal, true, 256);
 		if (SPI_processed == 0)
+		{
+			if (first)
+				SPI_execute("RESET log_min_messages", false, 0);
 			break;
+		}
 		old = MemoryContextSwitchTo(batch_cxt);
 		for (uint64 i = 0; i < SPI_processed; i++)
 		{
@@ -1533,6 +1569,9 @@ poll_xact(void *arg)
 		}
 		MemoryContextSwitchTo(old);
 		SPI_freetuptable(SPI_tuptable);
+		/* decoded: log normally again (this clobbers SPI_tuptable) */
+		if (first)
+			SPI_execute("RESET log_min_messages", false, 0);
 		foreach(lc, rows)
 		{
 			bytea	   *b = lfirst(lc);
@@ -1602,9 +1641,10 @@ rt_cdc_tick(void)
 			dlist_iter	it;
 
 			cdc_last_flush = flush;
-			if (!rt_run_in_xact(poll_xact, &pc, "pg_restapi: realtime changes"))
+			if (!rt_run_in_xact(poll_xact, &pc, "pg_restapi: realtime changes") &&
+				!cdc_slot_exists())
 			{
-				/* e.g. the slot was dropped behind our back: recreate */
+				/* the slot was dropped behind our back: recreate it */
 				cdc_state = CDC_NOSLOT;
 				cdc_retry_at = now + 2 * USECS_PER_SEC;
 				dlist_foreach(it, &rt_subs)

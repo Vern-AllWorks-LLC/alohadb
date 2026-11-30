@@ -96,70 +96,6 @@ restapi_ws_is_upgrade_path(const char *path)
  * Handshake
  * ---------------------------------------------------------------- */
 
-/* Value of header "name" in the raw header block, or NULL (palloc'd). */
-static char *
-raw_header(const char *raw, int hlen, const char *name)
-{
-	const char *p = memchr(raw, '\n', hlen);
-	const char *end = raw + hlen;
-	size_t		nlen = strlen(name);
-
-	if (!p)
-		return NULL;
-	p++;
-	while (p < end)
-	{
-		const char *eol = memchr(p, '\n', end - p);
-		const char *v;
-		const char *ve;
-
-		if (!eol)
-			break;
-		if ((size_t) (eol - p) > nlen && p[nlen] == ':' &&
-			pg_strncasecmp(p, name, nlen) == 0)
-		{
-			v = p + nlen + 1;
-			ve = eol;
-			if (ve > v && ve[-1] == '\r')
-				ve--;
-			while (v < ve && (*v == ' ' || *v == '\t'))
-				v++;
-			while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t'))
-				ve--;
-			return pnstrdup(v, ve - v);
-		}
-		p = eol + 1;
-	}
-	return NULL;
-}
-
-/* Does a comma-separated header value contain token (case-insensitive)? */
-static bool
-header_has_token(const char *value, const char *token)
-{
-	size_t		tlen = strlen(token);
-	const char *p = value;
-
-	while (p && *p)
-	{
-		const char *e;
-		const char *s;
-
-		while (*p == ' ' || *p == '\t' || *p == ',')
-			p++;
-		s = p;
-		e = strchr(p, ',');
-		if (!e)
-			e = p + strlen(p);
-		p = e;
-		while (e > s && (e[-1] == ' ' || e[-1] == '\t'))
-			e--;
-		if ((size_t) (e - s) == tlen && pg_strncasecmp(s, token, tlen) == 0)
-			return true;
-	}
-	return false;
-}
-
 static void ws_process_input(RestApiWs *ws);
 static ResourceOwner ws_owner = NULL;
 
@@ -203,13 +139,13 @@ restapi_ws_upgrade(RestApiConn *conn, RestApiRequest *req)
 	if (hlen <= 0)
 		return ws_http_error(400, "malformed HTTP request");
 
-	upgrade = raw_header(raw, hlen, "Upgrade");
-	connection = raw_header(raw, hlen, "Connection");
-	version = raw_header(raw, hlen, "Sec-WebSocket-Version");
-	key = raw_header(raw, hlen, "Sec-WebSocket-Key");
+	upgrade = ws_header_value(raw, hlen, "Upgrade");
+	connection = ws_header_value(raw, hlen, "Connection");
+	version = ws_header_value(raw, hlen, "Sec-WebSocket-Version");
+	key = ws_header_value(raw, hlen, "Sec-WebSocket-Key");
 
-	if (!upgrade || !header_has_token(upgrade, "websocket") ||
-		!connection || !header_has_token(connection, "upgrade"))
+	if (!upgrade || !ws_header_has_token(upgrade, "websocket") ||
+		!connection || !ws_header_has_token(connection, "upgrade"))
 		return ws_http_error(400, "expected a WebSocket upgrade request");
 	if (!version || strcmp(version, "13") != 0)
 		return ws_http_error(400, "unsupported Sec-WebSocket-Version (13 required)");
@@ -503,7 +439,7 @@ restapi_ws_read(RestApiConn *conn)
 {
 	RestApiWs  *ws = conn->ws;
 	ssize_t		n;
-	size_t		limit = ws_max_message() + WS_MAX_HEADER;
+	size_t		limit = Max(ws_max_message(), 125) + WS_MAX_HEADER;
 
 	if (ws->dead)
 		return false;

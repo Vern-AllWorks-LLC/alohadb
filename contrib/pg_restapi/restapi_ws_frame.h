@@ -74,6 +74,31 @@ typedef struct WsReader
 	size_t		cap;
 } WsReader;
 
+/* binary "user broadcast push" (vsn 2.0.0, type 0x03); pointers into the
+ * message */
+typedef struct WsBroadcastPush
+{
+	const char *join_ref;
+	const char *ref;
+	const char *topic;
+	const char *event;
+	const char *meta;
+	const uint8 *payload;
+	uint8		join_ref_len;
+	uint8		ref_len;
+	uint8		topic_len;
+	uint8		event_len;
+	uint8		meta_len;
+	uint8		encoding;		/* 0 binary, 1 JSON */
+	size_t		payload_len;
+} WsBroadcastPush;
+
+extern bool ws_parse_broadcast_push(const uint8 *d, size_t len, WsBroadcastPush *p);
+
+/* handshake: header value (palloc'd, NULL if absent) and token lists */
+extern char *ws_header_value(const char *raw, int hlen, const char *name);
+extern bool ws_header_has_token(const char *value, const char *token);
+
 extern int	ws_parse_frame(uint8 *buf, size_t len, uint64 max_payload, WsFrame *f);
 extern int	ws_reader_next(WsReader *r, uint8 *buf, size_t len, WsEvent *ev);
 extern int	ws_frame_header(uint8 *out, uint8 opcode, uint64 len);
