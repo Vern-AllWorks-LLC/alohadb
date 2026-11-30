@@ -22,7 +22,7 @@ import uuid
 from typing import List
 
 import anthropic
-from anthropic.types import MessageParam
+from anthropic.types.beta import BetaMessage, BetaMessageParam
 
 from alohadb import AlohaDB, AlohaDBError
 
@@ -40,7 +40,7 @@ def system_prompt(memory_block: str) -> str:
     return f"{SYSTEM}\n\n<memories>\n{memory_block}\n</memories>"
 
 
-def reply_text(response: anthropic.types.Message) -> str:
+def reply_text(response: BetaMessage) -> str:
     return "".join(block.text for block in response.content if block.type == "text")
 
 
@@ -49,7 +49,8 @@ def chat(user_id: str) -> None:
     session_id = uuid.uuid4().hex[:12]
     db = AlohaDB(user_id=user_id, agent_id="claude-memory-agent")
     memory = db.memory.scoped(session_id=session_id)
-    history: List[MessageParam] = []
+    history: List[BetaMessageParam] = []
+    transcript: List[dict] = []     # plain-text copy of the conversation for memory
     print("Chat with Claude (empty line to quit).")
     try:
         while True:
@@ -63,20 +64,28 @@ def chat(user_id: str) -> None:
                 print(f"(memory unavailable: {e})")
                 context = ""
             history.append({"role": "user", "content": user_text})
-            response = claude.messages.create(
+            # server-side fallback: if a safety classifier declines, the API
+            # re-runs the turn on a fallback model chosen by refusal category
+            response = claude.beta.messages.create(
                 model=MODEL,
                 max_tokens=16000,
                 system=system_prompt(context),
                 messages=history,
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
             )
+            if response.stop_reason == "refusal":
+                history.pop()       # don't keep a turn that was declined
+                print("claude> (declined to answer that)\n")
+                continue
+            # send the full content back next turn (it may carry thinking blocks)
+            history.append({"role": "assistant", "content": response.content})
             answer = reply_text(response)
-            history.append({"role": "assistant", "content": answer})
+            transcript += [{"role": "user", "content": user_text}, {"role": "assistant", "content": answer}]
             print(f"claude> {answer}\n")
     finally:
         # queue the conversation for memory extraction (stored at the user level,
         # not the session, so future sessions see it)
-        transcript = [{"role": m["role"], "content": m["content"]} for m in history
-                      if isinstance(m["content"], str)]
         if transcript:
             try:
                 qid = db.memory.enqueue(messages=transcript, source={"session": session_id, "model": MODEL})

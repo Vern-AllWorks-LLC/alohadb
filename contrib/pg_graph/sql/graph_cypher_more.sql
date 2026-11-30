@@ -298,3 +298,13 @@ SELECT * FROM graph_cypher('g', 'RETURN size([1, 2]) AS s, timestamp() > 0 AS t'
 \c :orig_db
 DROP DATABASE regress_pg_graph_up;
 DROP DATABASE regress_pg_graph_fresh;
+
+-- graph_drop() after the label tables were dropped
+CREATE TABLE gd_v (id bigint PRIMARY KEY);
+CREATE TABLE gd_e (src bigint, dst bigint);
+SELECT graph_create('gd');
+SELECT graph_add_vertex_label('gd', 'V', 'gd_v', 'id');
+SELECT graph_add_edge_label('gd', 'E', 'gd_e', 'src', 'V', 'dst', 'V');
+DROP TABLE gd_e, gd_v CASCADE;
+SELECT graph_drop('gd');
+SELECT count(*) AS gd_left FROM pg_graph_graphs WHERE graph_name = 'gd';

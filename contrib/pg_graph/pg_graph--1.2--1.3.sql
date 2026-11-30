@@ -233,3 +233,44 @@ COMMENT ON FUNCTION @extschema@.graph_cypher(text, text, jsonb, timestamptz) IS
 'Run a read-only OpenCypher query (MATCH/OPTIONAL MATCH/WHERE/WITH/UNWIND/CALL/RETURN, named paths, shortestPath/allShortestPaths) over the graph; one jsonb object per row keyed by RETURN aliases; as_of restricts temporal edge labels to edges valid at that time';
 COMMENT ON FUNCTION @extschema@.graph_cypher_exec(text, text, jsonb) IS
 'Run an OpenCypher query that may modify the graph (CREATE, MERGE ... ON CREATE/ON MATCH SET, SET, REMOVE, [DETACH] DELETE, FOREACH) as INSERT/UPDATE/DELETE on the label tables; returns the RETURN rows, or one row of update counters when there is no RETURN';
+
+-- graph_drop(): skip label tables that no longer exist (their constraints
+-- went with them); before, a graph whose table had been dropped could not
+-- be dropped ("ALTER TABLE <oid> ..." syntax error).
+CREATE OR REPLACE FUNCTION @extschema@.graph_drop(name text, keep_constraints boolean DEFAULT false)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    r record;
+    c text;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM @extschema@.pg_graph_graphs g WHERE g.graph_name = name) THEN
+        RAISE EXCEPTION 'graph "%" does not exist', name;
+    END IF;
+    IF NOT coalesce(keep_constraints, false) THEN
+        FOR r IN SELECT e.table_name, e.constraint_names
+                   FROM @extschema@.pg_graph_edge_labels e
+                  WHERE e.graph_name = name
+                    AND EXISTS (SELECT 1 FROM pg_catalog.pg_class k WHERE k.oid = e.table_name) LOOP
+            FOREACH c IN ARRAY r.constraint_names LOOP
+                EXECUTE format('ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I', r.table_name, c);
+            END LOOP;
+        END LOOP;
+        FOR r IN SELECT coalesce(v.table_name, e.table_name) AS table_name, p.constraint_name
+                   FROM @extschema@.pg_graph_property_rules p
+                   LEFT JOIN @extschema@.pg_graph_vertex_labels v
+                          ON v.graph_name = p.graph_name AND v.label = p.label
+                   LEFT JOIN @extschema@.pg_graph_edge_labels e
+                          ON e.graph_name = p.graph_name AND e.label = p.label
+                  WHERE p.graph_name = name AND p.constraint_name IS NOT NULL LOOP
+            IF r.table_name IS NOT NULL
+               AND EXISTS (SELECT 1 FROM pg_catalog.pg_class k WHERE k.oid = r.table_name) THEN
+                EXECUTE format('ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I',
+                               r.table_name, r.constraint_name);
+            END IF;
+        END LOOP;
+    END IF;
+    DELETE FROM @extschema@.pg_graph_graphs g WHERE g.graph_name = name;
+END;
+$$;

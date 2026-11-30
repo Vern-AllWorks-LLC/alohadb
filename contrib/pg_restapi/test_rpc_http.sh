@@ -125,6 +125,9 @@ q "DROP TABLE IF EXISTS rpc_people, rpc_knows;
 check "cypher write via RPC" 200 "$(rpc "$KA" graph_cypher_exec '{"graph": "rpcg", "query": "CREATE (a:P {name: $a})-[:K]->(b:P {name: $b})", "params": {"a": "x", "b": "y"}}')"
 check "cypher read via RPC" 200 "$(rpc "$KA" graph_cypher '{"graph": "rpcg", "query": "MATCH (a:P)-[:K]->(b:P) RETURN a.name AS a, b.name AS b"}')"
 check "cypher rows" "x->y" "$(js "d[0]['a']+'->'+d[0]['b']")"
+check "cypher syntax error is a 400" 400 "$(rpc "$KA" graph_cypher '{"graph": "rpcg", "query": "MATCH (a:P RETURN a"}')"
+check "cypher error message passed through" "True" "$(js "'Cypher error' in d['error']")"
+check "write in read-only graph_cypher is a 400" 400 "$(rpc "$KA" graph_cypher '{"graph": "rpcg", "query": "CREATE (:P {name: \"z\"})"}')"
 
 # ---- table API with a key
 q "DROP TABLE IF EXISTS public.rpc_items; CREATE TABLE public.rpc_items (id int PRIMARY KEY, label text);

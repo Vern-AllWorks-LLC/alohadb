@@ -66,17 +66,19 @@ http_status_for_sqlstate(int sqlerrcode)
 {
 	const char *state = unpack_sql_state(sqlerrcode);
 
-	if (strncmp(state, "22", 2) == 0 ||	/* data exception */
-		strncmp(state, "23", 2) == 0 ||	/* integrity violation */
-		strcmp(state, "P0001") == 0 ||	/* RAISE EXCEPTION in a function */
-		strcmp(state, "42804") == 0 ||	/* datatype mismatch */
-		strcmp(state, "42P02") == 0)	/* undefined parameter */
-		return 400;
 	if (strcmp(state, "42501") == 0)	/* insufficient privilege */
 		return 403;
 	if (strcmp(state, "42883") == 0 ||	/* undefined function */
 		strcmp(state, "P0002") == 0)	/* no data found */
 		return 404;
+	if (strncmp(state, "22", 2) == 0 ||	/* data exception */
+		strncmp(state, "23", 2) == 0 ||	/* integrity violation */
+		strncmp(state, "42", 2) == 0 ||	/* syntax error or access rule (e.g. a
+										 * Cypher query the caller wrote) */
+		strncmp(state, "2B", 2) == 0 ||	/* dependent objects still exist */
+		strcmp(state, "0A000") == 0 ||	/* feature not supported */
+		strcmp(state, "P0001") == 0)	/* RAISE EXCEPTION in a function */
+		return 400;
 	if (strncmp(state, "40", 2) == 0 || strncmp(state, "53", 2) == 0 ||
 		strncmp(state, "57", 2) == 0 || strcmp(state, "55P03") == 0)
 		return 503;
