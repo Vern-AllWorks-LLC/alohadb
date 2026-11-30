@@ -38,9 +38,11 @@
  *	  version in the file store, then the database, then S3, so changing
  *	  the backend keeps older objects readable.
  *
- *	  Not supported: image transformations (render/image, transform
- *	  options; they would need image codecs), object versioning, S3
- *	  protocol, bucket lifecycle and analytics/vector buckets.
+ *	  Image transformations (render/image, transform options) are served
+ *	  by restapi_image.c after the same access checks as plain downloads.
+ *
+ *	  Not supported: object versioning, S3 protocol, bucket lifecycle and
+ *	  analytics/vector buckets.
  *
  * Copyright (c) 2026, AlohaDB
  *
@@ -79,6 +81,7 @@
 #include "utils/timestamp.h"
 
 #include "pg_restapi.h"
+#include "restapi_image.h"
 #include "restapi_multipart.h"
 #include "restapi_s3.h"
 
@@ -137,6 +140,8 @@ restapi_storage_define_gucs(void)
 							GUC_UNIT_KB,
 							NULL, NULL, NULL);
 	restapi_s3_define_gucs();
+	/* pg_restapi.storage_image_* */
+	restapi_image_define_gucs();
 }
 
 /* Request body limit for /storage/v1/: the object plus form overhead. */
@@ -1562,9 +1567,10 @@ now_unix(void)
 					(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY);
 }
 
+/* transform: canonical image transformation the token is limited to, or NULL */
 static char *
-make_token(const char *typ, const char *bucket, const char *name, int64 expires_in,
-		   const char *owner, bool upsert)
+make_token_ex(const char *typ, const char *bucket, const char *name, int64 expires_in,
+			  const char *owner, bool upsert, const char *transform)
 {
 	StringInfoData p;
 	int64		now = now_unix();
@@ -1582,8 +1588,20 @@ make_token(const char *typ, const char *bucket, const char *name, int64 expires_
 		escape_json(&p, owner);
 		appendStringInfo(&p, ",\"upsert\":%s", upsert ? "true" : "false");
 	}
+	if (transform)
+	{
+		appendStringInfoString(&p, ",\"transform\":");
+		escape_json(&p, transform);
+	}
 	appendStringInfoChar(&p, '}');
 	return restapi_jwt_sign(p.data, storage_signing_key());
+}
+
+static char *
+make_token(const char *typ, const char *bucket, const char *name, int64 expires_in,
+		   const char *owner, bool upsert)
+{
+	return make_token_ex(typ, bucket, name, expires_in, owner, upsert, NULL);
 }
 
 /*
@@ -2512,9 +2530,89 @@ has_transform_params(RestApiRequest *req)
 	return false;
 }
 
-#define ERR_TRANSFORM(sr) \
-	sr_error(sr, 501, "NotSupported", \
-			 "Image transformations are not supported by this server (no image codecs)")
+/* Transformation parameters of the query string; NULL or a 400 response. */
+static RestApiResponse *
+query_transform(StorageReq *sr, RestApiImageTransform *t)
+{
+	RestApiRequest *req = sr->req;
+	const char *err = restapi_image_parse(t, query_param(req, "width"),
+										  query_param(req, "height"),
+										  query_param(req, "resize"),
+										  query_param(req, "quality"),
+										  query_param(req, "format"));
+
+	return err ? ERR_BAD(sr, err) : NULL;
+}
+
+/* Serve a found object transformed by t (GET or HEAD); see restapi_image.c */
+static RestApiResponse *
+serve_image(StorageReq *sr, ObjRow *o, const char *name, const RestApiImageTransform *t)
+{
+	RestApiRequest *req = sr->req;
+	const char *why = restapi_image_unavailable();
+	const char *accept = http_header_value(req, "Accept");
+	char	   *download = query_param(req, "download");
+	const char *base = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
+	RestApiImageResult ir;
+	StringInfoData hd;
+	char	   *key;
+	RestApiResponse *r;
+
+	if (why)
+		return sr_error(sr, 501, "NotSupported", why);
+	key = psprintf("%u/%s/%s", MyDatabaseId, o->id ? o->id : "", o->version ? o->version : "");
+	if (!restapi_image_lookup(key, t, accept, &ir))
+	{
+		BlobHandle	h;
+		char	   *src;
+
+		if (!blob_open(sr, o->id, o->version, &h))
+			return sr_error(sr, 404, "NoSuchKey", "Object data not found");
+		if (h.size > restapi_image_max_source_bytes())
+		{
+			blob_close(&h);
+			return sr_error(sr, 413, "ImageTooLarge",
+							"the object is larger than pg_restapi.storage_image_max_source_size");
+		}
+		src = blob_read(sr, &h, 0, h.size, CurrentMemoryContext);
+		blob_close(&h);
+		restapi_image_render(key, src, (size_t) h.size, t, accept, &ir);
+		pfree(src);
+		if (ir.status != 200)
+			return sr_error(sr, ir.status, ir.code, ir.message);
+	}
+	initStringInfo(&hd);
+	if (o->cache_control && safe_header_value(o->cache_control, 255))
+		appendStringInfo(&hd, "Cache-Control: %s\r\n", o->cache_control);
+	if (o->last_modified)
+		appendStringInfo(&hd, "Last-Modified: %s\r\n", o->last_modified);
+	appendStringInfoString(&hd, "Vary: Accept\r\n"
+						   "Content-Security-Policy: default-src 'none'; sandbox\r\n");
+	append_disposition(&hd, download ? "attachment" : "inline",
+					   (download && download[0]) ? download : base);
+	if (strcmp(req->method, "HEAD") == 0)
+	{
+		r = sr_resp(sr, 200, NULL, 0, ir.content_type, hd.data);
+		r->body_len = (int) ir.len;	/* Content-Length without a body */
+	}
+	else
+		r = sr_resp(sr, 200, ir.data, (int) ir.len, ir.content_type, hd.data);
+	return r;
+}
+
+/* GET on an object route: plain bytes, or transformed if parameters are given */
+static RestApiResponse *
+serve_maybe_image(StorageReq *sr, ObjRow *o, const char *bucket, const char *name)
+{
+	RestApiImageTransform t;
+	RestApiResponse *r;
+
+	if (!has_transform_params(sr->req))
+		return serve_object(sr, o, bucket, name);
+	if ((r = query_transform(sr, &t)) != NULL)
+		return r;
+	return serve_image(sr, o, name, &t);
+}
 
 /* ----------------------------------------------------------------
  * Object endpoints
@@ -2903,14 +3001,27 @@ object_sign(StorageReq *sr, const char *bucket, const char *name)
 	int			exp;
 	StringInfoData url;
 	StringInfoData out;
+	char	   *transform = NULL;
+	JsonbValue *tv;
 
 	if (jb == NULL)
 		return ERR_BAD(sr, "invalid JSON body");
 	exp = expires_in(jb, &ok);
 	if (!ok)
 		return ERR_BAD(sr, "expiresIn must be a positive number of seconds");
-	if (jv(jb, "transform") != NULL)
-		return ERR_TRANSFORM(sr);
+	if ((tv = jv(jb, "transform")) != NULL && tv->type != jbvNull)
+	{
+		RestApiImageTransform t;
+		const char *err;
+
+		/* the transformation becomes part of the token, like Supabase */
+		if (tv->type != jbvBinary)
+			return ERR_BAD(sr, "transform must be an object");
+		err = restapi_image_parse_jsonb(&t, JsonbValueToJsonb(tv));
+		if (err)
+			return ERR_BAD(sr, err);
+		transform = restapi_image_canonical(&t);
+	}
 	if (jv(jb, "versionId") != NULL)
 		return sr_error(sr, 400, "NotSupported", "object versioning is not supported");
 	if (storage_signing_key() == NULL)
@@ -2920,8 +3031,12 @@ object_sign(StorageReq *sr, const char *bucket, const char *name)
 			bucket, name) != 1)
 		return ERR_NO_OBJECT(sr);
 	initStringInfo(&url);
-	append_signed_path(&url, "sign", bucket, name,
-					   make_token("storage-url", bucket, name, exp, NULL, false));
+	if (transform)
+		appendStringInfo(&url, "/render/image/sign/%s/%s?token=%s", bucket, name,
+						 make_token_ex("storage-url", bucket, name, exp, NULL, false, transform));
+	else
+		append_signed_path(&url, "sign", bucket, name,
+						   make_token("storage-url", bucket, name, exp, NULL, false));
 	initStringInfo(&out);
 	appendStringInfoString(&out, "{\"signedURL\": ");
 	escape_json(&out, url.data);
@@ -3095,8 +3210,12 @@ object_signed_download(StorageReq *sr, const char *bucket, const char *name)
 
 	if (r)
 		return r;
+	if (jv(claims, "transform") != NULL)
+		return sr_error(sr, 400, "InvalidSignature",
+						"This token is for a transformed image (/render/image/sign/)");
 	if (has_transform_params(sr->req))
-		return ERR_TRANSFORM(sr);
+		return ERR_BAD(sr, "transformations of a signed URL must be signed: "
+					   "pass transform to createSignedUrl");
 	priv_on(sr);
 	if (!fetch_objrow(OBJROW_SQL, bucket, name, &o))
 		return ERR_NO_OBJECT(sr);
@@ -3367,12 +3486,10 @@ dispatch_unauthenticated(StorageReq *sr, bool *handled)
 
 		if ((r = split_object(sr, rest, &bucket, &name, true)) != NULL)
 			return r;
-		if (has_transform_params(sr->req))
-			return ERR_TRANSFORM(sr);
 		if (!fetch_objrow(OBJROW_SQL " AND EXISTS (SELECT 1 FROM storage.buckets b "
 						  "WHERE b.id = o.bucket_id AND b.public)", bucket, name, &o))
 			return ERR_NO_OBJECT(sr);
-		return serve_object(sr, &o, bucket, name);
+		return serve_maybe_image(sr, &o, bucket, name);
 	}
 	if (starts(sr->route, "object/info/public/", &rest) && get)
 	{
@@ -3491,11 +3608,9 @@ dispatch_authenticated(StorageReq *sr)
 		route = rest;
 		if ((r = split_object(sr, route, &bucket, &name, true)) != NULL)
 			return r;
-		if (has_transform_params(sr->req))
-			return ERR_TRANSFORM(sr);
 		if (!fetch_objrow(OBJROW_SQL, bucket, name, &o))
 			return ERR_NO_OBJECT(sr);
-		return serve_object(sr, &o, bucket, name);
+		return serve_maybe_image(sr, &o, bucket, name);
 	}
 
 	/* /object/{bucket}[/{name}] */
@@ -3511,11 +3626,9 @@ dispatch_authenticated(StorageReq *sr)
 	{
 		ObjRow		o;
 
-		if (has_transform_params(sr->req))
-			return ERR_TRANSFORM(sr);
 		if (!fetch_objrow(OBJROW_SQL, bucket, name, &o))
 			return ERR_NO_OBJECT(sr);
-		return serve_object(sr, &o, bucket, name);
+		return serve_maybe_image(sr, &o, bucket, name);
 	}
 	if (METHOD_IS(sr, "POST"))
 		return upload(sr, bucket, name,
@@ -3529,6 +3642,84 @@ dispatch_authenticated(StorageReq *sr)
 
 /* defined below (TUS resumable uploads) */
 static RestApiResponse *dispatch_tus(StorageReq *sr, const char *rest);
+
+/*
+ * GET /render/image/public/{bucket}/{name}?width=...
+ *     /render/image/authenticated/{bucket}/{name}?width=...
+ *     /render/image/sign/{bucket}/{name}?token=...  (transform from the token)
+ * Same access rules as /object/public, /object/authenticated, /object/sign.
+ */
+static RestApiResponse *
+render_image(StorageReq *sr, const char *route)
+{
+	const char *rest;
+	char	   *bucket;
+	char	   *name;
+	RestApiResponse *r;
+	RestApiImageTransform t;
+	ObjRow		o;
+
+	if (!starts(route, "image/", &route))
+		return sr_error(sr, 404, "NotFound", "Route not found");
+	if (!METHOD_IS(sr, "GET") && !METHOD_IS(sr, "HEAD"))
+		return ERR_METHOD(sr);
+	if (starts(route, "public/", &rest))
+	{
+		if ((r = split_object(sr, rest, &bucket, &name, true)) != NULL ||
+			(r = query_transform(sr, &t)) != NULL)
+			return r;
+		if (!fetch_objrow(OBJROW_SQL " AND EXISTS (SELECT 1 FROM storage.buckets b "
+						  "WHERE b.id = o.bucket_id AND b.public)", bucket, name, &o))
+			return ERR_NO_OBJECT(sr);
+		return serve_image(sr, &o, name, &t);
+	}
+	if (starts(route, "sign/", &rest))
+	{
+		Jsonb	   *claims;
+		bool		bad = false;
+		char	   *signed_t;
+		const char *err;
+
+		if ((r = split_object(sr, rest, &bucket, &name, true)) != NULL)
+			return r;
+		if ((r = check_token(sr, query_param(sr->req, "token"), "storage-url",
+							 bucket, name, &claims)) != NULL)
+			return r;
+		signed_t = jstr(claims, "transform", &bad);
+		if (bad || signed_t == NULL)
+			return sr_error(sr, 400, "InvalidSignature",
+							"This token does not cover an image transformation");
+		if ((err = restapi_image_parse_canonical(&t, signed_t)) != NULL)
+			return sr_error(sr, 400, "InvalidSignature", err);
+		/* the signed transformation cannot be changed in the URL */
+		if (has_transform_params(sr->req))
+		{
+			RestApiImageTransform q;
+
+			if ((r = query_transform(sr, &q)) != NULL)
+				return r;
+			if (strcmp(restapi_image_canonical(&q), signed_t) != 0)
+				return sr_error(sr, 400, "InvalidSignature",
+								"The transformation does not match the signed URL");
+		}
+		priv_on(sr);
+		if (!fetch_objrow(OBJROW_SQL, bucket, name, &o))
+			return ERR_NO_OBJECT(sr);
+		return serve_image(sr, &o, name, &t);
+	}
+	if (starts(route, "authenticated/", &rest))
+	{
+		if ((r = sr_auth(sr)) != NULL)
+			return r;
+		if ((r = split_object(sr, rest, &bucket, &name, true)) != NULL ||
+			(r = query_transform(sr, &t)) != NULL)
+			return r;
+		if (!fetch_objrow(OBJROW_SQL, bucket, name, &o))
+			return ERR_NO_OBJECT(sr);
+		return serve_image(sr, &o, name, &t);
+	}
+	return sr_error(sr, 404, "NotFound", "Route not found");
+}
 
 static RestApiResponse *
 dispatch(StorageReq *sr)
@@ -3544,7 +3735,7 @@ dispatch(StorageReq *sr)
 						"Storage is not set up in this database: CREATE EXTENSION pg_storage");
 
 	if (starts(sr->route, "render/", &rest))
-		return ERR_TRANSFORM(sr);
+		return render_image(sr, rest);
 
 	r = dispatch_unauthenticated(sr, &handled);
 	if (handled)

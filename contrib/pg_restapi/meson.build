@@ -29,6 +29,11 @@ pg_restapi_sources += files(
   'restapi_realtime_send.c',
   'restapi_realtime_replay.c',
 )
+# Storage image transformations (codec libraries below are optional)
+pg_restapi_sources += files(
+  'restapi_image.c',
+  'restapi_image_codec.c',
+)
 
 if host_system == 'windows'
   pg_restapi_sources += rc_lib_gen.process(win32ver_rc, extra_args: [
@@ -50,6 +55,18 @@ endif
 if libcurl.found()
   pg_restapi_deps += [libcurl, declare_dependency(compile_args: ['-DUSE_RESTAPI_CURL'])]
 endif
+
+# Royalty-free image codecs for Storage image transformations, each
+# optional: JPEG (libjpeg-turbo / libjpeg), PNG (libpng), WebP (libwebp).
+foreach codec : [['libjpeg', 'HAVE_RESTAPI_JPEG'],
+                 ['libpng', 'HAVE_RESTAPI_PNG'],
+                 ['libwebp', 'HAVE_RESTAPI_WEBP']]
+  codec_dep = dependency(codec[0], required: false)
+  if codec_dep.found()
+    pg_restapi_deps += declare_dependency(dependencies: codec_dep,
+      compile_args: '-D' + codec[1])
+  endif
+endforeach
 
 pg_restapi = shared_module('pg_restapi',
   pg_restapi_sources,

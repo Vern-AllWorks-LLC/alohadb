@@ -220,7 +220,7 @@ async function main() {
   res = await fetch(r.data[0].signedUrl);
   check('createSignedUrls URL works', res.status === 200, res.status);
   r = await ua.from('private').createSignedUrl(`${A}/raw.bin`, 60, { transform: { width: 100 } });
-  check('transform option -> not supported', r.error && r.error.status === 501, r.error);
+  check('transform option -> signed render URL', !r.error && r.data.signedUrl.includes('/render/image/sign/'), r.error || r.data);
 
   // ---------------- signed upload URLs
   r = await ua.from('private').createSignedUploadUrl(`${A}/signed-upload.txt`);
@@ -271,7 +271,7 @@ async function main() {
   check('served with nosniff and CSP sandbox', res.headers.get('x-content-type-options') === 'nosniff' &&
     (res.headers.get('content-security-policy') || '').includes('sandbox'), [...res.headers]);
   r = await ua.from('private').download(`${A}/blob.bin`, { transform: { width: 10 } });
-  check('download with transform -> not supported', r.error && r.error.status === 501, r.error);
+  check('download with transform of a non-image -> 415', r.error && r.error.status === 415, r.error);
 
   // ---------------- public bucket
   r = await ua.from('pub').upload(`${A}/pic.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]), { contentType: 'image/png' });
@@ -284,7 +284,7 @@ async function main() {
   res = await fetch(anon.from('private').getPublicUrl(`${A}/raw.bin`).data.publicUrl);
   check('public URL of a private bucket -> 404', res.status === 404, res.status);
   res = await fetch(anon.from('pub').getPublicUrl(`${A}/pic.png`, { transform: { width: 10 } }).data.publicUrl);
-  check('public render/image -> 501', res.status === 501, res.status);
+  check('public render/image of a non-image -> 415', res.status === 415, res.status);
   r = await anon.from('pub').list(A);
   check('anon lists the public bucket (policy)', !r.error && r.data.length === 1, r.error || r.data);
   res = await fetch(`${URL_}/storage/v1/object/info/public/pub/${A}/pic.png`);

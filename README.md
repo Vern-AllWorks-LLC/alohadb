@@ -753,7 +753,6 @@ CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
 **Migrations and types.** The `alohadb` command (`pip install "alohadb[cli]"`, see `clients/python`) applies SQL migrations with checksums (`alohadb migration new|up|status|repair`). It also generates the `Database` TypeScript type for `createClient<Database>()` (`alohadb gen types typescript`) and signs keys (`alohadb gen keys`).
 
 **Compatibility.** Each piece is a clean-room implementation written from the public API documentation and the requests the clients send; no Supabase, PostgREST or GoTrue code is used. **Not supported:**
-- Storage: image transformations (they would need codec libraries with mixed licences and patent-encumbered formats).
 - Auth: `signInWithIdToken` (needs RS256/ES256 verification of third-party tokens), passkey sign-in (`signInWithPasskey`, `/passkeys`; WebAuthn works as an MFA factor), SAML encrypted assertions and Single Logout.
 - A web dashboard (Studio).
 
@@ -916,7 +915,7 @@ For Claude Desktop and project `.mcp.json` files see `clients/examples/mcp.json`
 
 ### `pg_storage` — Supabase-compatible file storage (`/storage/v1`)
 
-`pg_restapi` serves a file storage API at `/storage/v1` that speaks Supabase Storage's HTTP protocol, so the official `@supabase/supabase-js` client works unchanged: `supabase.storage` bucket calls (`listBuckets`, `getBucket`, `createBucket`, `updateBucket`, `emptyBucket`, `deleteBucket`) and file calls (`upload` and `update` with strings, `Buffer`s, `Blob`s or `FormData`, `upsert`, `contentType`, `cacheControl`, `metadata`; `download`, `info`, `exists`, `list`, `listV2`, `move`, `copy`, `remove`, `createSignedUrl(s)`, `createSignedUploadUrl` / `uploadToSignedUrl`, `getPublicUrl`). It also answers HEAD, `Range` (single ranges, 206/416), `If-None-Match` (304), `download=<name>` and resumable uploads over the tus 1.0 protocol (`/storage/v1/upload/resumable`, with the creation, creation-defer-length, termination and concatenation extensions, so `tus-js-client`'s `uploadLengthDeferred` and `parallelUploads` work, as does Uppy). It was written from Supabase's public API documentation and the client's observed behaviour, not from Supabase's code.
+`pg_restapi` serves a file storage API at `/storage/v1` that speaks Supabase Storage's HTTP protocol, so the official `@supabase/supabase-js` client works unchanged: `supabase.storage` bucket calls (`listBuckets`, `getBucket`, `createBucket`, `updateBucket`, `emptyBucket`, `deleteBucket`) and file calls (`upload` and `update` with strings, `Buffer`s, `Blob`s or `FormData`, `upsert`, `contentType`, `cacheControl`, `metadata`; `download`, `info`, `exists`, `list`, `listV2`, `move`, `copy`, `remove`, `createSignedUrl(s)`, `createSignedUploadUrl` / `uploadToSignedUrl`, `getPublicUrl`), including image transformations (`transform` options, `/render/image/...`; see below). It also answers HEAD, `Range` (single ranges, 206/416), `If-None-Match` (304), `download=<name>` and resumable uploads over the tus 1.0 protocol (`/storage/v1/upload/resumable`, with the creation, creation-defer-length, termination and concatenation extensions, so `tus-js-client`'s `uploadLengthDeferred` and `parallelUploads` work, as does Uppy). It was written from Supabase's public API documentation and the client's observed behaviour, not from Supabase's code.
 
 The schema comes from the SQL-only `pg_storage` extension, with Supabase's names so storage policies port over: `storage.buckets` (`id`, `name`, `owner`, `owner_id`, `public`, `file_size_limit`, `allowed_mime_types`, `created_at`, `updated_at`), `storage.objects` (`id`, `bucket_id`, `name`, `owner`, `owner_id`, `metadata` with `size`, `mimetype`, `cacheControl`, `eTag`, `lastModified`, `contentLength`; `user_metadata`, `version`, `created_at`, `updated_at`, `last_accessed_at`, `path_tokens`) and the policy helpers `storage.foldername(name)`, `storage.filename(name)` and `storage.extension(name)`. Row-level security is on for both tables, and every request runs as its authenticated role (the `apikey` header and `Authorization: Bearer` JWT, an `ak_` API key, or `pg_restapi.default_role`, as for the rest of `pg_restapi`), so your policies decide everything; a role with `BYPASSRLS` (Supabase's `service_role`) sees all. Superuser roles are refused. The JWT's claims are available as `request.jwt.claims` and `request.jwt.claim.sub` / `.role` / `.email`, and uploads record `sub` as the owner. What each call needs, as in Supabase: upload `INSERT` (with `upsert` also `SELECT` and `UPDATE`), update and move `SELECT` and `UPDATE`, download, info, list and signing `SELECT`, remove `SELECT` and `DELETE`, copy `SELECT` on the source and `INSERT` on the target; bucket calls the same on `storage.buckets`.
 
@@ -926,6 +925,10 @@ pg_restapi.jwt_secret = '...at least 32 characters...'   # JWTs; also signs sign
 pg_restapi.storage_path = '/srv/alohadb-storage'         # absolute; the server must own it
 pg_restapi.storage_max_file_size = '50MB'                # global object limit (default 50MB, max 512MB)
 #pg_restapi.storage_backend = 'database'                 # bytes in storage.object_blobs instead of files
+#pg_restapi.storage_image_transformation = off           # image transformations (default on)
+#pg_restapi.storage_image_max_megapixels = 25            # largest source image transformed (1-110)
+#pg_restapi.storage_image_max_source_size = '25MB'       # largest stored object transformed
+#pg_restapi.storage_image_cache_size = '16MB'            # cache of transformed images; 0 disables it
 ```
 
 Or keep the bytes in S3 or an S3-compatible store (MinIO, Cloudflare R2, Ceph, ...); this needs a server built with libcurl:
@@ -977,7 +980,28 @@ Bytes are stored under `pg_restapi.storage_path/<database oid>/<id prefix>/<obje
 
 **Limits.** Object names are 1-1024 bytes of valid text without control characters or backslashes, and `/`-separated segments that are not empty, `.` or `..`; bucket ids are 1-100 letters, digits, `.`, `_` or `-` and not one of the route words (`list`, `sign`, `public`, ...). Uploads are limited by `pg_restapi.storage_max_file_size` and the bucket's `file_size_limit` (413), and by its `allowed_mime_types` (`type/subtype` or `type/*`, 415). The HTTP worker buffers whole requests and responses in memory, so `/storage/v1/` requests may be as large as `storage_max_file_size` plus 1MB even above `pg_restapi.max_body_size`; keep that in mind with up to 64 concurrent connections, and prefer resumable uploads (each chunk is one request) for large files. Larger downloads can be fetched in parts with `Range`. Signed URLs and signed upload URLs (valid two hours) are HS256 tokens bound to bucket, path and expiry, signed with a key derived from `pg_restapi.jwt_secret` (so they are never valid login tokens, and rotating the secret revokes them); a signed upload creates the object with the signer as owner and the signer's upsert choice. Downloads carry `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` and a `Content-Disposition` (`inline`, or `attachment` with `download`), so an uploaded HTML file cannot run script in the API's origin. Errors are `{"statusCode", "code", "error", "message"}` (e.g. 404 `NoSuchKey`, 409 `Duplicate`, 403 `AccessDenied`), as storage-js expects. Requests are served one at a time by the worker, like the rest of `pg_restapi`.
 
-**Not supported:** image transformations (`render/image`, `transform` options): resizing and format conversion would need image codec libraries with mixed licences and patent-encumbered formats, so these requests answer 501. Also object versioning (`versionId`), the S3 protocol endpoint, bucket lifecycle rules, analytics and vector buckets, CDN cache purging, `last_accessed_at` updates on reads, multi-range requests (answered with the whole object), the tus `concatenation-unfinished`, `creation-with-upload`, `expiration` and `checksum` extensions, and S3 server-side encryption options (use the bucket's default encryption). `auth.uid()` is not provided by `pg_storage`; use `current_setting('request.jwt.claim.sub', true)` in policies. End-to-end tests: `contrib/pg_restapi/test_storage_http.sh <port> <node_modules> file|database|s3` (supabase-js, raw tus requests, and `tus-js-client` when it is on the `NODE_PATH`), `contrib/pg_restapi/test_storage_s3.sh <port> <node_modules> <venv> <s3-port>` (the same suite and S3-specific checks against a local `moto_server`, `pip install "moto[server]"`, which verifies every request's signature); fuzzers in `contrib/pg_restapi/fuzz/`.
+**Image transformations.** `getPublicUrl(path, { transform })`, `download(path, { transform })` and `createSignedUrl(path, expiresIn, { transform })` work as in Supabase. They use `GET /storage/v1/render/image/public/<bucket>/<path>`, `/render/image/authenticated/<bucket>/<path>` and `/render/image/sign/<bucket>/<path>?token=`. The transform parameters on `/object/public|authenticated/...` downloads are applied too. Access checks are the same as for the plain object routes: public buckets only for `public`, your row-level security policies for `authenticated`, and the signed token for `sign`. The transformation is part of a signed token, so it cannot be changed in the URL (400). A transform token does not fetch the original, and a plain token does not cover a transformation.
+
+The parameters are:
+- `width` and `height`: integers 1-3000, Supabase's documented limit.
+- `resize`: `cover` (the default) fills the box and crops the centre, `contain` fits inside it, and `fill` stretches to exactly `width`×`height`. With only one dimension, the aspect ratio is kept. `cover`, `contain` and single-dimension requests never enlarge the image.
+- `quality`: 20-100, default 80. It applies to JPEG and WebP output.
+- `format`: `origin` keeps the source format. Without `format`, the result is WebP when the request's `Accept` header lists `image/webp` (as browsers send), otherwise the source format. `webp`, `jpeg` and `png` may also be named; JPEG output flattens transparency onto white.
+
+Invalid parameters answer 400. Responses carry `Vary: Accept`, the object's `Cache-Control` and `Last-Modified`, and the same `nosniff`/CSP/`Content-Disposition` headers as downloads. Pixels are resampled with a separable Lanczos-3 filter on premultiplied alpha, so transparent pixels do not bleed colour. Large reductions first average integer blocks of pixels (alpha-weighted), and JPEGs are decoded at 1/2, 1/4 or 1/8 scale when that is enough. The EXIF orientation of JPEGs is applied. Metadata (EXIF including GPS, ICC profiles, text chunks) is not copied to the output.
+
+**Formats and patents.** Only royalty-free formats are read and written: JPEG (baseline JPEG patents have expired; libjpeg-turbo, IJG/BSD licences), PNG (libpng) and WebP (libwebp, BSD licence with Google's royalty-free patent grant). AVIF, HEIF/HEIC and JPEG XL are refused on input and output: AVIF and HEIC are built on AV1 and HEVC video coding, which have patent pools and licensing claims around them. JPEG XL is not needed for compatibility. GIF, BMP, TIFF, SVG and animated WebP are also refused (415). Each codec library is optional at build time: meson uses `dependency(..., required: false)` and the PGXS Makefile uses pkg-config, or `make RESTAPI_IMAGE_CODECS=no` builds without codecs. A format whose library is missing answers 415, and a server without any codec answers 501.
+
+**Safety.** The worker transforms one image at a time, inside the database server, so the limits are strict:
+- **Size limits.** Objects above `pg_restapi.storage_image_max_source_size` (default 25MB) answer 413. So do images whose header declares more than `pg_restapi.storage_image_max_megapixels` (default 25; decoding takes 4 bytes per pixel) or a side over 65535. These checks run before any pixel memory is allocated, so a 400-megapixel PNG of a few kilobytes is refused at once.
+- **Decoder bounds.** libpng's ancillary-chunk memory and count, libjpeg's working memory and its number of progressive scans are bounded.
+- **Error handling.** Corrupt or truncated images answer 422 (`InvalidImage`). JPEGs with recoverable corrupt data are decoded like browsers do, up to 1000 warnings. libpng and libjpeg errors longjmp back to the codec function, which frees the library state and buffers. No PostgreSQL error is raised while library frames are on the stack, and allocations there do not throw.
+- **Cache and switch.** Results are kept in a per-worker LRU cache of `pg_restapi.storage_image_cache_size`, keyed by object id and version, so they never go stale. `pg_restapi.storage_image_transformation = off` answers 501.
+- **Cost.** A large output, such as 3000×3000 WebP at quality 100, takes about a second of the worker's time, and other requests wait meanwhile. Put a caching proxy or CDN in front for heavy public traffic, as Supabase does.
+
+Tests: `contrib/pg_restapi/test_storage_image.sh <http-port> <node_modules> <python-with-Pillow>` (supabase-js; every result is decoded to check its format and size) and `contrib/pg_restapi/fuzz/run_image_fuzz.sh <workdir> <python-with-Pillow>` (mutation fuzzing of the codecs, natively and under valgrind with leak checking, seeded with valid, truncated, corrupt, bomb and unsupported images).
+
+**Not supported:** object versioning (`versionId`), the S3 protocol endpoint, bucket lifecycle rules, analytics and vector buckets, CDN cache purging, `last_accessed_at` updates on reads, multi-range requests (answered with the whole object), the tus `concatenation-unfinished`, `creation-with-upload`, `expiration` and `checksum` extensions, and S3 server-side encryption options (use the bucket's default encryption). `auth.uid()` is not provided by `pg_storage`; use `current_setting('request.jwt.claim.sub', true)` in policies. End-to-end tests: `contrib/pg_restapi/test_storage_http.sh <port> <node_modules> file|database|s3` (supabase-js, raw tus requests, and `tus-js-client` when it is on the `NODE_PATH`), `contrib/pg_restapi/test_storage_s3.sh <port> <node_modules> <venv> <s3-port>` (the same suite and S3-specific checks against a local `moto_server`, `pip install "moto[server]"`, which verifies every request's signature); fuzzers in `contrib/pg_restapi/fuzz/`.
 
 **Use case:** User uploads (avatars, attachments, exports) for an app built on supabase-js, with access rules written as ordinary Postgres policies next to the rest of the data.
 
@@ -1515,6 +1539,9 @@ AlohaDB builds from source with Meson + Ninja (the toolchain PostgreSQL 18 uses)
 
 ```sql
 # build deps: meson, ninja, bison, flex, readline, zlib, openssl, icu
+# optional, for Storage image transformations: libjpeg-turbo, libpng, libwebp
+#   (Debian/Ubuntu: libjpeg-turbo8-dev or libjpeg-dev, libpng-dev, libwebp-dev;
+#    Fedora/RHEL: libjpeg-turbo-devel, libpng-devel, libwebp-devel)
 git clone https://github.com/Vern-AllWorks-LLC/alohadb.git
 cd alohadb/alohadb-20.0
 meson setup builddir --prefix=/opt/alohadb -Drpath=true -Dplpython=enabled   # plpython needs python3-devel
@@ -1529,6 +1556,7 @@ sudo ninja -C builddir install
 
 ```sql
 brew install meson ninja icu4c openssl readline
+brew install jpeg-turbo libpng webp     # optional: Storage image transformations
 git clone https://github.com/Vern-AllWorks-LLC/alohadb.git
 cd alohadb/alohadb-20.0
 meson setup builddir --prefix=/opt/alohadb -Drpath=true
@@ -1536,7 +1564,7 @@ ninja -C builddir
 ninja -C builddir install
 ```
 
-**Tip:** Export `PKG_CONFIG_PATH` for keg-only Homebrew formulae (icu4c, openssl) so Meson can locate them.
+**Tip:** Export `PKG_CONFIG_PATH` for keg-only Homebrew formulae (icu4c, openssl, jpeg-turbo) so Meson can locate them.
 
 ### Windows
 
@@ -1549,7 +1577,7 @@ ninja -C builddir
 ninja -C builddir install
 ```
 
-**Tip:** Run from an "x64 Native Tools Command Prompt for VS 2022". Extensions needing ONNX/Arrow/CUDA may be excluded from Windows builds.
+**Tip:** Run from an "x64 Native Tools Command Prompt for VS 2022". Extensions needing ONNX/Arrow/CUDA may be excluded from Windows builds. With MSYS2/MinGW-w64, install `mingw-w64-x86_64-libjpeg-turbo`, `mingw-w64-x86_64-libpng` and `mingw-w64-x86_64-libwebp` for Storage image transformations.
 
 ### Automated builds (GitHub Actions)
 
