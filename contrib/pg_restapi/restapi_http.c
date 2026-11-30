@@ -97,6 +97,8 @@ http_status_reason(int status)
 			return "Partial Content";
 		case 304:
 			return "Not Modified";
+		case 300:
+			return "Multiple Choices";
 		case 400:
 			return "Bad Request";
 		case 401:
@@ -107,6 +109,8 @@ http_status_reason(int status)
 			return "Not Found";
 		case 405:
 			return "Method Not Allowed";
+		case 406:
+			return "Not Acceptable";
 		case 409:
 			return "Conflict";
 		case 411:
@@ -457,6 +461,8 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 	}
 	req->headers = pnstrdup(line_end + 2, headers_end - (line_end + 2));
 	req->headers_len = headers_end - (line_end + 2);
+	req->hdr_start = line_end + 2;
+	req->hdr_end = headers_end;
 
 	/* Framing (same rules as restapi_request_complete) */
 	{
@@ -567,6 +573,43 @@ http_header_value(RestApiRequest *req, const char *name)
 	return NULL;
 }
 
+/*
+ * restapi_req_header
+ *		Value of request header "name" (case-insensitive), palloc'd; repeated
+ *		headers are joined with ", ".  NULL if absent.  Only valid while the
+ *		connection's read buffer is (during request processing).
+ */
+char *
+restapi_req_header(RestApiRequest *req, const char *name)
+{
+	const char *pos = req->hdr_start;
+	const char *hname;
+	const char *val;
+	int			name_len;
+	int			vlen;
+	StringInfoData buf;
+	bool		found = false;
+
+	if (pos == NULL || req->hdr_end == NULL)
+		return NULL;
+	initStringInfo(&buf);
+	while (next_header(&pos, req->hdr_end, &hname, &name_len, &val, &vlen))
+	{
+		if (!HDR_IS(hname, name_len, name))
+			continue;
+		if (found)
+			appendStringInfoString(&buf, ", ");
+		appendBinaryStringInfo(&buf, val, vlen);
+		found = true;
+	}
+	if (!found)
+	{
+		pfree(buf.data);
+		return NULL;
+	}
+	return buf.data;
+}
+
 /* ----------------------------------------------------------------
  * http_format_response
  *
@@ -603,8 +646,8 @@ http_format_response(RestApiResponse *resp, int *out_len)
 					 "Content-Length: %d\r\n"
 					 "Connection: close\r\n"
 					 "Access-Control-Allow-Origin: *\r\n"
-					 "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
-					 "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-PG-Role, apikey, Prefer, Range, x-client-info\r\n",
+					 "Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n"
+					 "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-PG-Role, apikey, Prefer, Range, x-client-info, Accept-Profile, Content-Profile, Range-Unit, x-supabase-api-version\r\n",
 					 resp->status_code, reason,
 					 resp->content_type ? resp->content_type : "application/json",
 					 content_length);
@@ -616,6 +659,8 @@ http_format_response(RestApiResponse *resp, int *out_len)
 						   "Access-Control-Allow-Methods: HEAD, PATCH\r\n");
 	if (resp->extra_headers)
 		appendStringInfoString(&buf, resp->extra_headers);
+	if (resp->headers)
+		appendStringInfoString(&buf, resp->headers);
 	appendStringInfoString(&buf, "\r\n");
 
 	if (body_len > 0)
@@ -906,6 +951,8 @@ copy_response(const RestApiResponse *src, MemoryContext cxt)
 
 	dst->status_code = src->status_code;
 	dst->content_type = src->content_type;	/* static string */
+	if (src->headers)
+		dst->headers = MemoryContextStrdup(cxt, src->headers);
 	if (src->body && src->body_len > 0)
 	{
 		dst->body = MemoryContextAlloc(cxt, src->body_len + 1);

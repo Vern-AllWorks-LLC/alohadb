@@ -83,6 +83,9 @@ typedef struct RestApiRequest
 	char	   *query;				/* query string after '?' (palloc'd), or NULL */
 	char	   *headers;			/* raw header block, CRLF-separated (palloc'd) */
 	int			headers_len;
+	const char *hdr_start;			/* raw header lines (into the connection's
+									 * read buffer; see restapi_req_header) */
+	const char *hdr_end;			/* final CRLF of the header block */
 } RestApiRequest;
 
 /* ----------------------------------------------------------------
@@ -97,6 +100,8 @@ typedef struct RestApiResponse
 	const char *content_type;		/* static string; NULL = application/json */
 	const char *extra_headers;		/* optional extra header lines, each ending
 									 * in CRLF, emitted verbatim; or NULL */
+	char	   *headers;			/* extra header lines, each ending in CRLF,
+									 * palloc'd; NULL if none */
 } RestApiResponse;
 
 /* ----------------------------------------------------------------
@@ -176,6 +181,7 @@ extern bool http_parse_request(const char *raw, int raw_len,
 							   RestApiRequest *req);
 extern char *http_format_response(RestApiResponse *resp, int *out_len);
 extern char *http_header_value(RestApiRequest *req, const char *name);
+extern char *restapi_req_header(RestApiRequest *req, const char *name);
 
 /* ----------------------------------------------------------------
  * Handler layer (restapi_handler.c)
