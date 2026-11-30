@@ -66,6 +66,7 @@ char	   *restapi_otlp_token = NULL;
 char	   *restapi_api_token = NULL;
 char	   *restapi_allowed_roles = NULL;
 char	   *restapi_rpc_schemas = NULL;
+int			restapi_otlp_grpc_port = 0;
 
 /* ----------------------------------------------------------------
  * _PG_init
@@ -181,6 +182,24 @@ _PG_init(void)
 							   PGC_SIGHUP,
 							   GUC_LIST_INPUT,
 							   NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pg_restapi.otlp_grpc_port",
+							"TCP port for the OTLP/gRPC trace receiver (cleartext HTTP/2); 0 disables it.",
+							"Read when the background worker starts (server restart).  Listens "
+							"on pg_restapi.listen_address and uses the same ingest function, "
+							"role and token as /v1/traces.",
+							&restapi_otlp_grpc_port,
+							0,
+							0,
+							65535,
+							/*
+							 * Like pg_restapi.port: PGC_POSTMASTER variables
+							 * cannot be defined when the library is loaded
+							 * later by CREATE EXTENSION.
+							 */
+							PGC_SIGHUP,
+							0,
+							NULL, NULL, NULL);
 
 	if (!process_shared_preload_libraries_in_progress)
 		return;
@@ -385,6 +404,17 @@ pg_restapi_status(PG_FUNCTION_ARGS)
 
 		values[0] = CStringGetTextDatum("rpc_schemas");
 		values[1] = CStringGetTextDatum(restapi_rpc_schemas ? restapi_rpc_schemas : "");
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc,
+							 values, nulls);
+	}
+
+	/* OTLP/gRPC receiver */
+	{
+		Datum		values[2];
+		bool		nulls[2] = {false, false};
+
+		values[0] = CStringGetTextDatum("otlp_grpc_port");
+		values[1] = CStringGetTextDatum(psprintf("%d", restapi_otlp_grpc_port));
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc,
 							 values, nulls);
 	}

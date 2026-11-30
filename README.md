@@ -69,19 +69,20 @@ SELECT agenttrace_ingest_span('5b8efff798038103d269b633813fc60c', '00f067aa0ba90
          now(), now() + interval '2 s', attributes => '{"gen_ai.usage.input_tokens": 812}');
 ```
 
-**Receiving traces over HTTP.** With `pg_restapi` preloaded, `POST /v1/traces` accepts OTLP/HTTP in both encodings, protobuf (`application/x-protobuf`, the OpenTelemetry SDK default) and JSON, optionally gzip-compressed, and calls the ingest function in its own transaction as `pg_restapi.default_role`. That setting is required, and it must not be a superuser role; otherwise the endpoint answers 403. In `postgresql.conf`:
+**Receiving traces over HTTP or gRPC.** With `pg_restapi` preloaded, `POST /v1/traces` accepts OTLP/HTTP in both encodings, protobuf (`application/x-protobuf`, the OpenTelemetry SDK default) and JSON, optionally gzip-compressed, and calls the ingest function in its own transaction as `pg_restapi.default_role`. That setting is required, and it must not be a superuser role; otherwise the endpoint answers 403. Set `pg_restapi.otlp_grpc_port` to also accept OTLP/gRPC (`TraceService/Export`) on that port; it goes through the same conversion, role, token and limits. In `postgresql.conf`:
 
 ```
 shared_preload_libraries = 'pg_restapi'
 pg_restapi.database = 'appdb'                  # where pg_agenttrace is installed
 pg_restapi.port = 4318                         # the usual OTLP/HTTP port
+pg_restapi.otlp_grpc_port = 4317               # optional: OTLP/gRPC (restart to change)
 pg_restapi.otlp_traces_function = 'agenttrace.agenttrace_ingest_otlp'
 pg_restapi.otlp_token = 'long-random-secret'   # requires Authorization: Bearer <token>
 pg_restapi.default_role = 'trace_writer'
 pg_restapi.max_body_size = '16MB'
 ```
 
-Then point the agent framework's OpenTelemetry exporter at it. Any OTLP/HTTP protocol works (`http/protobuf`, the default, or `http/json`); gRPC does not:
+Then point the agent framework's OpenTelemetry exporter at it. Every OTLP protocol works: `http/protobuf` (the default of most SDKs), `http/json`, and `grpc`:
 
 ```
 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://db-host:4318/v1/traces
@@ -92,12 +93,24 @@ OTEL_SERVICE_NAME=my-agent
 
 (`%20` is how the OTel spec encodes the space in that header value; most SDKs also accept a literal space.)
 
-**Python SDK.** The standard exporter works as is (tested with SDK 1.45, protobuf with and without `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip`, and the JSON exporter `opentelemetry-exporter-otlp-json-http`; both encodings store identical rows):
+For gRPC, use the `pg_restapi.otlp_grpc_port` endpoint without a path. The receiver speaks cleartext HTTP/2 (no TLS), so use an `http://` endpoint (or `OTEL_EXPORTER_OTLP_INSECURE=true`); put TLS in front with a proxy if the traffic leaves a trusted network:
+
+```
+OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://db-host:4317
+OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20long-random-secret
+OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip     # optional
+```
+
+gRPC errors use the same mapping as the HTTP status codes: `INVALID_ARGUMENT` (bad data), `UNAUTHENTICATED`, `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED` (over `pg_restapi.max_body_size`, compressed or not), `UNAVAILABLE` (retryable), `UNIMPLEMENTED` (other methods, such as metrics or logs), `INTERNAL`.
+
+**Python SDK.** The standard exporters work as is (tested with SDK 1.45: protobuf with and without `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip`, the JSON exporter `opentelemetry-exporter-otlp-json-http`, and the gRPC exporter `opentelemetry-exporter-otlp-proto-grpc` with and without gzip; all of them store identical rows). The Node.js gRPC exporter (`@opentelemetry/exporter-trace-otlp-grpc`) works too.
 
 ```
 pip install opentelemetry-sdk opentelemetry-distro opentelemetry-exporter-otlp-proto-http
 opentelemetry-instrument python my_agent.py
 # or in code: from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+# gRPC: pip install opentelemetry-exporter-otlp-proto-grpc, OTEL_EXPORTER_OTLP_PROTOCOL=grpc
 ```
 
 Responses use the request's encoding: an empty `ExportTraceServiceResponse` on success and a `google.rpc.Status` on errors (400 for malformed or invalid data, 401 bad token, 403 role problems, 413 too large, 503 retryable).
@@ -655,7 +668,7 @@ SELECT graphql_schema();
 
 ### `pg_restapi` — Auto-generated REST API
 
-Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`; Linux, macOS and Windows), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP protobuf or JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
+Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`; Linux, macOS and Windows), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP protobuf or JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). With `pg_restapi.otlp_grpc_port` set (default 0, off; changing it needs a restart), the same worker also serves OTLP/gRPC on that port, over cleartext HTTP/2 (h2c with prior knowledge, what exporters use for `http://` endpoints; no TLS, no extra libraries). It accepts only `opentelemetry.proto.collector.trace.v1.TraceService/Export`, with optional gzip compression when the server is built with zlib, the bearer token in `authorization` metadata, and the same ingest path as `/v1/traces`. HTTP/2 connections stay open between exports and share the worker's connection slots with HTTP clients (64, or 56 on Windows); each allows 16 concurrent streams. Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
 
 ```sql
 CREATE EXTENSION pg_restapi;

@@ -4,6 +4,8 @@ pg_restapi_sources = files(
   'pg_restapi.c',
   'restapi_http.c',
   'restapi_handler.c',
+  'restapi_grpc.c',
+  'restapi_hpack.c',
   'restapi_otlp.c',
   'restapi_otlp_pb.c',
   'restapi_rpc.c',

@@ -4,7 +4,9 @@ MODULE_big = pg_restapi
 OBJS = \
 	$(WIN32RES) \
 	pg_restapi.o \
+	restapi_grpc.o \
 	restapi_handler.o \
+	restapi_hpack.o \
 	restapi_http.o \
 	restapi_otlp.o \
 	restapi_otlp_pb.o \
