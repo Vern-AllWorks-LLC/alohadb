@@ -58,6 +58,7 @@ typedef struct PgrstItem
 	char	   *cast;			/* type name or NULL */
 	char	   *agg;			/* sum, avg, min, max, count or NULL */
 	char	   *agg_cast;		/* cast of the aggregate's result */
+	bool		implicit_count; /* "rel(count)": count() without the parentheses */
 	/* EMBED / SPREAD */
 	char	   *rel;
 	char	   *hint;			/* !hint (not inner/left), or NULL */

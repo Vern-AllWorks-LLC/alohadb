@@ -488,6 +488,9 @@ result_int(int row, int col, int64 dflt)
  * the plans do not depend on the request's search_path.
  */
 #define MAX_CACHED_PLANS 8
+#define COLUMN_EXISTS_SQL \
+	"SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = $1::pg_catalog.oid " \
+	"AND attname = $2 AND attnum > 0 AND NOT attisdropped"
 static struct
 {
 	const char *sql;
@@ -948,6 +951,34 @@ resolve_link(Ctx *c, QNode *parent, QNode *child)
 	return true;
 }
 
+/*
+ * "rel(count)" (a bare "count" in an embed whose relation has no such
+ * column) counts the embedded rows, as count() does; it is allowed without
+ * pg_restapi.rest_aggregates, like in PostgREST.
+ */
+static void
+mark_implicit_counts(QNode *n)
+{
+	for (int i = 0; i < n->nitems; i++)
+	{
+		PgrstItem  *it = &n->items[i];
+		const char *args[2];
+
+		if (it->kind != PGRST_ITEM_COLUMN || strcmp(it->field.name, "count") != 0 ||
+			it->field.njson > 0 || it->cast || it->agg)
+			continue;
+		args[0] = psprintf("%u", n->relid);
+		args[1] = "count";
+		if (catalog_query(COLUMN_EXISTS_SQL, 2, args) != SPI_OK_SELECT)
+			elog(ERROR, "column lookup failed");
+		if (SPI_processed > 0)
+			continue;
+		it->kind = PGRST_ITEM_COUNT;
+		it->agg = "count";
+		it->implicit_count = true;
+	}
+}
+
 /* build the QNode tree for a select list, resolving relationships */
 static bool
 build_tree(Ctx *c, QNode *n)
@@ -979,6 +1010,7 @@ build_tree(Ctx *c, QNode *n)
 		n->children[k++] = ch;
 		if (!resolve_link(c, n, ch))
 			return false;
+		mark_implicit_counts(ch);
 		if (!build_tree(c, ch))
 			return false;
 	}
@@ -1441,6 +1473,7 @@ build_node_select(Ctx *c, QNode *n, const char *alias, SelParts *sp)
 	int			k = 0;
 	int			pos = 0;
 	bool		has_star_or_embed = false;
+	bool		explicit_agg = false;
 
 	initStringInfo(&sp->sel);
 	initStringInfo(&sp->lat);
@@ -1462,6 +1495,8 @@ build_node_select(Ctx *c, QNode *n, const char *alias, SelParts *sp)
 				break;
 			case PGRST_ITEM_COUNT:
 				sp->has_agg = true;
+				if (!it->implicit_count)
+					explicit_agg = true;
 				sel_sep(&sp->sel);
 				appendStringInfoString(&sp->sel, "pg_catalog.count(*)");
 				if (it->agg_cast)
@@ -1473,7 +1508,7 @@ build_node_select(Ctx *c, QNode *n, const char *alias, SelParts *sp)
 				sel_sep(&sp->sel);
 				if (it->agg)
 				{
-					sp->has_agg = true;
+					sp->has_agg = explicit_agg = true;
 					appendStringInfo(&sp->sel, "pg_catalog.%s(", it->agg);
 				}
 				else
@@ -1560,7 +1595,7 @@ build_node_select(Ctx *c, QNode *n, const char *alias, SelParts *sp)
 	}
 	if (sp->has_agg)
 	{
-		if (!restapi_rest_aggregates)
+		if (explicit_agg && !restapi_rest_aggregates)
 			return fail(c, 400, "PGRST123", "Use of aggregate functions is not allowed", NULL, NULL);
 		if (has_star_or_embed)
 			return fail(c, 400, "PGRST100",

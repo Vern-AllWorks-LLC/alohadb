@@ -114,6 +114,8 @@ check "view to view" 200 "$(req "$BASE/notes_v?select=body,city_view(city_name)&
 check "  rows" "Tokyo" "$(js 'd[0]["city_view"]["city_name"]')"
 check "Accept-Profile api" 200 "$(req -H 'Accept-Profile: api' "$BASE/items?select=id")"
 check "Content-Profile response header" "api" "$(hdr Content-Profile)"
+check "embedded count: rel(count)" 200 "$(req "$BASE/countries?select=name,cities(count)&order=id")"
+check "  rows" "[[{'count': 2}], [{'count': 2}], [{'count': 1}], [{'count': 0}]]" "$(js '[r["cities"] for r in d]')"
 check "aggregate GROUP BY" 200 "$(req "$BASE/cities?select=country_id,count(),population.max()&country_id=not.is.null&order=country_id")"
 check "aggregate rows" "[{'country_id': 1, 'count': 2, 'max': 2100000}, {'country_id': 2, 'count': 2, 'max': 14000000}, {'country_id': 3, 'count': 1, 'max': 12300000}]" "$(js 'd')"
 

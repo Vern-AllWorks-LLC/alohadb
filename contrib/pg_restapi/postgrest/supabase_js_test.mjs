@@ -250,6 +250,11 @@ await test('aggregates count() / sum() / avg()', async () => {
   assert.ok(Math.abs(Number(a[0].avg) - 8.1) < 0.01);
 });
 
+await test('embedded count: cities(count)', async () => {
+  const d = ok(await anon.from('countries').select('name, cities(count)').eq('id', 1));
+  assert.deepEqual(d, [{ name: 'France', cities: [{ count: 2 }] }]);
+});
+
 // ---------------------------------------------------------------- schemas
 await test('schema() / Accept-Profile', async () => {
   const d = ok(await anon.schema('api').from('items').select('label').order('id'));
