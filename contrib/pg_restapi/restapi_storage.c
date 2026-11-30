@@ -86,6 +86,20 @@
 #include "restapi_multipart.h"
 #include "restapi_s3.h"
 
+/*
+ * Hard link (object versions and finished uploads are immutable, so a link
+ * is a copy).  Callers fall back to copying the bytes when this fails.
+ */
+static int
+storage_hard_link(const char *from, const char *to)
+{
+#ifdef WIN32
+	return CreateHardLinkA(to, from, NULL) ? 0 : -1;
+#else
+	return link(from, to);
+#endif
+}
+
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
 #endif
@@ -1246,7 +1260,7 @@ blob_copy(StorageReq *sr, const char *id, const char *version,
 		make_dirs(dir);
 		remember(sr, &sr->unlink_abort, new_id, new_version);
 		/* versions are immutable, so a hard link is a copy */
-		if (link(src, dst) == 0)
+		if (storage_hard_link(src, dst) == 0)
 		{
 			fsync_fname(dir, true);
 			blob_close(&h);
@@ -1974,7 +1988,7 @@ file_assemble(StorageReq *sr, const char *id, const char *version, BlobSrc *src)
 		struct stat st;
 
 		/* uploads are never written again once complete: link it */
-		if (stat(up, &st) == 0 && st.st_size == t0->length && link(up, final) == 0)
+		if (stat(up, &st) == 0 && st.st_size == t0->length && storage_hard_link(up, final) == 0)
 		{
 			fsync_fname(dir, true);
 			fd = OpenTransientFile(final, O_RDONLY | O_NOFOLLOW | PG_BINARY);
