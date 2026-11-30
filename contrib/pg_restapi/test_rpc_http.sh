@@ -16,7 +16,8 @@
 set -u
 HTTP=$1 DB=${DB:-postgres}
 export PGOPTIONS='-c client_min_messages=warning'
-BASE=http://127.0.0.1:$HTTP
+# RESTAPI_URL overrides the origin (https: also set CURL_CA_BUNDLE)
+BASE=${RESTAPI_URL:-http://127.0.0.1:$HTTP}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail=0

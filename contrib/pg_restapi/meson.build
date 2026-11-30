@@ -16,6 +16,7 @@ pg_restapi_sources = files(
   'restapi_storage.c',
   'restapi_multipart.c',
   'restapi_auth.c',
+  'restapi_tls.c',
 )
 # Realtime (Supabase-compatible WebSocket endpoint)
 pg_restapi_sources += files(
@@ -36,6 +37,10 @@ endif
 pg_restapi_deps = []
 if zlib.found()
   pg_restapi_deps += zlib
+endif
+# OpenSSL for native TLS (restapi_tls.c); without it pg_restapi.ssl stays off
+if ssl.found()
+  pg_restapi_deps += ssl
 endif
 
 pg_restapi = shared_module('pg_restapi',

@@ -4,6 +4,7 @@
 const { createClient } = require('@supabase/supabase-js');
 const crypto = require('crypto');
 const http = require('http');
+const https = require('https');
 
 const URL_ = process.env.SB_URL;
 const A = process.env.USER_A;
@@ -25,7 +26,7 @@ async function blobBytes(blob) { return Buffer.from(await blob.arrayBuffer()); }
 function raw(method, path, headers = {}, body = null) {
   return new Promise((resolve, reject) => {
     const u = new URL(URL_);
-    const req = http.request({ host: u.hostname, port: u.port, method, path, headers }, (res) => {
+    const req = (u.protocol === 'https:' ? https : http).request({ host: u.hostname, port: u.port, method, path, headers }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));

@@ -15,10 +15,14 @@
 # (= pg_restapi.database).  Uses curl, python3 and psql.  The client tests
 # run when NODE_PATH points at a node_modules with @supabase/supabase-js,
 # and when PYTHON names a python with the supabase package.
+# RESTAPI_URL overrides the server origin (default http://127.0.0.1:<http-port>),
+# e.g. https://127.0.0.1:<port> with CURL_CA_BUNDLE, NODE_EXTRA_CA_CERTS and
+# SSL_CERT_FILE naming the CA (see test_tls_http.sh).
 set -u
 HTTP=$1 DB=${DB:-postgres}
 export PGOPTIONS='-c client_min_messages=warning'
-BASE=http://127.0.0.1:$HTTP/rest/v1
+ORIGIN=${RESTAPI_URL:-http://127.0.0.1:$HTTP}
+BASE=$ORIGIN/rest/v1
 DIR=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -263,13 +267,13 @@ echo "curl: $pass passed$([ $fail = 0 ] || echo ', some FAILED')"
 # ---------------------------------------------------------------- clients
 if [ -n "${NODE_PATH:-}" ] && [ -d "$NODE_PATH/@supabase/supabase-js" ]; then
   setup
-  node "$DIR/postgrest/supabase_js_test.mjs" "http://127.0.0.1:$HTTP" "$ANON" "$ALICE" "$BOB" "$SERVICE" || fail=1
+  node "$DIR/postgrest/supabase_js_test.mjs" "$ORIGIN" "$ANON" "$ALICE" "$BOB" "$SERVICE" || fail=1
 else
   echo "skip - supabase-js (set NODE_PATH to a node_modules with @supabase/supabase-js)"
 fi
 if [ -n "${PYTHON:-}" ] && "$PYTHON" -c 'import supabase' 2>/dev/null; then
   setup
-  "$PYTHON" "$DIR/postgrest/supabase_py_test.py" "http://127.0.0.1:$HTTP" "$ANON" "$ALICE" "$SERVICE" || fail=1
+  "$PYTHON" "$DIR/postgrest/supabase_py_test.py" "$ORIGIN" "$ANON" "$ALICE" "$SERVICE" || fail=1
 else
   echo "skip - supabase-py (set PYTHON to a python with the supabase package)"
 fi

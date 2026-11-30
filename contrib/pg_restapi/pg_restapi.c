@@ -237,7 +237,7 @@ _PG_init(void)
 							NULL, NULL, NULL);
 
 	DefineCustomIntVariable("pg_restapi.otlp_grpc_port",
-							"TCP port for the OTLP/gRPC trace receiver (cleartext HTTP/2); 0 disables it.",
+							"TCP port for the OTLP/gRPC trace receiver (HTTP/2, over TLS when pg_restapi.ssl is on); 0 disables it.",
 							"Read when the background worker starts (server restart).  Listens "
 							"on pg_restapi.listen_address and uses the same ingest function, "
 							"role and token as /v1/traces.",
@@ -296,6 +296,8 @@ _PG_init(void)
 							0,
 							NULL, NULL, NULL);
 	restapi_realtime_define_gucs();
+	/* TLS (pg_restapi.ssl*, restapi_tls.c) */
+	restapi_tls_define_gucs();
 
 	if (!process_shared_preload_libraries_in_progress)
 		return;

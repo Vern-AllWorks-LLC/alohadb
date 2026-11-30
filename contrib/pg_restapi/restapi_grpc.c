@@ -2,7 +2,8 @@
  *
  * restapi_grpc.c
  *	  OTLP/gRPC trace receiver for the pg_restapi extension: a minimal
- *	  HTTP/2 server (RFC 9113, cleartext with prior knowledge, "h2c") that
+ *	  HTTP/2 server (RFC 9113: cleartext with prior knowledge, "h2c", or
+ *	  over TLS with ALPN "h2" when pg_restapi.ssl is on, restapi_tls.c) that
  *	  serves one unary method,
  *
  *		/opentelemetry.proto.collector.trace.v1.TraceService/Export
@@ -19,7 +20,7 @@
  *	  padding and priority fields, DATA with padding, flow control in both
  *	  directions, several concurrent streams.  HPACK decoding is in
  *	  restapi_hpack.c; responses are encoded with literals (no indexing,
- *	  no Huffman).  No TLS, no server push.
+ *	  no Huffman).  No server push.
  *
  *	  gRPC: 5-byte length-prefixed messages, gzip-compressed messages
  *	  ("grpc-encoding: gzip") when built with zlib, "authorization: Bearer"
@@ -1286,7 +1287,7 @@ h2_process_input(RestApiH2 *h2)
 		if (memcmp(h2->in, H2_PREFACE, n) != 0)
 		{
 			elog(LOG, "pg_restapi: client on the OTLP/gRPC port did not send the HTTP/2 preface "
-				 "(the gRPC receiver speaks cleartext HTTP/2, no TLS)");
+				 "(the gRPC receiver speaks HTTP/2 with prior knowledge, TLS if pg_restapi.ssl is on)");
 			conn_error(h2, H2_PROTOCOL_ERROR, "expected the HTTP/2 connection preface");
 		}
 		else if (h2->in_len >= H2_PREFACE_LEN)
@@ -1454,8 +1455,8 @@ restapi_h2_write(RestApiConn *conn)
 
 	while (h2->out_pos < h2->out.len)
 	{
-		ssize_t		n = send(conn->fd, h2->out.data + h2->out_pos,
-							 h2->out.len - h2->out_pos, 0);
+		ssize_t		n = restapi_conn_send(conn, h2->out.data + h2->out_pos,
+										  h2->out.len - h2->out_pos);
 
 		if (n > 0)
 			h2->out_pos += n;
@@ -1506,7 +1507,7 @@ restapi_h2_read(RestApiConn *conn)
 	if (h2->state == H2_STATE_CLOSING)
 		return restapi_h2_write(conn);
 
-	n = recv(conn->fd, h2->in + h2->in_len, H2_READ_BUF - h2->in_len, 0);
+	n = restapi_conn_recv(conn, h2->in + h2->in_len, H2_READ_BUF - h2->in_len);
 	if (n == 0)
 		return false;			/* peer closed */
 	if (n < 0)

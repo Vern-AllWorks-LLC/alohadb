@@ -9,8 +9,12 @@
  *	  responses.
  *
  *	  When pg_restapi.otlp_grpc_port is set, a second listen socket accepts
- *	  OTLP/gRPC (cleartext HTTP/2) connections; those are handled by
+ *	  OTLP/gRPC (HTTP/2) connections; those are handled by
  *	  restapi_grpc.c (RestApiConn.h2 != NULL) inside the same event loop.
+ *
+ *	  With pg_restapi.ssl = on both ports speak TLS (restapi_tls.c): the
+ *	  handshake is driven by this loop and all socket I/O goes through
+ *	  restapi_conn_recv()/restapi_conn_send().
  *
  *	  Connection: close is used for simplicity (no keep-alive).  Request
  *	  bodies are framed by Content-Length or Transfer-Encoding: chunked
@@ -700,6 +704,7 @@ restapi_conn_init(RestApiConn *conn, pgsocket fd)
 	conn->body_limit = RESTAPI_MAX_BODY_BYTES();
 	conn->h2 = NULL;
 	conn->ws = NULL;
+	conn->tls = NULL;
 }
 
 static void
@@ -719,6 +724,9 @@ restapi_conn_close(RestApiConn *conn)
 		restapi_ws_free(conn);
 		drain = true;
 	}
+	/* TLS: close_notify, then the socket is closed like a cleartext one */
+	if (conn->tls)
+		restapi_tls_close(conn);
 	if (conn->fd != PGINVALID_SOCKET)
 	{
 		/*
@@ -778,8 +786,8 @@ restapi_conn_read(RestApiConn *conn)
 		conn->read_cap = (int) newcap;
 	}
 
-	n = recv(conn->fd, conn->read_buf + conn->read_len,
-			 conn->read_cap - conn->read_len - 1, 0);
+	n = restapi_conn_recv(conn, conn->read_buf + conn->read_len,
+						  conn->read_cap - conn->read_len - 1);
 
 	if (n > 0)
 	{
@@ -817,7 +825,7 @@ restapi_conn_write(RestApiConn *conn)
 		return false;
 	}
 
-	n = send(conn->fd, conn->write_buf + conn->write_pos, remaining, 0);
+	n = restapi_conn_send(conn, conn->write_buf + conn->write_pos, remaining);
 
 	if (n > 0)
 	{
@@ -917,8 +925,7 @@ restapi_request_complete(RestApiConn *conn)
 			 * Tiny write on an idle socket; if it fails the client just
 			 * falls back to its own expect timeout.
 			 */
-			if (send(conn->fd, cont, sizeof(cont) - 1, 0) < 0)
-				elog(DEBUG1, "pg_restapi: could not send 100 Continue: %m");
+			restapi_conn_send_small(conn, cont, sizeof(cont) - 1);
 		}
 	}
 
@@ -1042,6 +1049,16 @@ request_targets_otlp(const char *buf, int len)
 		(buf + len - sp == plen || sp[plen] == ' ' || sp[plen] == '?');
 }
 
+/* http_parse_request on the connection's buffer, noting the transport */
+static bool
+conn_parse_request(RestApiConn *conn, RestApiRequest *req)
+{
+	if (!http_parse_request(conn->read_buf, conn->read_len, req))
+		return false;
+	req->tls = (conn->tls != NULL);
+	return true;
+}
+
 /*
  * Process a complete request on a connection: parse it, dispatch it,
  * format the response.
@@ -1112,7 +1129,7 @@ restapi_process_conn(RestApiConn *conn)
 		else
 			resp = restapi_error_response(conn->error_status, msg);
 	}
-	else if (!http_parse_request(conn->read_buf, conn->read_len, &req))
+	else if (!conn_parse_request(conn, &req))
 	{
 		conn->error_status = 400;
 		resp = restapi_error_response(400, "malformed HTTP request");
@@ -1321,8 +1338,83 @@ restapi_accept(pgsocket listen_fd, RestApiConn *conns, int nconns, bool http2)
 			if (http2)
 				restapi_h2_init(&conns[slot]);
 			MemoryContextSwitchTo(old);
+			/* TLS handshake first, if pg_restapi.ssl (restapi_tls.c) */
+			if (!restapi_tls_attach(&conns[slot]))
+				restapi_conn_close(&conns[slot]);
 		}
 	}
+}
+
+/*
+ * Socket events the protocol layer of an open connection waits for
+ * (WL_SOCKET_READABLE / WL_SOCKET_WRITEABLE); 0 means close it, -1 means
+ * nothing to wait for.
+ */
+static int64
+restapi_conn_wanted(RestApiConn *conn)
+{
+	if (conn->h2)
+		return restapi_h2_wait_events(conn);	/* reads and writes interleave */
+	if (conn->ws)
+		return restapi_ws_wait_events(conn);	/* readable, writable while
+												 * output is queued */
+	if (conn->state == RESTAPI_CONN_READING)
+		return WL_SOCKET_READABLE;
+	if (conn->state == RESTAPI_CONN_WRITING)
+		return WL_SOCKET_WRITEABLE;
+	return -1;
+}
+
+/* Handle socket events (protocol view: readable / writeable) of a connection. */
+static void
+restapi_conn_dispatch(RestApiConn *conn, uint32 events)
+{
+	if (conn->h2)
+	{
+		bool		ok = true;
+
+		if (events & WL_SOCKET_READABLE)
+			ok = restapi_h2_read(conn);
+		if (ok && (events & WL_SOCKET_WRITEABLE))
+			ok = restapi_h2_write(conn);
+		if (!ok)
+			restapi_conn_close(conn);
+		return;
+	}
+
+	if (conn->ws)
+	{
+		bool		ok = true;
+
+		if (events & WL_SOCKET_READABLE)
+			ok = restapi_ws_read(conn);
+		if (ok && (events & WL_SOCKET_WRITEABLE))
+			ok = restapi_ws_write(conn);
+		if (!ok)
+			restapi_conn_close(conn);
+		return;
+	}
+
+	/* readable also covers EOF and errors: recv() reports those */
+	if ((events & WL_SOCKET_READABLE) &&
+		conn->state == RESTAPI_CONN_READING)
+	{
+		if (!restapi_conn_read(conn))
+		{
+			restapi_conn_close(conn);
+			return;
+		}
+
+		if (restapi_request_complete(conn))
+			restapi_process_conn(conn);
+	}
+
+	if ((events & WL_SOCKET_WRITEABLE) &&
+		conn->state == RESTAPI_CONN_WRITING)
+		(void) restapi_conn_write(conn);
+
+	if (conn->state == RESTAPI_CONN_DONE)
+		restapi_conn_close(conn);
 }
 
 /* ----------------------------------------------------------------
@@ -1389,8 +1481,12 @@ pg_restapi_worker_main(Datum main_arg)
 		conns[i].ws = NULL;
 	}
 
+	/* TLS certificate and key (FATAL if pg_restapi.ssl is on and they fail) */
+	restapi_tls_configure(true);
+
 	listen_fd = restapi_listen_socket(restapi_port, true);
-	elog(LOG, "pg_restapi: HTTP server listening on %s:%d",
+	elog(LOG, "pg_restapi: %s server listening on %s:%d",
+		 restapi_tls_active() ? "HTTPS" : "HTTP",
 		 restapi_listen_address ? restapi_listen_address : "*", restapi_port);
 
 	/*
@@ -1401,15 +1497,18 @@ pg_restapi_worker_main(Datum main_arg)
 	{
 		grpc_fd = restapi_listen_socket(restapi_otlp_grpc_port, false);
 		if (grpc_fd != PGINVALID_SOCKET)
-			elog(LOG, "pg_restapi: OTLP/gRPC receiver listening on %s:%d (cleartext HTTP/2)",
+			elog(LOG, "pg_restapi: OTLP/gRPC receiver listening on %s:%d (%s)",
 				 restapi_listen_address ? restapi_listen_address : "*",
-				 restapi_otlp_grpc_port);
+				 restapi_otlp_grpc_port,
+				 restapi_tls_active() ? "HTTP/2 over TLS" : "cleartext HTTP/2");
 	}
 
 	/*
-	 * Main event loop.
+	 * Main event loop.  "round" numbers its iterations: a TLS connection
+	 * serviced for a socket event is not serviced again in the same round
+	 * for input buffered inside OpenSSL.
 	 */
-	for (;;)
+	for (uint64 round = 1;; round++)
 	{
 		WaitEventSet *wes;
 		int			nevents;
@@ -1424,6 +1523,8 @@ pg_restapi_worker_main(Datum main_arg)
 		{
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
+			/* certificates are re-read; open connections keep theirs */
+			restapi_tls_configure(false);
 			elog(LOG, "pg_restapi: configuration reloaded, "
 				 "port = %d, schema = \"%s\"",
 				 restapi_port,
@@ -1449,36 +1550,23 @@ pg_restapi_worker_main(Datum main_arg)
 			AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, grpc_fd, NULL, NULL);
 		for (i = 0; i < nconns; i++)
 		{
+			int64		wanted;
 			uint32		ev;
 
 			if (conns[i].fd == PGINVALID_SOCKET)
 				continue;
-			if (conns[i].h2)
-			{
-				/* HTTP/2: reads and writes interleave */
-				ev = restapi_h2_wait_events(&conns[i]);
-				if (ev == 0)
-				{
-					restapi_conn_close(&conns[i]);
-					continue;
-				}
-			}
-			else if (conns[i].ws)
-			{
-				/* WebSocket: readable, and writable while output is queued */
-				ev = restapi_ws_wait_events(&conns[i]);
-				if (ev == 0)
-				{
-					restapi_conn_close(&conns[i]);
-					continue;
-				}
-			}
-			else if (conns[i].state == RESTAPI_CONN_READING)
-				ev = WL_SOCKET_READABLE;
-			else if (conns[i].state == RESTAPI_CONN_WRITING)
-				ev = WL_SOCKET_WRITEABLE;
-			else
+			wanted = restapi_conn_wanted(&conns[i]);
+			if (wanted < 0)
 				continue;
+			ev = (uint32) wanted;
+			/* TLS: handshake, and the other direction OpenSSL may need */
+			if (ev != 0 && conns[i].tls)
+				ev = restapi_tls_wait_events(&conns[i], ev, &timeout);
+			if (ev == 0)
+			{
+				restapi_conn_close(&conns[i]);
+				continue;
+			}
 			AddWaitEventToSet(wes, ev, conns[i].fd, NULL, &conns[i]);
 		}
 
@@ -1494,6 +1582,7 @@ pg_restapi_worker_main(Datum main_arg)
 		{
 			WaitEvent  *we = &events[i];
 			RestApiConn *conn = (RestApiConn *) we->user_data;
+			uint32		ev;
 
 			if (we->events & WL_LATCH_SET)
 			{
@@ -1511,52 +1600,34 @@ pg_restapi_worker_main(Datum main_arg)
 			if (conn == NULL || conn->fd == PGINVALID_SOCKET)
 				continue;
 
-			if (conn->h2)
+			ev = we->events;
+			if (conn->tls)
 			{
-				bool		ok = true;
-
-				if (we->events & WL_SOCKET_READABLE)
-					ok = restapi_h2_read(conn);
-				if (ok && (we->events & WL_SOCKET_WRITEABLE))
-					ok = restapi_h2_write(conn);
-				if (!ok)
-					restapi_conn_close(conn);
-				continue;
-			}
-
-			if (conn->ws)
-			{
-				bool		ok = true;
-
-				if (we->events & WL_SOCKET_READABLE)
-					ok = restapi_ws_read(conn);
-				if (ok && (we->events & WL_SOCKET_WRITEABLE))
-					ok = restapi_ws_write(conn);
-				if (!ok)
-					restapi_conn_close(conn);
-				continue;
-			}
-
-			/* readable also covers EOF and errors: recv() reports those */
-			if ((we->events & WL_SOCKET_READABLE) &&
-				conn->state == RESTAPI_CONN_READING)
-			{
-				if (!restapi_conn_read(conn))
+				ev = restapi_tls_events(conn, ev, round);
+				if (ev == RESTAPI_TLS_CLOSE)
 				{
 					restapi_conn_close(conn);
 					continue;
 				}
-
-				if (restapi_request_complete(conn))
-					restapi_process_conn(conn);
 			}
+			if (ev != 0)
+				restapi_conn_dispatch(conn, ev);
+		}
 
-			if ((we->events & WL_SOCKET_WRITEABLE) &&
-				conn->state == RESTAPI_CONN_WRITING)
-				(void) restapi_conn_write(conn);
+		/*
+		 * TLS: input already decrypted inside OpenSSL does not make the
+		 * socket readable; hand it to connections still waiting to read.
+		 */
+		for (i = 0; i < nconns; i++)
+		{
+			RestApiConn *conn = &conns[i];
 
-			if (conn->state == RESTAPI_CONN_DONE)
-				restapi_conn_close(conn);
+			if (conn->fd == PGINVALID_SOCKET || conn->tls == NULL ||
+				!restapi_tls_pending(conn, round))
+				continue;
+			if (restapi_conn_wanted(conn) > 0 &&
+				(restapi_conn_wanted(conn) & WL_SOCKET_READABLE))
+				restapi_conn_dispatch(conn, WL_SOCKET_READABLE);
 		}
 
 		/*

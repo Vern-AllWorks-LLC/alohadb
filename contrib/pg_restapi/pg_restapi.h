@@ -88,6 +88,7 @@ typedef struct RestApiRequest
 	const char *hdr_start;			/* raw header lines (into the connection's
 									 * read buffer; see restapi_req_header) */
 	const char *hdr_end;			/* final CRLF of the header block */
+	bool		tls;				/* received over TLS (https://) */
 } RestApiRequest;
 
 /* ----------------------------------------------------------------
@@ -129,6 +130,7 @@ typedef struct RestApiConn
 									 * once the headers are in) */
 	struct RestApiH2 *h2;			/* HTTP/2 (gRPC) state, NULL for HTTP/1.1 */
 	struct RestApiWs *ws;			/* WebSocket (Realtime) state, or NULL */
+	struct RestApiTls *tls;			/* TLS state (restapi_tls.c), or NULL */
 } RestApiConn;
 
 /* ----------------------------------------------------------------
@@ -315,5 +317,29 @@ extern bool restapi_ws_write(RestApiConn *conn);
 extern void restapi_ws_free(RestApiConn *conn);
 extern void restapi_realtime_define_gucs(void);
 extern long restapi_realtime_tick(void);	/* returns ms until the next tick */
+
+/* ----------------------------------------------------------------
+ * TLS (restapi_tls.c) and the socket I/O of all connections
+ * ---------------------------------------------------------------- */
+
+typedef struct RestApiTls RestApiTls;
+
+#define RESTAPI_TLS_CLOSE	0x80000000U	/* restapi_tls_events: close it */
+
+extern bool restapi_ssl;			/* pg_restapi.ssl */
+
+extern void restapi_tls_define_gucs(void);
+extern void restapi_tls_configure(bool worker_start);
+extern bool restapi_tls_active(void);
+extern bool restapi_tls_attach(RestApiConn *conn);
+extern void restapi_tls_close(RestApiConn *conn);
+extern uint32 restapi_tls_wait_events(RestApiConn *conn, uint32 wanted, long *timeout_ms);
+extern uint32 restapi_tls_events(RestApiConn *conn, uint32 events, uint64 round);
+extern bool restapi_tls_pending(RestApiConn *conn, uint64 round);
+
+/* recv()/send() of a client connection, through TLS when it has it */
+extern ssize_t restapi_conn_recv(RestApiConn *conn, void *buf, size_t len);
+extern ssize_t restapi_conn_send(RestApiConn *conn, const void *buf, size_t len);
+extern void restapi_conn_send_small(RestApiConn *conn, const char *data, int len);
 
 #endif							/* ALOHADB_RESTAPI_H */

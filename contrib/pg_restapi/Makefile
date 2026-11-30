@@ -17,7 +17,8 @@ OBJS = \
 	restapi_multipart.o \
 	restapi_postgrest.o \
 	restapi_pgrst_parse.o \
-	restapi_auth.o
+	restapi_auth.o \
+	restapi_tls.o
 # Realtime (Supabase-compatible WebSocket endpoint)
 OBJS += \
 	restapi_ws.o \
@@ -46,4 +47,10 @@ endif
 # zlib (optional) lets the OTLP receiver accept gzip-compressed bodies
 ifeq ($(with_zlib),yes)
 SHLIB_LINK += -lz
+endif
+
+# OpenSSL (always in AlohaDB builds) for native TLS (restapi_tls.c);
+# without it pg_restapi.ssl cannot be turned on
+ifeq ($(with_ssl),openssl)
+SHLIB_LINK += -lssl -lcrypto
 endif

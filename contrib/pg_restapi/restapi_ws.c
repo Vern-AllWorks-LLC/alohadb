@@ -448,7 +448,7 @@ restapi_ws_read(RestApiConn *conn)
 		char		sink[8192];
 
 		/* discard until EOF (or the linger time ends) */
-		n = recv(conn->fd, sink, sizeof(sink), 0);
+		n = restapi_conn_recv(conn, sink, sizeof(sink));
 		if (n == 0)
 			return false;
 		if (n < 0)
@@ -469,7 +469,7 @@ restapi_ws_read(RestApiConn *conn)
 		ws->in = repalloc(ws->in, ncap);
 		ws->in_cap = ncap;
 	}
-	n = recv(conn->fd, (char *) ws->in + ws->in_len, ws->in_cap - ws->in_len, 0);
+	n = restapi_conn_recv(conn, (char *) ws->in + ws->in_len, ws->in_cap - ws->in_len);
 	if (n == 0)
 		return false;
 	if (n < 0)
@@ -490,7 +490,7 @@ restapi_ws_write(RestApiConn *conn)
 		return false;
 	if (ws->out_pos >= ws->out_len)
 		return !ws->closing;
-	n = send(conn->fd, ws->out + ws->out_pos, ws->out_len - ws->out_pos, 0);
+	n = restapi_conn_send(conn, ws->out + ws->out_pos, ws->out_len - ws->out_pos);
 	if (n < 0)
 		return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
 	ws->out_pos += n;

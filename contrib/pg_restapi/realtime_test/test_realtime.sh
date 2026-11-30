@@ -17,7 +17,8 @@
 # pg_restapi.database).  PGDATA_DIR (and PGLOG) enable the server restart
 # test (pg_ctl restart).  NODE_MODULES names a directory with
 # @supabase/supabase-js and ws installed (npm install @supabase/supabase-js ws);
-# default: ./node_modules.
+# default: ./node_modules.  RT_URL overrides the origin (default
+# http://127.0.0.1:<http-port>); for https://... set NODE_EXTRA_CA_CERTS.
 set -eu
 HTTP=$1
 DIR=$(cd "$(dirname "$0")" && pwd)

@@ -2,17 +2,25 @@
 // the official @supabase/supabase-js client (and raw WebSockets for the
 // protocol edges).  Run by test_realtime.sh, which documents the setup.
 //
-//   node realtime_e2e.js            (env: RT_HTTP, PGHOST, PGPORT, PGDATA_DIR, PGLOG)
+//   node realtime_e2e.js            (env: RT_HTTP or RT_URL, PGHOST, PGPORT, PGDATA_DIR, PGLOG)
 'use strict';
 const { createClient } = require('@supabase/supabase-js');
 const WebSocket = require('ws');
 const net = require('net');
+const tls = require('tls');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const HTTP = process.env.RT_HTTP || '18893';
-const URL = `http://127.0.0.1:${HTTP}`;
-const WSURL = `ws://127.0.0.1:${HTTP}/realtime/v1/websocket`;
+// RT_URL: https://host:port for TLS (wss://; CA from NODE_EXTRA_CA_CERTS)
+const URL = process.env.RT_URL || `http://127.0.0.1:${HTTP}`;
+const WSURL = `${URL.replace(/^http/, 'ws')}/realtime/v1/websocket`;
+const TLS = URL.startsWith('https:');
+const ORIGIN = new globalThis.URL(URL);
+// raw TCP (or TLS) connection to the server
+const connectRaw = () => TLS
+  ? tls.connect({ host: ORIGIN.hostname, port: Number(ORIGIN.port) })
+  : net.connect(Number(ORIGIN.port || HTTP), ORIGIN.hostname);
 const DATA = process.env.PGDATA_DIR;
 const LOG = process.env.PGLOG || '/dev/null';
 
@@ -373,7 +381,7 @@ function frame(op, payload, fin = true) {
 // minimal client over a TCP socket (to send invalid frames, or not read)
 function rawSocket(path = '/realtime/v1/websocket?vsn=2.0.0&apikey=' + ANON) {
   return new Promise((resolve) => {
-    const s = net.connect(Number(HTTP), '127.0.0.1');
+    const s = connectRaw();
     s.texts = []; s.pongs = 0; s.closeCode = null; s.bytes = 0;
     let buf = Buffer.alloc(0), upgraded = false;
     s.on('data', (d) => {
@@ -403,7 +411,7 @@ function rawSocket(path = '/realtime/v1/websocket?vsn=2.0.0&apikey=' + ANON) {
 }
 function httpRaw(req) {
   return new Promise((resolve) => {
-    const s = net.connect(Number(HTTP), '127.0.0.1');
+    const s = connectRaw();
     let out = '';
     s.on('data', (d) => { out += d.toString(); });
     s.on('close', () => resolve(out));

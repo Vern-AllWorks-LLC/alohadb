@@ -50,7 +50,8 @@ q "CREATE POLICY buckets_read ON storage.buckets FOR SELECT TO anon, authenticat
 USER_A=11111111-1111-4111-8111-111111111111
 USER_B=22222222-2222-4222-8222-222222222222
 tok() { q "SELECT pg_restapi_jwt_sign(jsonb_build_object('role', '$1', 'sub', '$2', 'exp', extract(epoch FROM now())::bigint + $3))"; }
-export SB_URL=http://127.0.0.1:$HTTP
+# RESTAPI_URL overrides the origin (https: also set NODE_EXTRA_CA_CERTS)
+export SB_URL=${RESTAPI_URL:-http://127.0.0.1:$HTTP}
 export SB_ANON=$(tok anon '' 3600)
 export SB_SERVICE=$(tok service_role '' 3600)
 export SB_USER_A=$(tok authenticated $USER_A 3600)

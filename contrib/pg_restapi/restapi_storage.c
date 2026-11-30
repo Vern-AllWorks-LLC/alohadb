@@ -3108,7 +3108,7 @@ tus_create(StorageReq *sr)
 		host = "localhost";
 	{
 		char	   *fwd = http_header_value(sr->req, "X-Forwarded-Proto");
-		const char *proto = (fwd && strcmp(fwd, "https") == 0) ? "https" : "http";
+		const char *proto = (sr->req->tls || (fwd && strcmp(fwd, "https") == 0)) ? "https" : "http";
 
 		return tus_resp(sr, 201, psprintf("Location: %s://%s/storage/v1/upload/resumable/%s\r\n"
 										  "Upload-Offset: 0\r\n", proto, host, id));
