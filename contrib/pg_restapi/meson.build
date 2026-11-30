@@ -9,6 +9,7 @@ pg_restapi_sources = files(
   'restapi_otlp.c',
   'restapi_otlp_pb.c',
   'restapi_rpc.c',
+  'restapi_jwt.c',
 )
 
 if host_system == 'windows'
@@ -36,6 +37,7 @@ install_data(
   'pg_restapi.control',
   'pg_restapi--1.0.sql',
   'pg_restapi--1.0--1.1.sql',
+  'pg_restapi--1.1--1.2.sql',
   kwargs: contrib_data_args,
 )
 

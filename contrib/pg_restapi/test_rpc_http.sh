@@ -135,6 +135,53 @@ q "DROP TABLE IF EXISTS public.rpc_items; CREATE TABLE public.rpc_items (id int 
 check "table API with an API key" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KA" "$BASE/api/rpc_items/1")"
 check "table API without credentials" 403 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/rpc_items/1")"
 
+# ---- JWT (Supabase-style: apikey header + Authorization: Bearer <jwt>)
+q "ALTER EXTENSION pg_restapi UPDATE" >/dev/null
+q "ALTER SYSTEM SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'" >/dev/null
+q "SELECT pg_reload_conf()" >/dev/null
+sleep 1
+q "DO \$\$BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
+   DO \$\$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
+   DROP TABLE IF EXISTS public.jwt_notes CASCADE;
+   CREATE TABLE public.jwt_notes (id serial PRIMARY KEY,
+       owner text NOT NULL DEFAULT current_setting('request.jwt.claim.sub', true), body text);
+   ALTER TABLE public.jwt_notes ENABLE ROW LEVEL SECURITY;
+   CREATE POLICY own ON public.jwt_notes USING (owner = current_setting('request.jwt.claim.sub', true));
+   GRANT SELECT, INSERT ON public.jwt_notes TO authenticated; GRANT USAGE ON SEQUENCE public.jwt_notes_id_seq TO authenticated;
+   CREATE OR REPLACE FUNCTION public.jwt_add_note(body text) RETURNS int LANGUAGE sql
+       AS 'INSERT INTO public.jwt_notes (body) VALUES (body) RETURNING id';
+   CREATE OR REPLACE FUNCTION public.jwt_my_notes() RETURNS SETOF public.jwt_notes LANGUAGE sql STABLE
+       AS 'SELECT * FROM public.jwt_notes ORDER BY id';
+   CREATE OR REPLACE FUNCTION public.jwt_whoami() RETURNS jsonb LANGUAGE sql STABLE
+       AS \$f\$SELECT jsonb_build_object('role', current_user, 'sub', current_setting('request.jwt.claim.sub', true),
+                                      'email', current_setting('request.jwt.claim.email', true),
+                                      'claims', current_setting('request.jwt.claims', true)::jsonb)\$f\$" >/dev/null
+sign() { q "SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'; SELECT pg_restapi_jwt_sign('$1')" | tail -1; }
+T1=$(sign '{"role": "authenticated", "sub": "user-1", "email": "a@x.io", "exp": 4102444800}')
+T2=$(sign '{"role": "authenticated", "sub": "user-2", "exp": 4102444800}')
+TA=$(sign '{"role": "anon", "exp": 4102444800}')
+TX=$(sign '{"role": "authenticated", "sub": "user-1", "exp": 1000}')
+TS=$(sign '{"role": "otto", "sub": "boss", "exp": 4102444800}')
+rpcj() { curl -s -o "$tmp/out" -w '%{http_code}' --max-time 30 "${@:3}" -H 'Content-Type: application/json' -X POST --data-binary "$2" "$BASE/rpc/$1"; }
+check "jwt: whoami" 200 "$(rpcj jwt_whoami '{}' -H "Authorization: Bearer $T1")"
+check "jwt: role and sub from claims" "authenticated user-1 a@x.io" "$(js "d['role']+' '+d['sub']+' '+d['email']")"
+check "jwt: add note" 200 "$(rpcj jwt_add_note '{"body": "mine"}' -H "Authorization: Bearer $T1")"
+check "jwt: owner from sub" "user-1" "$(q "SELECT owner FROM public.jwt_notes ORDER BY id DESC LIMIT 1")"
+check "jwt: user-1 sees own note" 1 "$(rpcj jwt_my_notes '{}' -H "Authorization: Bearer $T1" >/dev/null; js "len(d)")"
+check "jwt: user-2 sees nothing (RLS)" 0 "$(rpcj jwt_my_notes '{}' -H "Authorization: Bearer $T2" >/dev/null; js "len(d)")"
+check "jwt: anon via apikey header only" 200 "$(rpcj jwt_whoami '{}' -H "apikey: $TA")"
+check "jwt: anon role" "anon" "$(js "d['role']")"
+check "jwt: Authorization wins over apikey" "authenticated" "$(rpcj jwt_whoami '{}' -H "apikey: $TA" -H "Authorization: Bearer $T2" >/dev/null; js "d['role']")"
+check "jwt: anon has no table access" 403 "$(rpcj jwt_my_notes '{}' -H "apikey: $TA")"
+check "jwt: expired" 401 "$(rpcj jwt_whoami '{}' -H "Authorization: Bearer $TX")"
+check "jwt: expired message" "JWT expired" "$(js "d['error']")"
+check "jwt: tampered" 401 "$(rpcj jwt_whoami '{}' -H "Authorization: Bearer ${T1%?}A")"
+check "jwt: role not in jwt_roles" 401 "$(rpcj jwt_whoami '{}' -H "Authorization: Bearer $TS")"
+check "jwt: claims do not leak into an API-key request" '{}' "$(rpc "$KA" jwt_whoami '{}' >/dev/null; js "json.dumps(d['claims'])")"
+q "ALTER SYSTEM RESET pg_restapi.jwt_secret" >/dev/null
+q "SELECT pg_reload_conf()" >/dev/null
+q "DROP TABLE public.jwt_notes CASCADE; DROP FUNCTION public.jwt_whoami(), public.jwt_add_note(text)" >/dev/null 2>&1
+
 # ---- cleanup
 q "DROP TABLE public.rpc_items, rpc_people, rpc_knows CASCADE; SELECT graph_drop('rpcg');
    DELETE FROM pg_restapi_api_keys WHERE name LIKE 'rpctest%';

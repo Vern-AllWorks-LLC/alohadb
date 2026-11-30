@@ -86,4 +86,59 @@ SELECT pg_restapi_rpc('nope', '{}');                -- unknown function
 ERROR:  function "nope" not found or not executable (see pg_restapi.rpc_schemas)
 RESET pg_restapi.rpc_schemas;
 DROP FUNCTION rpc_add(int, int), rpc_rows(int), rpc_tags(text[], jsonb);
+-- JSON Web Tokens
+SET pg_restapi.jwt_secret = 'short';
+SELECT pg_restapi_jwt_sign('{"role": "authenticated"}');             -- secret too short
+ERROR:  JWT secret must be at least 32 characters (set pg_restapi.jwt_secret)
+SET pg_restapi.jwt_secret = 'test-secret-0123456789-0123456789-abcdef';
+SELECT pg_restapi_jwt_sign('{"role": "authenticated", "sub": "u1", "exp": 4102444800}') AS tok \gset
+SELECT pg_restapi_jwt_verify(:'tok');
+                   pg_restapi_jwt_verify                   
+-----------------------------------------------------------
+ {"exp": 4102444800, "sub": "u1", "role": "authenticated"}
+(1 row)
+
+-- known vector: header {"alg":"HS256","typ":"JWT"}
+SELECT split_part(:'tok', '.', 1) AS header;
+                header                
+--------------------------------------
+ eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+(1 row)
+
+SELECT pg_restapi_jwt_verify(:'tok' || 'x');                          -- bad signature
+ERROR:  invalid JWT signature
+SELECT pg_restapi_jwt_verify(regexp_replace(:'tok', '^[^.]*', 'eyJhbGciOiJub25lIn0'));   -- alg none
+ERROR:  unsupported JWT algorithm (HS256 required)
+SELECT pg_restapi_jwt_verify(pg_restapi_jwt_sign('{"role": "authenticated", "exp": 1000}'));   -- expired
+ERROR:  JWT expired
+SELECT pg_restapi_jwt_verify(pg_restapi_jwt_sign('{"role": "authenticated", "nbf": 4102444800}'));   -- not yet
+ERROR:  JWT not yet valid
+SELECT pg_restapi_jwt_verify(pg_restapi_jwt_sign('{"sub": "u1"}'));   -- no role
+ERROR:  JWT has no role claim
+SELECT pg_restapi_jwt_verify(pg_restapi_jwt_sign('{"role": "postgres"}'));   -- role not in jwt_roles
+ERROR:  JWT role is not allowed (see pg_restapi.jwt_roles)
+SELECT pg_restapi_jwt_verify(pg_restapi_jwt_sign('{"role": "anon"}', 'another-secret-0123456789-0123456789'));
+ERROR:  invalid JWT signature
+SET pg_restapi.jwt_aud = 'myapp';
+SELECT pg_restapi_jwt_verify(pg_restapi_jwt_sign('{"role": "anon", "aud": "other"}'));
+ERROR:  JWT audience not accepted
+SELECT pg_restapi_jwt_verify(pg_restapi_jwt_sign('{"role": "anon", "aud": ["x", "myapp"]}')) ->> 'role' AS aud_in_list;
+ aud_in_list 
+-------------
+ anon
+(1 row)
+
+RESET pg_restapi.jwt_aud;
+SELECT pg_restapi_jwt_verify('not.a.jwt');
+ERROR:  malformed JWT
+SELECT pg_restapi_jwt_verify('');
+ERROR:  malformed JWT
+RESET pg_restapi.jwt_secret;
+-- signing is not for PUBLIC
+CREATE ROLE restapi_nobody;
+SET ROLE restapi_nobody;
+SELECT pg_restapi_jwt_sign('{"role": "service_role"}');
+ERROR:  permission denied for function pg_restapi_jwt_sign
+RESET ROLE;
+DROP ROLE restapi_nobody;
 DROP EXTENSION pg_restapi;

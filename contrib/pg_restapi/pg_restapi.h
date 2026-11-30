@@ -76,7 +76,8 @@ typedef struct RestApiRequest
 	bool		chunked;			/* Transfer-Encoding: chunked */
 	char		content_type[128];	/* Content-Type header */
 	char		content_encoding[64];	/* Content-Encoding header */
-	char		authorization[1024];	/* Authorization header */
+	char		authorization[8192];	/* Authorization header (JWTs can be long) */
+	char		apikey[8192];		/* apikey header (Supabase-style anon/service key) */
 } RestApiRequest;
 
 /* ----------------------------------------------------------------
@@ -128,6 +129,10 @@ extern char *restapi_otlp_token;
 extern char *restapi_api_token;
 extern char *restapi_allowed_roles;
 extern char *restapi_rpc_schemas;
+extern char *restapi_jwt_secret;
+extern char *restapi_jwt_aud;
+extern char *restapi_jwt_roles;
+extern int	restapi_jwt_leeway;
 extern int	restapi_otlp_grpc_port;
 
 /* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
@@ -214,6 +219,11 @@ extern RestApiResponse *restapi_handle_otlp(RestApiRequest *req,
 #define RESTAPI_RPC_PATH	"/rpc"
 
 extern RestApiResponse *restapi_authenticate(RestApiRequest *req, const char *what);
+extern void restapi_set_request_claims(const char *claims);
+
+/* JSON Web Tokens (restapi_jwt.c) */
+extern bool restapi_jwt_verify(const char *token, char **role, char **claims, const char **err);
+extern char *restapi_jwt_sign(const char *payload_json, const char *secret);
 extern RestApiResponse *restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt);
 
 /* ----------------------------------------------------------------

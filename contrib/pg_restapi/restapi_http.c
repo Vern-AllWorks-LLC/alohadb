@@ -458,6 +458,8 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 				copy_header_value(req->content_encoding, sizeof(req->content_encoding), val, vlen);
 			else if (HDR_IS(name, name_len, "Authorization"))
 				copy_header_value(req->authorization, sizeof(req->authorization), val, vlen);
+			else if (HDR_IS(name, name_len, "apikey"))
+				copy_header_value(req->apikey, sizeof(req->apikey), val, vlen);
 		}
 	}
 
@@ -520,7 +522,7 @@ http_format_response(RestApiResponse *resp, int *out_len)
 					 "Connection: close\r\n"
 					 "Access-Control-Allow-Origin: *\r\n"
 					 "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
-					 "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-PG-Role\r\n",
+					 "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-PG-Role, apikey, Prefer, Range, x-client-info\r\n",
 					 resp->status_code, reason,
 					 resp->content_type ? resp->content_type : "application/json",
 					 body_len);

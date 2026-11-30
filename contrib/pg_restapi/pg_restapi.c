@@ -66,6 +66,10 @@ char	   *restapi_otlp_token = NULL;
 char	   *restapi_api_token = NULL;
 char	   *restapi_allowed_roles = NULL;
 char	   *restapi_rpc_schemas = NULL;
+char	   *restapi_jwt_secret = NULL;
+char	   *restapi_jwt_aud = NULL;
+char	   *restapi_jwt_roles = NULL;
+int			restapi_jwt_leeway = 30;
 int			restapi_otlp_grpc_port = 0;
 
 /* ----------------------------------------------------------------
@@ -182,6 +186,39 @@ _PG_init(void)
 							   PGC_SUSET,	/* superusers may also SET it (pg_restapi_rpc tests) */
 							   GUC_LIST_INPUT,
 							   NULL, NULL, NULL);
+
+	DefineCustomStringVariable("pg_restapi.jwt_secret",
+							   "HS256 secret for JSON Web Tokens (at least 32 characters); empty disables JWT authentication.",
+							   NULL,
+							   &restapi_jwt_secret,
+							   "",
+							   PGC_SUSET,
+							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
+							   NULL, NULL, NULL);
+	DefineCustomStringVariable("pg_restapi.jwt_aud",
+							   "Required JWT audience (\"aud\" claim); empty accepts any.",
+							   NULL,
+							   &restapi_jwt_aud,
+							   "",
+							   PGC_SUSET,
+							   0,
+							   NULL, NULL, NULL);
+	DefineCustomStringVariable("pg_restapi.jwt_roles",
+							   "Roles a JWT may act as through its \"role\" claim (comma-separated).",
+							   "Superuser roles are always refused.",
+							   &restapi_jwt_roles,
+							   "anon,authenticated,service_role",
+							   PGC_SUSET,
+							   GUC_LIST_INPUT,
+							   NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_restapi.jwt_leeway",
+							"Clock skew allowed when checking JWT exp/nbf.",
+							NULL,
+							&restapi_jwt_leeway,
+							30, 0, 3600,
+							PGC_SUSET,
+							GUC_UNIT_S,
+							NULL, NULL, NULL);
 
 	DefineCustomIntVariable("pg_restapi.otlp_grpc_port",
 							"TCP port for the OTLP/gRPC trace receiver (cleartext HTTP/2); 0 disables it.",
