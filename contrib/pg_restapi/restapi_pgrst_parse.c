@@ -266,6 +266,36 @@ pgrst_valid_cast(const char *s)
 
 	if (!isalpha((unsigned char) *s) && *s != '_')
 		return false;
+
+	/*
+	 * The type name goes into the SQL text, so it is limited to a word and
+	 * optional [] suffixes.  Spaces are allowed only between the words of
+	 * the multi-word built-in type names ("double precision", "timestamp
+	 * with time zone", ...), never arbitrary words.
+	 */
+	if (strchr(s, ' '))
+	{
+		static const char *const words[] = {"double", "precision", "character", "varying",
+		"timestamp", "time", "with", "without", "zone", "bit", "national", "char", NULL};
+		const char *w = s;
+
+		while (*w && *w != '[')
+		{
+			int			len = 0;
+			bool		known = false;
+
+			while (w[len] && w[len] != ' ' && w[len] != '[')
+				len++;
+			for (int i = 0; words[i]; i++)
+				if ((int) strlen(words[i]) == len && pg_strncasecmp(words[i], w, len) == 0)
+					known = true;
+			if (!known)
+				return false;
+			w += len;
+			if (*w == ' ')
+				w++;
+		}
+	}
 	for (; *s; s++, n++)
 	{
 		if (n >= NAMEDATALEN)

@@ -481,20 +481,52 @@ result_int(int row, int col, int64 dflt)
 	return s ? strtoll(s, NULL, 10) : dflt;
 }
 
-/* run a catalog query with text parameters (fixed types) */
+/*
+ * Run a catalog query with text parameters.  sql must be a string constant:
+ * its plan is prepared once per worker and kept (planning the relationship
+ * query costs more than running it).  The queries are fully qualified, so
+ * the plans do not depend on the request's search_path.
+ */
+#define MAX_CACHED_PLANS 8
+static struct
+{
+	const char *sql;
+	SPIPlanPtr	plan;
+}			plan_cache[MAX_CACHED_PLANS];
+
 static int
 catalog_query(const char *sql, int nargs, const char **args)
 {
 	Oid			types[8];
 	Datum		vals[8];
+	SPIPlanPtr	plan = NULL;
+	int			i;
 
 	Assert(nargs <= 8);
-	for (int i = 0; i < nargs; i++)
+	for (i = 0; i < nargs; i++)
 	{
 		types[i] = TEXTOID;
 		vals[i] = CStringGetTextDatum(args[i]);
 	}
-	return SPI_execute_with_args(sql, nargs, types, vals, NULL, true, 0);
+	for (i = 0; i < MAX_CACHED_PLANS && plan_cache[i].sql; i++)
+		if (plan_cache[i].sql == sql)
+		{
+			plan = plan_cache[i].plan;
+			break;
+		}
+	if (plan == NULL)
+	{
+		plan = SPI_prepare(sql, nargs, types);
+		if (plan == NULL)
+			elog(ERROR, "pg_restapi: could not prepare catalog query: %s",
+				 SPI_result_code_string(SPI_result));
+		if (i < MAX_CACHED_PLANS && SPI_keepplan(plan) == 0)
+		{
+			plan_cache[i].sql = sql;
+			plan_cache[i].plan = plan;
+		}
+	}
+	return SPI_execute_plan(plan, vals, NULL, true, 0);
 }
 
 static char **
@@ -3201,12 +3233,16 @@ dispatch(Ctx *c, const char *rest)
 
 /* turn an authentication failure ({"error": ...}) into the PostgREST shape */
 static RestApiResponse *
-auth_error(RestApiResponse *r)
+auth_error(RestApiRequest *req, RestApiResponse *r)
 {
 	char	   *msg = json_member(r->body, "error");
 
 	if (r->status_code == 401)
 		return pgrst_error(401, "PGRST301", msg ? msg : "JWT invalid", NULL, NULL);
+	/* no credentials and no anonymous role */
+	if (r->status_code == 403 && req->authorization[0] == '\0' && req->apikey[0] == '\0' &&
+		(restapi_default_role == NULL || restapi_default_role[0] == '\0'))
+		return pgrst_error(401, "PGRST302", "Anonymous access is disabled", msg, NULL);
 	if (r->status_code == 403)
 		return pgrst_error(r->status_code, "PGRST302", msg ? msg : "Anonymous access is disabled", NULL, NULL);
 	return pgrst_error(r->status_code, "PGRST000", msg ? msg : "authentication failed", NULL, NULL);
@@ -3255,7 +3291,7 @@ restapi_handle_postgrest(RestApiRequest *req, MemoryContext resp_cxt)
 
 		r = restapi_authenticate(req, "REST API");
 		if (r != NULL)
-			r = auth_error(r);
+			r = auth_error(req, r);
 		else
 		{
 			anon = (restapi_default_role && strcmp(req->role, restapi_default_role) == 0) ||
