@@ -129,6 +129,7 @@ typedef struct Ctx
 	int			nparams;
 	bool		singular;		/* Accept: application/vnd.pgrst.object+json */
 	bool		csv;			/* Accept: text/csv */
+	bool		strip_nulls;	/* Accept: ...;nulls=stripped */
 	/* SQL parameters */
 	char	  **pvals;
 	int			npvals;
@@ -3192,10 +3193,12 @@ setup_accept(Ctx *c)
 	for (tok = strtok_r(accept, ",", &save); tok; tok = strtok_r(NULL, ",", &save))
 	{
 		char	   *semi;
+		bool		strip;
 
 		while (*tok == ' ')
 			tok++;
 		semi = strchr(tok, ';');
+		strip = semi && strstr(semi, "nulls=stripped") != NULL;
 		if (semi)
 			*semi = '\0';
 		for (int n = strlen(tok); n > 0 && tok[n - 1] == ' '; n--)
@@ -3203,10 +3206,17 @@ setup_accept(Ctx *c)
 		if (strcmp(tok, "application/json") == 0 || strcmp(tok, "*/*") == 0 ||
 			strcmp(tok, "application/*") == 0 || strcmp(tok, "application/openapi+json") == 0)
 			return true;
+		if (strcmp(tok, "application/vnd.pgrst.array+json") == 0 ||
+			strcmp(tok, "application/vnd.pgrst.array") == 0)
+		{
+			c->strip_nulls = strip;
+			return true;
+		}
 		if (strcmp(tok, "application/vnd.pgrst.object+json") == 0 ||
 			strcmp(tok, "application/vnd.pgrst.object") == 0)
 		{
 			c->singular = true;
+			c->strip_nulls = strip;
 			return true;
 		}
 		if (strcmp(tok, "text/csv") == 0)
@@ -3380,7 +3390,21 @@ restapi_handle_postgrest(RestApiRequest *req, MemoryContext resp_cxt)
 				c.rollback = true;
 			}
 			else if (r->status_code < 400)
+			{
 				apply_response_gucs(&c, r);
+				if (c.strip_nulls && r->body && r->body_len > 0)
+				{
+					Oid			types[1] = {TEXTOID};
+					Datum		vals[1];
+
+					vals[0] = CStringGetTextDatum(r->body);
+					if (SPI_execute_with_args("SELECT pg_catalog.json_strip_nulls($1::pg_catalog.json)::text",
+											  1, types, vals, NULL, true, 1) != SPI_OK_SELECT)
+						elog(ERROR, "could not strip nulls");
+					r->body = result_text(0, 1);
+					r->body_len = strlen(r->body);
+				}
+			}
 			if (c.applied.len > 0)
 				add_header(&c, "Preference-Applied", c.applied.data);
 		}

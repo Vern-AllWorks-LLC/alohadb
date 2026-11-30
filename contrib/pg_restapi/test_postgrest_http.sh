@@ -67,6 +67,8 @@ check "singular object" '{"id":1,"name":"Paris"}' "$(req -H 'Accept: application
 check "singular Content-Type" "application/vnd.pgrst.object+json; charset=utf-8" "$(hdr Content-Type)"
 check "singular with 0 rows -> 406" 406 "$(req -H 'Accept: application/vnd.pgrst.object+json' "$BASE/cities?id=eq.0")"
 check "406 PGRST116" "PGRST116 The result contains 0 rows" "$(js 'd["code"] + " " + d["details"]')"
+check "object nulls=stripped" '{"id":6}' "$(req -H 'Accept: application/vnd.pgrst.object+json;nulls=stripped' "$BASE/cities?select=id,population,meta&id=eq.6" >/dev/null; cat "$tmp/out")"
+check "array nulls=stripped" '[{"id":6}]' "$(req -H 'Accept: application/vnd.pgrst.array+json;nulls=stripped' "$BASE/cities?select=id,population&id=eq.6" >/dev/null; cat "$tmp/out")"
 check "csv" 200 "$(req -H 'Accept: text/csv' "$BASE/countries?select=id,name&order=id&id=lte.2")"
 check "csv body" "id,name|1,France|2,Japan" "$(tr '\n' '|' < "$tmp/out")"
 check "unsupported Accept -> 406 PGRST107" 406 "$(req -H 'Accept: application/xml' "$BASE/cities")"
