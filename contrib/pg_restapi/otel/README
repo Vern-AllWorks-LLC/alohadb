@@ -9,7 +9,7 @@ End-to-end checks of the OTLP receiver with the real OpenTelemetry Python SDK
 
   venv/bin/python otel_e2e.py json run1     # GenAI spans incl. an error; expect EXPORT SUCCESS,...
   OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip venv/bin/python otel_e2e.py json run2
-  venv/bin/python otel_e2e.py proto run3    # protobuf: expect HTTP 415, EXPORT FAILURE
+  venv/bin/python otel_e2e.py proto run3    # protobuf (the SDK default): expect EXPORT SUCCESS,...
   OTEL_BSP_MAX_QUEUE_SIZE=20000 OTEL_SERVICE_NAME=batch-app OTEL_TRACES_EXPORTER=otlp_json_http \
       OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none \
       venv/bin/opentelemetry-instrument venv/bin/python batch_app.py 5000

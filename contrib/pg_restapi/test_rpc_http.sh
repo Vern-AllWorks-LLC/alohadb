@@ -42,7 +42,10 @@ q "DO \$\$BEGIN CREATE ROLE rpc_acme; EXCEPTION WHEN duplicate_object THEN NULL;
    DO \$\$BEGIN CREATE ROLE rpc_globex; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
    DO \$\$BEGIN CREATE ROLE rpc_super SUPERUSER; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$" >/dev/null
 q "SELECT agentmem_grant('rpc_acme', 'rpcacme'); SELECT agentmem_grant('rpc_globex', 'rpcglobex')" >/dev/null
-q "DELETE FROM pg_restapi_api_keys WHERE name LIKE 'rpctest%'" >/dev/null
+q "DELETE FROM pg_restapi_api_keys WHERE name LIKE 'rpctest%';
+   DELETE FROM agentmem_ingest_queue WHERE tenant_id IN ('rpcacme', 'rpcglobex');
+   DELETE FROM agentmem_memories WHERE tenant_id IN ('rpcacme', 'rpcglobex');
+   DELETE FROM agentmem_entities WHERE tenant_id IN ('rpcacme', 'rpcglobex')" >/dev/null
 KA=$(q "SELECT pg_restapi_create_key('rpctest-acme', 'rpc_acme')")
 KG=$(q "SELECT pg_restapi_create_key('rpctest-globex', 'rpc_globex')")
 KX=$(q "SELECT pg_restapi_create_key('rpctest-expired', 'rpc_acme', '-1 second')")
@@ -83,7 +86,7 @@ check "update" 200 "$(rpc "$KA" agentmem_update "{\"id\": $MID, \"content\": \"A
 check "enqueue (messages array)" 200 "$(rpc "$KA" agentmem_enqueue '{"user_id": "ann", "messages": [{"role": "user", "content": "I like hiking"}]}')"
 check "queued under the role's tenant" "rpcacme" "$(q "SELECT tenant_id FROM agentmem_ingest_queue ORDER BY id DESC LIMIT 1")"
 check "array argument (text[])" 200 "$(rpc "$KA" agentmem_entity '{"name": "Ann Lee", "kind": "person", "aliases": ["Ann", "A. Lee"]}')"
-check "aliases stored" '{Ann,"A. Lee"}' "$(q "SELECT aliases FROM agentmem_entities WHERE name = 'Ann Lee'")"
+check "aliases stored" '{"A. Lee",Ann}' "$(q "SELECT array_agg(a ORDER BY a) FROM agentmem_entities, unnest(aliases) a WHERE name = 'Ann Lee'")"
 check "void-free set function with no rows" 200 "$(rpc "$KA" agentmem_queue_stats '{}')"
 
 # ---- tenant isolation

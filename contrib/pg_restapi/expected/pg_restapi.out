@@ -15,7 +15,8 @@ SELECT * FROM pg_restapi_status();
  api_token            | 
  allowed_roles        | 
  rpc_schemas          | 
-(11 rows)
+ otlp_grpc_port       | 0
+(12 rows)
 
 CREATE TABLE restapi_items (id int PRIMARY KEY, label text);
 INSERT INTO restapi_items VALUES (1, 'one'), (2, 'two');
