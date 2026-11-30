@@ -370,6 +370,28 @@ COMMENT ON FUNCTION auth.email() IS 'The "email" claim of the request''s JWT, or
 -- Settings
 -- ----------------------------------------------------------------
 
+-- SAML 2.0 SSO settings (see the SAML section below)
+CREATE FUNCTION auth._saml_config_defaults() RETURNS jsonb
+LANGUAGE sql IMMUTABLE AS $$
+SELECT '{
+  "saml_enabled": "false",
+  "saml_entity_id": "",
+  "saml_allow_idp_initiated": "false",
+  "saml_allow_sha1": "false",
+  "saml_clock_skew": "60",
+  "saml_max_response_size": "262144",
+  "saml_relay_state_validity": "600",
+  "saml_metadata_refresh": "86400",
+  "saml_private_key": "",
+  "saml_certificate": ""
+}'::jsonb
+$$;
+
+-- was pg_auth built with SAML support (libxml2 + OpenSSL)?
+CREATE FUNCTION auth._saml_available() RETURNS boolean
+AS 'MODULE_PATHNAME', 'pg_auth_saml_available'
+LANGUAGE C IMMUTABLE;
+
 CREATE FUNCTION auth._config_defaults() RETURNS jsonb
 LANGUAGE sql IMMUTABLE AS $$
 SELECT '{
@@ -448,7 +470,7 @@ SELECT '{
   "trust_forwarded_for": "false",
   "http_timeout_ms": "10000",
   "audit_log_disabled": "false"
-}'::jsonb
+}'::jsonb || auth._saml_config_defaults()
 $$;
 
 CREATE FUNCTION auth._cfg(p_key text) RETURNS text
@@ -467,7 +489,7 @@ LANGUAGE sql STABLE AS $$ SELECT COALESCE(NULLIF(auth._cfg(p_key), ''), '0')::in
 CREATE FUNCTION auth._is_secret_setting(p_key text) RETURNS boolean
 LANGUAGE sql IMMUTABLE AS $$
   SELECT p_key IN ('smtp_pass', 'sms_twilio_auth_token', 'sms_messagebird_access_key', 'sms_vonage_api_secret',
-                   'sms_textlocal_api_key', 'sms_webhook_secret')
+                   'sms_textlocal_api_key', 'sms_webhook_secret', 'saml_private_key')
 $$;
 
 -- Value checks of the SMS provider and MFA settings (raises on bad values)
@@ -931,6 +953,7 @@ LANGUAGE sql STABLE AS $$
     'factors', (SELECT pg_catalog.jsonb_agg(auth._factor_json(f) ORDER BY f.created_at)
                 FROM auth.mfa_factors f WHERE f.user_id = u.id),
     'created_at', u.created_at, 'updated_at', u.updated_at, 'is_anonymous', u.is_anonymous,
+    'is_sso_user', CASE WHEN u.is_sso_user THEN true END,
     'banned_until', u.banned_until, 'deleted_at', u.deleted_at))
 $$;
 
@@ -1173,6 +1196,9 @@ DECLARE
 BEGIN
   IF p_user.banned_until IS NOT NULL AND p_user.banned_until > pg_catalog.now() THEN
     PERFORM auth._raise(400, 'user_banned', 'User is banned');
+  END IF;
+  IF p_user.is_sso_user AND p_method <> 'sso/saml' THEN
+    PERFORM auth._raise(422, 'user_sso_managed', 'This account signs in through its SSO identity provider');
   END IF;
   INSERT INTO auth.sessions (user_id, not_after, user_agent, ip)
   VALUES (p_user.id,
@@ -1752,6 +1778,8 @@ BEGIN
   DELETE FROM auth.mfa_challenges WHERE created_at < pg_catalog.now() - interval '1 day';
   DELETE FROM auth.rate_limits WHERE window_start < pg_catalog.now() - interval '1 day';
   DELETE FROM auth.sessions WHERE not_after < pg_catalog.now() - interval '1 day';
+  DELETE FROM auth.saml_relay_states WHERE created_at < pg_catalog.now() - interval '1 day';
+  DELETE FROM auth.saml_assertions WHERE expires_at < pg_catalog.now();
 END $$;
 
 CREATE FUNCTION auth._smtp_send(url text, username text, password text, tls text, from_addr text, from_name text,
@@ -1803,7 +1831,7 @@ LANGUAGE sql STABLE AS $$
     'mailer_autoconfirm', auth._cfg_bool('mailer_autoconfirm'),
     'phone_autoconfirm', auth._cfg_bool('phone_autoconfirm'),
     'sms_provider', auth._sms_provider(),
-    'saml_enabled', false))
+    'saml_enabled', auth._cfg_bool('saml_enabled') AND auth._saml_available()))
 $$;
 
 -- Obfuscated user returned when signing up with an existing, confirmed
@@ -3755,9 +3783,7 @@ BEGIN
   IF m = 'GET' AND path = '/user/identities/authorize' THEN
     RETURN auth._h_authorize(req, (auth._require_session(req)).user_id);
   END IF;
-  IF path ~ '^/(sso|saml)(/|$)' THEN
-    RETURN auth._err(404, 'sso_provider_not_found', 'SAML/SSO sign-in is not supported');
-  END IF;
+  IF path ~ '^/(sso|saml|admin/sso)(/|$)' THEN RETURN auth._saml_route(m, path, req); END IF;
 
   ids := pg_catalog.regexp_match(path, '^/user/identities/([0-9a-fA-F-]{36})$');
   IF ids IS NOT NULL AND m = 'DELETE' THEN RETURN auth._h_unlink_identity(req, ids[1]::uuid); END IF;
@@ -3843,7 +3869,12 @@ BEGIN
   IF auth._cfg_bool('trust_forwarded_for') AND COALESCE(h ->> 'x-forwarded-for', '') <> '' THEN
     ip := COALESCE(pg_catalog.host(auth._inet(pg_catalog.btrim(pg_catalog.split_part(h ->> 'x-forwarded-for', ',', 1)))), ip);
   END IF;
-  IF p_body IS NULL OR pg_catalog.btrim(p_body) = '' THEN
+  IF path IN ('/sso/saml/acs', '/saml/acs') AND h ->> 'content-type' ~* '^application/x-www-form-urlencoded' THEN
+    body := auth._form_decode(p_body);   -- SAML HTTP-POST binding
+    IF body IS NULL THEN
+      RETURN auth._finish(auth._err(400, 'bad_form', 'Could not parse the request body as a form'));
+    END IF;
+  ELSIF p_body IS NULL OR pg_catalog.btrim(p_body) = '' THEN
     body := '{}';
   ELSE
     BEGIN
@@ -3863,8 +3894,9 @@ BEGIN
                                        'ip', ip, 'bearer', bearer, 'bearer_claims', claims);
 
   -- browser navigations (e-mailed links, OAuth redirects) carry no API key
-  IF NOT ((m = 'GET' AND path IN ('/health', '/verify', '/authorize', '/callback', '/.well-known/jwks.json'))
-          OR (m = 'POST' AND path = '/callback'))
+  IF NOT ((m = 'GET' AND path IN ('/health', '/verify', '/authorize', '/callback', '/.well-known/jwks.json',
+                                   '/sso/saml/metadata', '/saml/metadata'))
+          OR (m = 'POST' AND path IN ('/callback', '/sso/saml/acs', '/saml/acs')))
      AND auth._cfg_bool('require_apikey')
      AND (CASE WHEN apikey IS NULL OR apikey = bearer THEN claims ELSE auth._jwt_claims(apikey) END) IS NULL THEN
     RETURN auth._finish(auth._err(401, 'no_api_key', 'Invalid API key: send the anon or service_role key in the apikey header'));
@@ -3875,6 +3907,7 @@ BEGIN
     WHEN m = 'POST' AND path = '/token' AND q ->> 'grant_type' = 'refresh_token' THEN 'token_refresh'
     WHEN m = 'POST' AND path = '/token' THEN 'sign_in'
     WHEN m = 'GET' AND path IN ('/authorize', '/user/identities/authorize') THEN 'sign_in'
+    WHEN m = 'POST' AND path IN ('/sso', '/sso/saml/acs', '/saml/acs') THEN 'sign_in'
     WHEN m = 'POST' AND path = '/signup' AND body ->> 'email' IS NULL AND body ->> 'phone' IS NULL THEN 'anonymous'
     WHEN m = 'POST' AND path = '/signup' THEN 'sign_in'
     WHEN path = '/verify' OR path ~ '^/factors/[^/]+/verify$' THEN 'verify'
@@ -4014,6 +4047,926 @@ EXCEPTION WHEN SQLSTATE 'AUTHE' THEN
   RAISE EXCEPTION '%', msg USING ERRCODE = 'invalid_parameter_value';
 END $$;
 COMMENT ON FUNCTION auth.admin_create_user(jsonb) IS 'Create a user (attributes as for POST /admin/users)';
+
+-- ================================================================
+-- SAML 2.0 single sign-on (GoTrue-compatible)
+--
+--   POST /sso                         start: {provider_id | domain, redirect_to,
+--                                     code_challenge, ...} -> {url} of the IdP
+--                                     (AuthnRequest, HTTP-Redirect binding)
+--   GET  /sso/saml/metadata           service provider metadata (?download=true)
+--   POST /sso/saml/acs                assertion consumer service (HTTP-POST
+--                                     binding: SAMLResponse + RelayState)
+--   /admin/sso/providers[/{id}]       provider administration (service_role)
+--
+-- XML parsing and signature verification are C (auth_saml.c, libxml2 and
+-- OpenSSL); the protocol checks are here.  Users signing in through SAML
+-- get the identity provider "sso:<provider id>" and is_sso_user = true;
+-- they are separate accounts (never linked to an existing account with
+-- the same e-mail address) and can only sign in through their provider.
+-- ================================================================
+
+CREATE TABLE auth.sso_providers (
+  id          uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
+  resource_id text UNIQUE CHECK (resource_id IS NULL OR pg_catalog.length(resource_id) BETWEEN 1 AND 255),
+  disabled    boolean NOT NULL DEFAULT false,
+  created_at  timestamptz NOT NULL DEFAULT pg_catalog.now(),
+  updated_at  timestamptz NOT NULL DEFAULT pg_catalog.now()
+);
+COMMENT ON TABLE auth.sso_providers IS 'SSO (SAML 2.0) identity providers; see /auth/v1/admin/sso/providers';
+
+CREATE TABLE auth.sso_domains (
+  id              uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
+  sso_provider_id uuid NOT NULL REFERENCES auth.sso_providers ON DELETE CASCADE,
+  domain          text NOT NULL UNIQUE CHECK (domain = pg_catalog.lower(domain) AND pg_catalog.length(domain) <= 253),
+  created_at      timestamptz NOT NULL DEFAULT pg_catalog.now(),
+  updated_at      timestamptz NOT NULL DEFAULT pg_catalog.now()
+);
+CREATE INDEX sso_domains_sso_provider_id_idx ON auth.sso_domains (sso_provider_id);
+
+CREATE TABLE auth.saml_providers (
+  id                  uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
+  sso_provider_id     uuid NOT NULL UNIQUE REFERENCES auth.sso_providers ON DELETE CASCADE,
+  entity_id           text NOT NULL UNIQUE CHECK (entity_id <> ''),
+  metadata_xml        text NOT NULL,
+  metadata_url        text,
+  attribute_mapping   jsonb,
+  name_id_format      text,
+  sso_url             text NOT NULL,             -- HTTP-Redirect SingleSignOnService (from the metadata)
+  certificates        text[] NOT NULL,           -- signing certificates, base64 DER (from the metadata)
+  metadata_fetched_at timestamptz,
+  created_at          timestamptz NOT NULL DEFAULT pg_catalog.now(),
+  updated_at          timestamptz NOT NULL DEFAULT pg_catalog.now()
+);
+
+-- Outstanding AuthnRequests (single use; RelayState is the id).
+CREATE TABLE auth.saml_relay_states (
+  id              uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
+  sso_provider_id uuid NOT NULL REFERENCES auth.sso_providers ON DELETE CASCADE,
+  request_id      text NOT NULL UNIQUE,
+  for_email       text,
+  redirect_to     text,
+  flow_state_id   uuid REFERENCES auth.flow_state ON DELETE CASCADE,
+  created_at      timestamptz NOT NULL DEFAULT pg_catalog.now(),
+  updated_at      timestamptz NOT NULL DEFAULT pg_catalog.now()
+);
+CREATE INDEX saml_relay_states_created_at_idx ON auth.saml_relay_states (created_at);
+
+-- Replay cache: IDs of consumed assertions until they expire.
+CREATE TABLE auth.saml_assertions (
+  sso_provider_id uuid NOT NULL REFERENCES auth.sso_providers ON DELETE CASCADE,
+  assertion_id    text NOT NULL,
+  expires_at      timestamptz NOT NULL,
+  PRIMARY KEY (sso_provider_id, assertion_id)
+);
+CREATE INDEX saml_assertions_expires_at_idx ON auth.saml_assertions (expires_at);
+
+SELECT pg_catalog.pg_extension_config_dump('auth.sso_providers', '');
+SELECT pg_catalog.pg_extension_config_dump('auth.sso_domains', '');
+SELECT pg_catalog.pg_extension_config_dump('auth.saml_providers', '');
+
+-- Decode and verify a SAMLResponse against the certificates (NULL: only
+-- peek at the claimed issuer and InResponseTo, nothing verified).
+CREATE FUNCTION auth._saml_verify_response(response text, certificates text[], allow_sha1 boolean, max_size int)
+RETURNS jsonb
+AS 'MODULE_PATHNAME', 'pg_auth_saml_verify_response'
+LANGUAGE C VOLATILE;
+
+CREATE FUNCTION auth._saml_parse_metadata(xml text) RETURNS jsonb
+AS 'MODULE_PATHNAME', 'pg_auth_saml_parse_metadata'
+LANGUAGE C STRICT VOLATILE;
+
+CREATE FUNCTION auth._saml_sign(data text, key_pem text) RETURNS text
+AS 'MODULE_PATHNAME', 'pg_auth_saml_sign'
+LANGUAGE C STRICT VOLATILE;
+
+CREATE FUNCTION auth._saml_entity_id() RETURNS text
+LANGUAGE sql STABLE AS $$
+  SELECT COALESCE(NULLIF(auth._cfg('saml_entity_id'), ''), auth._api_url() || '/sso/saml/metadata')
+$$;
+
+CREATE FUNCTION auth._saml_acs_url() RETURNS text
+LANGUAGE sql STABLE AS $$ SELECT auth._api_url() || '/sso/saml/acs' $$;
+
+-- SAML endpoints answer only when built with libxml2 and saml_enabled is on.
+CREATE FUNCTION auth._saml_check() RETURNS void
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  IF NOT auth._saml_available() THEN
+    PERFORM auth._raise(501, 'saml_provider_disabled',
+                        'SAML 2.0 is not available: pg_auth was built without libxml2');
+  END IF;
+  IF NOT auth._cfg_bool('saml_enabled') THEN
+    PERFORM auth._raise(404, 'saml_provider_disabled', 'SAML 2.0 is disabled');
+  END IF;
+END $$;
+
+-- application/x-www-form-urlencoded -> {"name": "value"} (first occurrence
+-- of each name, at most 32 fields); NULL when not valid UTF-8.
+CREATE FUNCTION auth._form_decode(p text) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+  out jsonb := '{}';
+  pair text;
+  k text;
+  v text;
+  n int := 0;
+BEGIN
+  FOREACH pair IN ARRAY pg_catalog.string_to_array(COALESCE(p, ''), '&') LOOP
+    CONTINUE WHEN pair = '';
+    n := n + 1;
+    EXIT WHEN n > 32;
+    k := pg_catalog.split_part(pair, '=', 1);
+    v := pg_catalog.substr(pair, pg_catalog.length(k) + 2);
+    SELECT pg_catalog.convert_from(pg_catalog.decode(COALESCE(pg_catalog.string_agg(
+             CASE WHEN m[1] IS NOT NULL THEN pg_catalog.substr(m[1], 2)
+                  ELSE pg_catalog.encode(pg_catalog.convert_to(m[2], 'UTF8'), 'hex') END, '' ORDER BY o), ''), 'hex'), 'UTF8')
+      INTO k
+      FROM pg_catalog.regexp_matches(pg_catalog.replace(k, '+', ' '), '(%[0-9A-Fa-f]{2})|([^%]+|%)', 'g') WITH ORDINALITY AS x(m, o);
+    SELECT pg_catalog.convert_from(pg_catalog.decode(COALESCE(pg_catalog.string_agg(
+             CASE WHEN m[1] IS NOT NULL THEN pg_catalog.substr(m[1], 2)
+                  ELSE pg_catalog.encode(pg_catalog.convert_to(m[2], 'UTF8'), 'hex') END, '' ORDER BY o), ''), 'hex'), 'UTF8')
+      INTO v
+      FROM pg_catalog.regexp_matches(pg_catalog.replace(v, '+', ' '), '(%[0-9A-Fa-f]{2})|([^%]+|%)', 'g') WITH ORDINALITY AS x(m, o);
+    IF NOT out ? k THEN
+      out := out || pg_catalog.jsonb_build_object(k, v);
+    END IF;
+  END LOOP;
+  RETURN out;
+EXCEPTION WHEN OTHERS THEN
+  RETURN NULL;
+END $$;
+
+-- Raw DEFLATE (RFC 1951) with stored blocks: what the HTTP-Redirect
+-- binding needs, without a compression library.
+CREATE FUNCTION auth._deflate_stored(p bytea) RETURNS bytea
+LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+DECLARE
+  out bytea := '';
+  pos int := 0;
+  n int := pg_catalog.length(p);
+  len int;
+BEGIN
+  LOOP
+    len := LEAST(n - pos, 65535);
+    out := out || pg_catalog.decode(
+             CASE WHEN pos + len >= n THEN '01' ELSE '00' END
+             || pg_catalog.lpad(pg_catalog.to_hex(len & 255), 2, '0') || pg_catalog.lpad(pg_catalog.to_hex(len >> 8), 2, '0')
+             || pg_catalog.lpad(pg_catalog.to_hex((65535 - len) & 255), 2, '0')
+             || pg_catalog.lpad(pg_catalog.to_hex((65535 - len) >> 8), 2, '0'), 'hex')
+           || pg_catalog.substr(p, pos + 1, len);
+    pos := pos + len;
+    EXIT WHEN pos >= n;
+  END LOOP;
+  RETURN out;
+END $$;
+
+-- xs:dateTime with a time zone (as SAML requires) -> timestamptz; NULL if malformed
+CREATE FUNCTION auth._saml_time(p text) RETURNS timestamptz
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  IF p IS NULL OR p !~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$' THEN
+    RETURN NULL;
+  END IF;
+  RETURN p::timestamptz;
+EXCEPTION WHEN OTHERS THEN
+  RETURN NULL;
+END $$;
+
+-- ----------------------------------------------------------------
+-- Provider administration
+-- ----------------------------------------------------------------
+
+CREATE FUNCTION auth._sso_provider_json(p_id uuid) RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+  SELECT auth._strip_nulls(pg_catalog.jsonb_build_object(
+           'id', sp.id, 'resource_id', sp.resource_id, 'disabled', sp.disabled,
+           'created_at', sp.created_at, 'updated_at', sp.updated_at))
+         || pg_catalog.jsonb_build_object(
+           'saml', (SELECT auth._strip_nulls(pg_catalog.jsonb_build_object(
+                             'id', s.id, 'entity_id', s.entity_id, 'metadata_url', s.metadata_url,
+                             'metadata_xml', s.metadata_xml, 'name_id_format', s.name_id_format,
+                             'created_at', s.created_at, 'updated_at', s.updated_at))
+                           || pg_catalog.jsonb_build_object('attribute_mapping', COALESCE(s.attribute_mapping, '{}'))
+                      FROM auth.saml_providers s WHERE s.sso_provider_id = sp.id),
+           'domains', (SELECT COALESCE(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
+                                'id', d.id, 'domain', d.domain, 'created_at', d.created_at,
+                                'updated_at', d.updated_at) ORDER BY d.domain), '[]')
+                         FROM auth.sso_domains d WHERE d.sso_provider_id = sp.id))
+  FROM auth.sso_providers sp WHERE sp.id = p_id
+$$;
+
+-- Metadata from metadata_xml or metadata_url: {xml, url, md (parsed)}
+CREATE FUNCTION auth._saml_load_metadata(b jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  xml text := b ->> 'metadata_xml';
+  url text := NULLIF(pg_catalog.btrim(b ->> 'metadata_url'), '');
+  r record;
+  md jsonb;
+  msg text;
+BEGIN
+  IF (NULLIF(xml, '') IS NULL) = (url IS NULL) THEN
+    PERFORM auth._raise(400, 'validation_failed', 'Exactly one of metadata_xml or metadata_url is required');
+  END IF;
+  IF url IS NOT NULL THEN
+    IF pg_catalog.length(url) > 2048
+       OR (url !~* '^https://[^/?#\s@\\]+([/?][^\s\\]*)?$'
+           AND url !~* '^http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?([/?][^\s\\]*)?$') THEN
+      PERFORM auth._raise(400, 'validation_failed', 'metadata_url must be an https:// URL');
+    END IF;
+    IF NOT auth._have_curl() THEN
+      PERFORM auth._raise(400, 'saml_metadata_fetch_failed', 'metadata_url needs pg_auth built with libcurl: send metadata_xml instead');
+    END IF;
+    BEGIN
+      SELECT * INTO r FROM auth._http_fetch('GET', url, ARRAY['Accept: application/samlmetadata+xml, application/xml, text/xml'],
+                                            NULL, auth._cfg_int('http_timeout_ms'));
+    EXCEPTION WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
+      PERFORM auth._raise(400, 'saml_metadata_fetch_failed', 'Fetching the SAML metadata failed: ' || msg);
+    END;
+    IF r.status <> 200 OR r.body IS NULL THEN
+      PERFORM auth._raise(400, 'saml_metadata_fetch_failed', 'Fetching the SAML metadata failed with HTTP ' || COALESCE(r.status, 0));
+    END IF;
+    xml := r.body;
+  END IF;
+  IF pg_catalog.octet_length(xml) > 1048576 THEN
+    PERFORM auth._raise(400, 'validation_failed', 'SAML metadata is too large');
+  END IF;
+  BEGIN
+    md := auth._saml_parse_metadata(xml);
+  EXCEPTION WHEN SQLSTATE 'SAML0' OR invalid_parameter_value OR character_not_in_repertoire
+                 OR untranslatable_character OR feature_not_supported THEN
+    GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
+    PERFORM auth._raise(400, 'validation_failed', 'Invalid SAML metadata: ' || msg);
+  END;
+  IF md ->> 'sso_redirect_url' IS NULL OR md ->> 'sso_redirect_url' !~* '^https?://[^/?#\s@\\]+([/?][^\s\\]*)?$' THEN
+    PERFORM auth._raise(400, 'validation_failed',
+                        'SAML metadata has no usable HTTP-Redirect SingleSignOnService (the only binding supported for requests)');
+  END IF;
+  RETURN pg_catalog.jsonb_build_object('xml', xml, 'url', url, 'md', md);
+END $$;
+
+CREATE FUNCTION auth._sso_domain_list(p jsonb) RETURNS text[]
+LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+  out text[] := '{}';
+  d text;
+BEGIN
+  IF p IS NULL OR pg_catalog.jsonb_typeof(p) = 'null' THEN
+    RETURN out;
+  END IF;
+  IF pg_catalog.jsonb_typeof(p) <> 'array' OR pg_catalog.jsonb_array_length(p) > 100 THEN
+    PERFORM auth._raise(400, 'validation_failed', 'domains must be an array of (at most 100) domain names');
+  END IF;
+  FOR d IN SELECT pg_catalog.lower(pg_catalog.btrim(x #>> '{}')) FROM pg_catalog.jsonb_array_elements(p) x LOOP
+    IF d IS NULL OR pg_catalog.length(d) > 253
+       OR d !~ '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' THEN
+      PERFORM auth._raise(400, 'validation_failed', 'invalid domain name: ' || COALESCE(d, 'null'));
+    END IF;
+    IF NOT d = ANY (out) THEN
+      out := out || d;
+    END IF;
+  END LOOP;
+  RETURN out;
+END $$;
+
+-- attribute_mapping: {"keys": {"<claim>": {"name": "<attribute>", "names": [...],
+--                                          "default": <json>, "array": <bool>}}}
+CREATE FUNCTION auth._saml_check_mapping(p jsonb) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+  e record;
+BEGIN
+  IF p IS NULL OR pg_catalog.jsonb_typeof(p) = 'null' THEN
+    RETURN NULL;
+  END IF;
+  IF pg_catalog.jsonb_typeof(p) <> 'object' OR (p ? 'keys' AND pg_catalog.jsonb_typeof(p -> 'keys') <> 'object')
+     OR pg_catalog.length(p::text) > 65536 THEN
+    PERFORM auth._raise(400, 'validation_failed', 'attribute_mapping must be an object {"keys": {...}}');
+  END IF;
+  FOR e IN SELECT * FROM pg_catalog.jsonb_each(COALESCE(p -> 'keys', '{}')) LOOP
+    IF pg_catalog.jsonb_typeof(e.value) <> 'object'
+       OR (e.value ? 'name' AND pg_catalog.jsonb_typeof(e.value -> 'name') <> 'string')
+       OR (e.value ? 'names' AND (pg_catalog.jsonb_typeof(e.value -> 'names') <> 'array'
+           OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(e.value -> 'names') x
+                       WHERE pg_catalog.jsonb_typeof(x) <> 'string')))
+       OR (e.value ? 'array' AND pg_catalog.jsonb_typeof(e.value -> 'array') <> 'boolean') THEN
+      PERFORM auth._raise(400, 'validation_failed', 'invalid attribute_mapping for key ' || e.key);
+    END IF;
+  END LOOP;
+  RETURN p;
+END $$;
+
+CREATE FUNCTION auth._saml_check_name_id_format(p text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF p IS NULL OR p = '' THEN
+    RETURN NULL;
+  END IF;
+  IF p NOT IN ('urn:oasis:names:tc:SAML:2.0:nameid-format:persistent',
+               'urn:oasis:names:tc:SAML:2.0:nameid-format:transient',
+               'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
+               'urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified') THEN
+    PERFORM auth._raise(400, 'validation_failed', 'name_id_format must be a SAML persistent, transient, emailAddress or unspecified NameID format');
+  END IF;
+  RETURN p;
+END $$;
+
+CREATE FUNCTION auth._sso_set_domains(p_provider uuid, p_domains text[]) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM auth.sso_domains WHERE sso_provider_id = p_provider AND NOT domain = ANY (p_domains);
+  IF EXISTS (SELECT 1 FROM auth.sso_domains WHERE domain = ANY (p_domains) AND sso_provider_id <> p_provider) THEN
+    PERFORM auth._raise(400, 'sso_domain_already_exists', 'SSO domain already assigned to another provider');
+  END IF;
+  INSERT INTO auth.sso_domains (sso_provider_id, domain)
+  SELECT p_provider, d FROM pg_catalog.unnest(p_domains) d
+  ON CONFLICT (domain) DO NOTHING;
+END $$;
+
+-- POST /admin/sso/providers
+CREATE FUNCTION auth._h_sso_provider_create(req jsonb) RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  b jsonb := req -> 'body';
+  m jsonb;
+  doms text[];
+  mapping jsonb;
+  nif text;
+  pid uuid;
+BEGIN
+  IF COALESCE(b ->> 'type', '') <> 'saml' THEN
+    PERFORM auth._raise(400, 'validation_failed', 'Only "saml" is supported for type');
+  END IF;
+  doms := auth._sso_domain_list(b -> 'domains');
+  mapping := auth._saml_check_mapping(b -> 'attribute_mapping');
+  nif := auth._saml_check_name_id_format(b ->> 'name_id_format');
+  m := auth._saml_load_metadata(b);
+  IF EXISTS (SELECT 1 FROM auth.saml_providers WHERE entity_id = m -> 'md' ->> 'entity_id') THEN
+    PERFORM auth._raise(422, 'saml_idp_already_exists', 'A SAML provider with this entity ID (' || (m -> 'md' ->> 'entity_id') || ') already exists');
+  END IF;
+  INSERT INTO auth.sso_providers (resource_id, disabled)
+  VALUES (NULLIF(b ->> 'resource_id', ''), COALESCE((b ->> 'disabled')::boolean, false))
+  RETURNING id INTO pid;
+  INSERT INTO auth.saml_providers (sso_provider_id, entity_id, metadata_xml, metadata_url, attribute_mapping,
+                                   name_id_format, sso_url, certificates, metadata_fetched_at)
+  VALUES (pid, m -> 'md' ->> 'entity_id', m ->> 'xml', m ->> 'url', mapping, nif, m -> 'md' ->> 'sso_redirect_url',
+          ARRAY(SELECT pg_catalog.jsonb_array_elements_text(m -> 'md' -> 'certificates')),
+          CASE WHEN m ->> 'url' IS NOT NULL THEN pg_catalog.now() END);
+  PERFORM auth._sso_set_domains(pid, doms);
+  RETURN auth._ok(auth._sso_provider_json(pid), 201);
+END $$;
+
+-- PUT /admin/sso/providers/{id}
+CREATE FUNCTION auth._h_sso_provider_update(req jsonb, p_id uuid) RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  b jsonb := req -> 'body';
+  s auth.saml_providers;
+  m jsonb;
+BEGIN
+  SELECT * INTO s FROM auth.saml_providers WHERE sso_provider_id = p_id FOR UPDATE;
+  IF NOT FOUND THEN
+    PERFORM auth._raise(404, 'sso_provider_not_found', 'SSO provider not found');
+  END IF;
+  IF b ? 'type' AND b ->> 'type' IS DISTINCT FROM 'saml' THEN
+    PERFORM auth._raise(400, 'validation_failed', 'Only "saml" is supported for type');
+  END IF;
+  IF NULLIF(b ->> 'metadata_xml', '') IS NOT NULL OR NULLIF(b ->> 'metadata_url', '') IS NOT NULL THEN
+    m := auth._saml_load_metadata(b);
+    IF m -> 'md' ->> 'entity_id' IS DISTINCT FROM s.entity_id THEN
+      PERFORM auth._raise(400, 'saml_entity_id_mismatch', 'The new metadata names a different entity ID; create a new provider instead');
+    END IF;
+    UPDATE auth.saml_providers
+       SET metadata_xml = m ->> 'xml', metadata_url = m ->> 'url', sso_url = m -> 'md' ->> 'sso_redirect_url',
+           certificates = ARRAY(SELECT pg_catalog.jsonb_array_elements_text(m -> 'md' -> 'certificates')),
+           metadata_fetched_at = CASE WHEN m ->> 'url' IS NOT NULL THEN pg_catalog.now() END,
+           updated_at = pg_catalog.now()
+     WHERE id = s.id;
+  END IF;
+  IF b ? 'attribute_mapping' THEN
+    UPDATE auth.saml_providers SET attribute_mapping = auth._saml_check_mapping(b -> 'attribute_mapping'),
+                                   updated_at = pg_catalog.now() WHERE id = s.id;
+  END IF;
+  IF b ? 'name_id_format' THEN
+    UPDATE auth.saml_providers SET name_id_format = auth._saml_check_name_id_format(b ->> 'name_id_format'),
+                                   updated_at = pg_catalog.now() WHERE id = s.id;
+  END IF;
+  IF b ? 'domains' THEN
+    PERFORM auth._sso_set_domains(p_id, auth._sso_domain_list(b -> 'domains'));
+  END IF;
+  UPDATE auth.sso_providers
+     SET disabled = CASE WHEN b ? 'disabled' THEN COALESCE((b ->> 'disabled')::boolean, false) ELSE disabled END,
+         resource_id = CASE WHEN b ? 'resource_id' THEN NULLIF(b ->> 'resource_id', '') ELSE resource_id END,
+         updated_at = pg_catalog.now()
+   WHERE id = p_id;
+  RETURN auth._ok(auth._sso_provider_json(p_id));
+END $$;
+
+-- Re-read metadata_url metadata older than saml_metadata_refresh seconds
+-- (certificate rotation); failures keep the current metadata.
+CREATE FUNCTION auth._saml_refresh_metadata(s auth.saml_providers) RETURNS auth.saml_providers
+LANGUAGE plpgsql AS $$
+DECLARE
+  m jsonb;
+  msg text;
+  secs int := auth._cfg_int('saml_metadata_refresh');
+BEGIN
+  IF s.metadata_url IS NULL OR secs <= 0
+     OR s.metadata_fetched_at > pg_catalog.now() - pg_catalog.make_interval(secs => secs) THEN
+    RETURN s;
+  END IF;
+  BEGIN
+    m := auth._saml_load_metadata(pg_catalog.jsonb_build_object('metadata_url', s.metadata_url));
+    IF m -> 'md' ->> 'entity_id' IS DISTINCT FROM s.entity_id THEN
+      RAISE EXCEPTION 'the metadata now names entity ID %', m -> 'md' ->> 'entity_id';
+    END IF;
+    UPDATE auth.saml_providers
+       SET metadata_xml = m ->> 'xml', sso_url = m -> 'md' ->> 'sso_redirect_url',
+           certificates = ARRAY(SELECT pg_catalog.jsonb_array_elements_text(m -> 'md' -> 'certificates')),
+           metadata_fetched_at = pg_catalog.now(), updated_at = pg_catalog.now()
+     WHERE id = s.id RETURNING * INTO s;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
+    RAISE WARNING 'pg_auth: refreshing SAML metadata of % failed: %', s.entity_id, msg;
+    UPDATE auth.saml_providers SET metadata_fetched_at = pg_catalog.now() WHERE id = s.id;
+  END;
+  RETURN s;
+END $$;
+
+-- ----------------------------------------------------------------
+-- Sign-in
+-- ----------------------------------------------------------------
+
+-- POST /sso
+CREATE FUNCTION auth._h_sso(req jsonb) RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  b jsonb := req -> 'body';
+  pid text := NULLIF(b ->> 'provider_id', '');
+  dom text := pg_catalog.lower(pg_catalog.btrim(NULLIF(b ->> 'domain', '')));
+  sp auth.sso_providers;
+  s auth.saml_providers;
+  flow uuid;
+  rs_id uuid;
+  req_id text := '_' || pg_catalog.encode(@extschema:pgcrypto@.gen_random_bytes(20), 'hex');
+  xml text;
+  q text;
+  key text := auth._cfg('saml_private_key');
+  url text;
+BEGIN
+  PERFORM auth._saml_check();
+  IF (pid IS NULL) = (dom IS NULL) THEN
+    PERFORM auth._raise(400, 'validation_failed', 'Only one of provider_id or domain supported');
+  END IF;
+  IF pid IS NOT NULL THEN
+    IF pid !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+      PERFORM auth._raise(400, 'validation_failed', 'provider_id must be a UUID');
+    END IF;
+    SELECT * INTO sp FROM auth.sso_providers WHERE id = pid::uuid;
+  ELSE
+    SELECT p.* INTO sp FROM auth.sso_providers p JOIN auth.sso_domains d ON d.sso_provider_id = p.id
+     WHERE d.domain = dom;
+  END IF;
+  IF sp.id IS NULL OR sp.disabled THEN
+    PERFORM auth._raise(404, 'sso_provider_not_found', 'No SSO provider assigned for this domain');
+  END IF;
+  SELECT * INTO s FROM auth.saml_providers WHERE sso_provider_id = sp.id;
+  s := auth._saml_refresh_metadata(s);
+
+  DELETE FROM auth.saml_relay_states
+   WHERE created_at < pg_catalog.now() - pg_catalog.make_interval(secs => auth._cfg_int('saml_relay_state_validity'));
+  flow := auth._pkce_flow(b, 'sso/saml');
+  INSERT INTO auth.saml_relay_states (sso_provider_id, request_id, redirect_to, flow_state_id)
+  VALUES (sp.id, req_id, auth._redirect_target(b ->> 'redirect_to'), flow)
+  RETURNING id INTO rs_id;
+
+  xml := '<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"'
+      || ' xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"'
+      || ' ID="' || req_id || '" Version="2.0"'
+      || ' IssueInstant="' || pg_catalog.to_char(pg_catalog.now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') || '"'
+      || ' Destination="' || auth._html_escape(s.sso_url) || '"'
+      || ' AssertionConsumerServiceURL="' || auth._html_escape(auth._saml_acs_url()) || '"'
+      || ' ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST">'
+      || '<saml:Issuer>' || auth._html_escape(auth._saml_entity_id()) || '</saml:Issuer>'
+      || '<samlp:NameIDPolicy'
+      || CASE WHEN s.name_id_format IS NOT NULL THEN ' Format="' || auth._html_escape(s.name_id_format) || '"' ELSE '' END
+      || ' AllowCreate="true"/>'
+      || '</samlp:AuthnRequest>';
+  q := 'SAMLRequest=' || auth._urlencode(pg_catalog.translate(pg_catalog.encode(
+          auth._deflate_stored(pg_catalog.convert_to(xml, 'UTF8')), 'base64'), E'\n', ''))
+       || '&RelayState=' || auth._urlencode(rs_id::text);
+  IF key <> '' THEN
+    q := q || '&SigAlg=' || auth._urlencode('http://www.w3.org/2001/04/xmldsig-more#rsa-sha256');
+    q := q || '&Signature=' || auth._urlencode(auth._saml_sign(q, key));
+  END IF;
+  url := s.sso_url || CASE WHEN pg_catalog.strpos(s.sso_url, '?') > 0 THEN '&' ELSE '?' END || q;
+  IF COALESCE(b ->> 'skip_http_redirect', 'false') = 'true' THEN
+    RETURN auth._ok(pg_catalog.jsonb_build_object('url', url));
+  END IF;
+  RETURN auth._redirect(url, 303);
+END $$;
+
+-- GET /sso/saml/metadata
+CREATE FUNCTION auth._h_saml_metadata(req jsonb) RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  cert text := pg_catalog.regexp_replace(auth._cfg('saml_certificate'), '-----[A-Z0-9 ]+-----|\s', '', 'g');
+  signed boolean := auth._cfg('saml_private_key') <> '' AND cert <> '';
+  xml text;
+BEGIN
+  PERFORM auth._saml_check();
+  xml := '<?xml version="1.0" encoding="UTF-8"?>' || E'\n'
+      || '<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata"'
+      || ' entityID="' || auth._html_escape(auth._saml_entity_id()) || '">'
+      || '<md:SPSSODescriptor AuthnRequestsSigned="' || CASE WHEN signed THEN 'true' ELSE 'false' END || '"'
+      || ' WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">'
+      || CASE WHEN signed THEN
+           '<md:KeyDescriptor use="signing"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">'
+           || '<ds:X509Data><ds:X509Certificate>' || auth._html_escape(cert) || '</ds:X509Certificate></ds:X509Data>'
+           || '</ds:KeyInfo></md:KeyDescriptor>' ELSE '' END
+      || '<md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>'
+      || '<md:NameIDFormat>urn:oasis:names:tc:SAML:2.0:nameid-format:persistent</md:NameIDFormat>'
+      || '<md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"'
+      || ' Location="' || auth._html_escape(auth._saml_acs_url()) || '" index="0" isDefault="true"/>'
+      || '</md:SPSSODescriptor></md:EntityDescriptor>' || E'\n';
+  RETURN auth._ok(pg_catalog.to_jsonb(xml), 200,
+                  pg_catalog.jsonb_build_object('Content-Type', 'application/xml; charset=utf-8')
+                  || CASE WHEN COALESCE(req -> 'query' ->> 'download', '') IN ('true', '1')
+                          THEN '{"Content-Disposition": "attachment; filename=\"metadata.xml\""}'::jsonb
+                          ELSE '{}'::jsonb END);
+END $$;
+
+-- Protocol checks of a verified response; (NULL, NULL) when it is acceptable.
+CREATE FUNCTION auth._saml_check_response(r jsonb, s auth.saml_providers, p_request_id text,
+                                          OUT code text, OUT msg text)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  a jsonb := r -> 'assertion';
+  c jsonb := a -> 'conditions';
+  skew interval := pg_catalog.make_interval(secs => auth._cfg_int('saml_clock_skew'));
+  now_ts timestamptz := pg_catalog.now();
+  acs text := auth._saml_acs_url();
+  sp text := auth._saml_entity_id();
+  sc jsonb;
+  ok boolean := false;
+  ar jsonb;
+BEGIN
+  IF r ->> 'status' IS DISTINCT FROM 'urn:oasis:names:tc:SAML:2.0:status:Success' THEN
+    code := 'saml_authentication_failed';
+    msg := 'The identity provider did not sign the user in: '
+           || pg_catalog.regexp_replace(COALESCE(r ->> 'status_detail', r ->> 'status', 'no status'), '^.*:', '')
+           || COALESCE(' (' || pg_catalog.left(r ->> 'status_message', 200) || ')', '');
+    RETURN;
+  END IF;
+  code := 'saml_assertion_invalid';
+  IF r ->> 'issuer' IS NOT NULL AND r ->> 'issuer' <> s.entity_id THEN
+    msg := 'SAML Response issuer does not match the provider'; RETURN;
+  END IF;
+  IF a ->> 'issuer' IS DISTINCT FROM s.entity_id THEN
+    msg := 'SAML Assertion issuer does not match the provider'; RETURN;
+  END IF;
+  IF r ->> 'destination' IS DISTINCT FROM acs
+     AND (r ->> 'destination' IS NOT NULL OR (r ->> 'response_signed')::boolean) THEN
+    msg := 'SAML Response Destination is not this service''s ACS URL'; RETURN;
+  END IF;
+  IF r ->> 'in_response_to' IS DISTINCT FROM p_request_id AND r ->> 'in_response_to' IS NOT NULL THEN
+    msg := 'SAML Response InResponseTo does not match the request'; RETURN;
+  END IF;
+  IF COALESCE(a ->> 'id', '') = '' THEN
+    msg := 'SAML Assertion has no ID'; RETURN;
+  END IF;
+  IF COALESCE(pg_catalog.btrim(a ->> 'name_id'), '') = '' OR pg_catalog.length(a ->> 'name_id') > 1024 THEN
+    code := 'saml_assertion_no_user_id';
+    msg := 'SAML Assertion has no usable NameID'; RETURN;
+  END IF;
+
+  -- a bearer SubjectConfirmation for this ACS, in time, for this request
+  FOR sc IN SELECT x FROM pg_catalog.jsonb_array_elements(a -> 'subject_confirmations') x LOOP
+    CONTINUE WHEN sc ->> 'method' IS DISTINCT FROM 'urn:oasis:names:tc:SAML:2.0:cm:bearer';
+    CONTINUE WHEN sc ->> 'recipient' IS DISTINCT FROM acs;
+    CONTINUE WHEN auth._saml_time(sc ->> 'not_on_or_after') IS NULL
+               OR auth._saml_time(sc ->> 'not_on_or_after') <= now_ts - skew;
+    CONTINUE WHEN sc ->> 'not_before' IS NOT NULL
+              AND COALESCE(auth._saml_time(sc ->> 'not_before') > now_ts + skew, true);
+    CONTINUE WHEN sc ->> 'in_response_to' IS DISTINCT FROM p_request_id;
+    ok := true;
+    EXIT;
+  END LOOP;
+  IF NOT ok THEN
+    msg := 'SAML Assertion has no valid bearer SubjectConfirmation (Recipient, NotOnOrAfter, InResponseTo)'; RETURN;
+  END IF;
+  IF p_request_id IS NOT NULL AND r ->> 'in_response_to' IS NULL
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(a -> 'subject_confirmations') x
+                      WHERE x ->> 'in_response_to' = p_request_id) THEN
+    msg := 'SAML Response does not answer the request'; RETURN;
+  END IF;
+
+  IF c IS NULL OR pg_catalog.jsonb_typeof(c) <> 'object' THEN
+    msg := 'SAML Assertion has no Conditions'; RETURN;
+  END IF;
+  IF (c ->> 'not_before' IS NOT NULL AND COALESCE(auth._saml_time(c ->> 'not_before') > now_ts + skew, true))
+     OR (c ->> 'not_on_or_after' IS NOT NULL AND COALESCE(auth._saml_time(c ->> 'not_on_or_after') <= now_ts - skew, true)) THEN
+    code := 'saml_assertion_expired';
+    msg := 'SAML Assertion is not valid at this time (Conditions NotBefore/NotOnOrAfter)'; RETURN;
+  END IF;
+  IF pg_catalog.jsonb_array_length(COALESCE(c -> 'audience_restrictions', '[]')) = 0 THEN
+    msg := 'SAML Assertion has no AudienceRestriction'; RETURN;
+  END IF;
+  FOR ar IN SELECT x FROM pg_catalog.jsonb_array_elements(c -> 'audience_restrictions') x LOOP
+    IF NOT ar @> pg_catalog.jsonb_build_array(sp) THEN
+      msg := 'SAML Assertion is not meant for this service (Audience)'; RETURN;
+    END IF;
+  END LOOP;
+  code := NULL;
+END $$;
+
+-- Find or create the user of a verified assertion.
+CREATE FUNCTION auth._saml_user(s auth.saml_providers, a jsonb, req jsonb) RETURNS auth.users
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_provider text := 'sso:' || s.sso_provider_id;
+  name_id text := pg_catalog.btrim(a ->> 'name_id');
+  attrs jsonb := '{}';
+  at jsonb;
+  mapping jsonb := s.attribute_mapping -> 'keys';
+  claims jsonb := '{}';
+  e record;
+  vals jsonb;
+  nm text;
+  v_email text;
+  prof jsonb;
+  ident auth.identities;
+  u auth.users;
+BEGIN
+  FOR at IN SELECT x FROM pg_catalog.jsonb_array_elements(COALESCE(a -> 'attributes', '[]')) x LOOP
+    IF at ->> 'name' IS NOT NULL AND NOT attrs ? (at ->> 'name') THEN
+      attrs := attrs || pg_catalog.jsonb_build_object(at ->> 'name', at -> 'values');
+    END IF;
+    IF at ->> 'friendly_name' IS NOT NULL AND NOT attrs ? (at ->> 'friendly_name') THEN
+      attrs := attrs || pg_catalog.jsonb_build_object(at ->> 'friendly_name', at -> 'values');
+    END IF;
+  END LOOP;
+
+  IF mapping IS NOT NULL AND pg_catalog.jsonb_typeof(mapping) = 'object' THEN
+    FOR e IN SELECT * FROM pg_catalog.jsonb_each(mapping) LOOP
+      vals := NULL;
+      FOR nm IN SELECT e.value ->> 'name' WHERE e.value ? 'name'
+                UNION ALL SELECT pg_catalog.jsonb_array_elements_text(COALESCE(e.value -> 'names', '[]')) LOOP
+        IF attrs ? nm AND pg_catalog.jsonb_array_length(attrs -> nm) > 0 THEN
+          vals := attrs -> nm;
+          EXIT;
+        END IF;
+      END LOOP;
+      IF vals IS NOT NULL THEN
+        claims := claims || pg_catalog.jsonb_build_object(e.key,
+                    CASE WHEN COALESCE((e.value ->> 'array')::boolean, false) THEN vals ELSE vals -> 0 END);
+      ELSIF e.value ? 'default' THEN
+        claims := claims || pg_catalog.jsonb_build_object(e.key, e.value -> 'default');
+      END IF;
+    END LOOP;
+  ELSE
+    -- no mapping: every attribute (one value: a string, several: an array)
+    SELECT COALESCE(pg_catalog.jsonb_object_agg(x.key, CASE WHEN pg_catalog.jsonb_array_length(x.value) = 1
+                                                             THEN x.value -> 0 ELSE x.value END), '{}')
+      INTO claims
+      FROM (SELECT * FROM pg_catalog.jsonb_each(attrs) LIMIT 100) x
+     WHERE pg_catalog.jsonb_array_length(x.value) > 0;
+  END IF;
+
+  v_email := CASE WHEN pg_catalog.jsonb_typeof(claims -> 'email') = 'string' THEN claims ->> 'email' END;
+  IF v_email IS NULL THEN
+    SELECT attrs -> n ->> 0 INTO v_email
+      FROM pg_catalog.unnest(ARRAY['email', 'mail', 'Email', 'emailAddress',
+                                   'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress',
+                                   'urn:oid:0.9.2342.19200300.100.1.3']) WITH ORDINALITY AS t(n, o)
+     WHERE attrs ? n ORDER BY o LIMIT 1;
+  END IF;
+  IF v_email IS NULL AND (a ->> 'name_id_format' = 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress'
+                          OR name_id ~ '^[^@\s]+@[^@\s]+\.[^@\s.]+$') THEN
+    v_email := name_id;
+  END IF;
+  v_email := pg_catalog.lower(pg_catalog.btrim(v_email));
+  IF v_email IS NOT NULL AND (pg_catalog.length(v_email) > 255
+       OR v_email !~ '^[^@\s<>(),;:"\[\]\\]+@[^@\s<>(),;:"\[\]\\]+\.[^@\s<>(),;:"\[\]\\.]+$') THEN
+    v_email := NULL;
+  END IF;
+
+  prof := claims || auth._strip_nulls(pg_catalog.jsonb_build_object(
+            'iss', s.entity_id, 'sub', name_id, 'provider_id', name_id,
+            'email', v_email, 'email_verified', v_email IS NOT NULL, 'phone_verified', false,
+            'custom_claims', claims));
+
+  SELECT * INTO ident FROM auth.identities WHERE provider = v_provider AND provider_id = name_id;
+  IF ident.id IS NOT NULL THEN
+    u := auth._get_user(ident.user_id);
+    IF u.id IS NULL OR u.deleted_at IS NOT NULL THEN
+      PERFORM auth._raise(404, 'user_not_found', 'User not found');
+    END IF;
+  ELSE
+    IF auth._cfg_bool('disable_signup') THEN
+      PERFORM auth._raise(422, 'signup_disabled', 'Signups not allowed for this instance');
+    END IF;
+    u := auth._create_user(CASE WHEN v_email IS NOT NULL AND NOT EXISTS
+                                  (SELECT 1 FROM auth.users WHERE email = v_email AND deleted_at IS NULL)
+                                THEN v_email END,
+                           NULL, NULL, prof, '{}', v_provider, true, false);
+    UPDATE auth.users SET is_sso_user = true WHERE id = u.id RETURNING * INTO u;
+    PERFORM auth._audit('user_signedup', u, req, pg_catalog.jsonb_build_object('provider', v_provider));
+  END IF;
+  INSERT INTO auth.identities (provider_id, user_id, identity_data, provider, last_sign_in_at)
+  VALUES (name_id, u.id, prof, v_provider, pg_catalog.now())
+  ON CONFLICT (provider_id, provider) DO UPDATE
+    SET identity_data = EXCLUDED.identity_data, last_sign_in_at = pg_catalog.now(), updated_at = pg_catalog.now();
+  UPDATE auth.users
+     SET raw_app_meta_data = auth._add_provider(raw_app_meta_data, v_provider),
+         raw_user_meta_data = raw_user_meta_data || prof,
+         email = CASE WHEN v_email IS NOT NULL AND email IS DISTINCT FROM v_email
+                       AND NOT EXISTS (SELECT 1 FROM auth.users o WHERE o.email = v_email AND o.deleted_at IS NULL)
+                      THEN v_email ELSE email END,
+         email_confirmed_at = CASE WHEN v_email IS NOT NULL AND email_confirmed_at IS NULL THEN pg_catalog.now()
+                                   ELSE email_confirmed_at END,
+         updated_at = pg_catalog.now()
+   WHERE id = u.id RETURNING * INTO u;
+  RETURN u;
+END $$;
+
+-- A failed sign-in: back to the application when we know where, else an error.
+CREATE FUNCTION auth._saml_fail(p_redirect text, p_pkce boolean, p_code text, p_msg text) RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  r auth.http_response;
+BEGIN
+  RAISE LOG 'pg_auth: SAML sign-in rejected: %', p_msg;
+  IF p_redirect IS NULL THEN
+    RETURN auth._err(400, p_code, p_msg);
+  END IF;
+  r := auth._oauth_error(p_redirect, p_pkce, p_code, p_msg);
+  r.status := 303;               -- answering a POST
+  RETURN r;
+END $$;
+
+-- POST /sso/saml/acs
+CREATE FUNCTION auth._h_saml_acs(req jsonb) RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  b jsonb := req -> 'body';
+  resp text := b ->> 'SAMLResponse';
+  relay text := b ->> 'RelayState';
+  max_size int := auth._cfg_int('saml_max_response_size');
+  peek jsonb;
+  r jsonb;
+  a jsonb;
+  rs auth.saml_relay_states;
+  s auth.saml_providers;
+  sp auth.sso_providers;
+  redirect text;
+  pkce boolean := false;
+  chk record;
+  exp_at timestamptz;
+  u auth.users;
+  code text;
+  sess jsonb;
+  msg text;
+BEGIN
+  PERFORM auth._saml_check();
+  IF COALESCE(resp, '') = '' THEN
+    RETURN auth._err(400, 'validation_failed', 'SAMLResponse is missing');
+  END IF;
+  IF pg_catalog.octet_length(resp) > max_size THEN
+    RETURN auth._err(400, 'validation_failed', 'SAMLResponse is larger than saml_max_response_size');
+  END IF;
+  IF pg_catalog.length(COALESCE(relay, '')) > 2048 THEN
+    RETURN auth._err(400, 'validation_failed', 'RelayState is too long');
+  END IF;
+
+  -- the request this answers (consumed whatever the outcome)
+  IF relay ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+    DELETE FROM auth.saml_relay_states WHERE id = relay::uuid RETURNING * INTO rs;
+  END IF;
+  BEGIN
+    peek := auth._saml_verify_response(resp, NULL, false, max_size);
+  EXCEPTION WHEN SQLSTATE 'SAML0' OR character_not_in_repertoire OR untranslatable_character THEN
+    GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
+    RETURN auth._saml_fail(rs.redirect_to, rs.flow_state_id IS NOT NULL, 'saml_response_invalid', msg);
+  END;
+  IF rs.id IS NULL AND peek ->> 'in_response_to' IS NOT NULL THEN
+    DELETE FROM auth.saml_relay_states WHERE request_id = peek ->> 'in_response_to' RETURNING * INTO rs;
+    IF rs.id IS NULL THEN
+      RETURN auth._saml_fail(NULL, false, 'saml_relay_state_not_found',
+                             'SAML response to an unknown, expired or already used request');
+    END IF;
+  END IF;
+
+  IF rs.id IS NOT NULL THEN
+    redirect := rs.redirect_to;
+    pkce := rs.flow_state_id IS NOT NULL;
+    IF rs.created_at < pg_catalog.now() - pg_catalog.make_interval(secs => auth._cfg_int('saml_relay_state_validity')) THEN
+      RETURN auth._saml_fail(redirect, pkce, 'saml_relay_state_expired', 'SAML relay state has expired');
+    END IF;
+    SELECT * INTO s FROM auth.saml_providers WHERE sso_provider_id = rs.sso_provider_id;
+  ELSE
+    -- unsolicited (IdP-initiated): RelayState, if any, is where to go
+    IF NOT auth._cfg_bool('saml_allow_idp_initiated') THEN
+      RETURN auth._saml_fail(NULL, false, 'saml_relay_state_not_found',
+                             'Unsolicited (IdP-initiated) SAML responses are not accepted (saml_allow_idp_initiated)');
+    END IF;
+    redirect := auth._redirect_target(relay);
+    SELECT * INTO s FROM auth.saml_providers WHERE entity_id = COALESCE(peek ->> 'issuer', peek ->> 'assertion_issuer');
+  END IF;
+  SELECT * INTO sp FROM auth.sso_providers WHERE id = s.sso_provider_id;
+  IF s.id IS NULL OR sp.disabled THEN
+    RETURN auth._saml_fail(redirect, pkce, 'saml_idp_not_found', 'Unknown or disabled SAML identity provider');
+  END IF;
+
+  BEGIN
+    r := auth._saml_verify_response(resp, s.certificates, auth._cfg_bool('saml_allow_sha1'), max_size);
+  EXCEPTION WHEN SQLSTATE 'SAML0' OR character_not_in_repertoire OR untranslatable_character THEN
+    GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
+    RETURN auth._saml_fail(redirect, pkce, 'saml_response_invalid', msg);
+  END;
+  SELECT * INTO chk FROM auth._saml_check_response(r, s, rs.request_id);
+  IF chk.code IS NOT NULL THEN
+    RETURN auth._saml_fail(redirect, pkce, chk.code, chk.msg);
+  END IF;
+  a := r -> 'assertion';
+
+  -- replay cache: an assertion is accepted once
+  DELETE FROM auth.saml_assertions WHERE expires_at < pg_catalog.now();
+  exp_at := GREATEST(auth._saml_time(a -> 'conditions' ->> 'not_on_or_after'),
+                     (SELECT max(auth._saml_time(x ->> 'not_on_or_after'))
+                        FROM pg_catalog.jsonb_array_elements(a -> 'subject_confirmations') x),
+                     pg_catalog.now())
+            + pg_catalog.make_interval(secs => auth._cfg_int('saml_clock_skew')) + interval '1 minute';
+  INSERT INTO auth.saml_assertions (sso_provider_id, assertion_id, expires_at)
+  VALUES (s.sso_provider_id, a ->> 'id', exp_at)
+  ON CONFLICT DO NOTHING;
+  IF NOT FOUND THEN
+    RETURN auth._saml_fail(redirect, pkce, 'saml_assertion_replayed', 'SAML Assertion has already been used');
+  END IF;
+
+  BEGIN
+    u := auth._saml_user(s, a, req);
+    IF pkce THEN
+      code := auth._pkce_code(rs.flow_state_id, u.id, 'sso/saml');
+      IF code IS NULL THEN
+        PERFORM auth._raise(400, 'flow_state_not_found', 'PKCE flow state not found');
+      END IF;
+    ELSE
+      sess := auth._issue_session(u, 'sso/saml', req);
+    END IF;
+  EXCEPTION WHEN SQLSTATE 'AUTHE' THEN
+    GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
+    RETURN auth._saml_fail(redirect, pkce, 'access_denied', msg);
+  END;
+  IF pkce THEN
+    RETURN auth._redirect(auth._url_with_query(redirect, pg_catalog.jsonb_build_object('code', code)), 303);
+  END IF;
+  RETURN auth._redirect(auth._url_with_fragment(redirect, pg_catalog.jsonb_build_object(
+    'access_token', sess ->> 'access_token', 'expires_at', sess ->> 'expires_at', 'expires_in', sess ->> 'expires_in',
+    'refresh_token', sess ->> 'refresh_token', 'token_type', 'bearer')), 303);
+END $$;
+
+-- /sso, /sso/saml/*, /saml/* and /admin/sso/providers
+CREATE FUNCTION auth._saml_route(m text, path text, req jsonb) RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  ids text[];
+  dj jsonb;
+BEGIN
+  IF path LIKE '/admin/%' THEN
+    PERFORM auth._require_admin(req);
+    PERFORM auth._saml_check();
+    IF path = '/admin/sso/providers' THEN
+      IF m = 'GET' THEN
+        RETURN auth._ok(pg_catalog.jsonb_build_object('items',
+          (SELECT COALESCE(pg_catalog.jsonb_agg(auth._sso_provider_json(p.id) ORDER BY p.created_at, p.id), '[]')
+             FROM auth.sso_providers p
+            WHERE req -> 'query' ->> 'resource_id' IS NULL OR p.resource_id = req -> 'query' ->> 'resource_id')));
+      END IF;
+      IF m = 'POST' THEN RETURN auth._h_sso_provider_create(req); END IF;
+    END IF;
+    ids := pg_catalog.regexp_match(path, '^/admin/sso/providers/([0-9a-fA-F-]{36})$');
+    IF ids IS NOT NULL THEN
+      dj := auth._sso_provider_json(ids[1]::uuid);
+      IF dj IS NULL THEN
+        RETURN auth._err(404, 'sso_provider_not_found', 'SSO provider not found');
+      END IF;
+      IF m = 'GET' THEN RETURN auth._ok(dj); END IF;
+      IF m = 'PUT' THEN RETURN auth._h_sso_provider_update(req, ids[1]::uuid); END IF;
+      IF m = 'DELETE' THEN
+        DELETE FROM auth.sso_providers WHERE id = ids[1]::uuid;
+        RETURN auth._ok(dj);
+      END IF;
+    END IF;
+    RETURN auth._err(404, 'not_found', 'Not found');
+  END IF;
+  IF m = 'POST' AND path = '/sso' THEN RETURN auth._h_sso(req); END IF;
+  IF m = 'GET' AND path IN ('/sso/saml/metadata', '/saml/metadata') THEN RETURN auth._h_saml_metadata(req); END IF;
+  IF m = 'POST' AND path IN ('/sso/saml/acs', '/saml/acs') THEN RETURN auth._h_saml_acs(req); END IF;
+  RETURN auth._err(404, 'not_found', 'Not found');
+END $$;
 
 -- ----------------------------------------------------------------
 -- Privileges

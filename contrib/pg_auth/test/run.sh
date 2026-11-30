@@ -16,9 +16,21 @@
 # provider secret was logged.  Nothing leaves the machine.
 #
 # Set PYTHON to a Python with supabase-py installed to also run e2e_py.py.
+#
+# SAML 2.0 SSO (saml_e2e.mjs) runs when SAML_PYTHON (default: python3) can
+# import signxml, lxml and cryptography, e.g.
+#   python3 -m venv /tmp/saml-venv && /tmp/saml-venv/bin/pip install signxml lxml cryptography
+#   SAML_PYTHON=/tmp/saml-venv/bin/python ./run.sh
+# It starts a local identity provider (saml_idp.py) on a free loopback port.
 set -e
 cd "$(dirname "$0")"
 [ -d node_modules ] || npm install --no-audit --no-fund
 node --test --test-concurrency=1 e2e_mfa.mjs
 node --test --test-concurrency=1 e2e.mjs
 if [ -n "$PYTHON" ]; then "$PYTHON" e2e_py.py; fi
+SAML_PYTHON=${SAML_PYTHON:-python3}
+if "$SAML_PYTHON" -c 'import signxml, lxml, cryptography' 2>/dev/null; then
+  SAML_PYTHON="$SAML_PYTHON" node --test --test-concurrency=1 saml_e2e.mjs
+else
+  echo "skipping saml_e2e.mjs: $SAML_PYTHON cannot import signxml, lxml and cryptography (set SAML_PYTHON)"
+fi

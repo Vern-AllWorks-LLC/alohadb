@@ -4,6 +4,7 @@ pg_auth_sources = files(
   'pg_auth.c',
   'auth_cbor.c',
   'auth_webauthn.c',
+  'auth_saml.c',
 )
 
 if host_system == 'windows'
@@ -20,6 +21,11 @@ endif
 # OpenSSL (optional): WebAuthn verification
 if ssl.found()
   pg_auth_deps += ssl
+endif
+
+# libxml2 + OpenSSL (optional): SAML 2.0 single sign-on
+if libxml.found() and libxml.version().version_compare('>=2.9') and ssl.found() and ssl_library == 'openssl'
+  pg_auth_deps += [libxml, ssl, declare_dependency(compile_args: ['-DUSE_PG_AUTH_SAML'])]
 endif
 
 pg_auth = shared_module('pg_auth',
@@ -45,6 +51,7 @@ tests += {
     'sql': [
       'pg_auth',
       'pg_auth_webauthn',
+      'pg_auth_saml',
     ],
   },
 }
