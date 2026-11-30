@@ -107,6 +107,28 @@ SELECT count(*) FROM agentmem_ingest(
     tenant_id => 'ingest', user_id => 'maria');
 SELECT current_setting('test.input') AS rendered;
 
+-- ---------------- ending relations ----------------
+SELECT r.id AS works_rel FROM agentmem_entity_relations r JOIN agentmem_entities d ON d.id = r.dst_id
+ WHERE r.relation = 'works_at' AND d.name = 'Acme Corp' AND r.source ->> 'via' = 'agentmem_ingest' \gset
+SELECT agentmem_remember(tenant_id => 'other', content => 'Zed works at Globex', entities => '["Zed"]') AS zed \gset
+SELECT agentmem_link('Zed', 'works_at', 'Globex', tenant_id => 'other') AS other_rel \gset
+SELECT action, regexp_replace(content, '\d+', 'N') AS content, regexp_replace(coalesce(reason, ''), '\d+', 'N') AS reason
+  FROM agentmem_ingest(format($$Maria left Acme.
+EXTRACT: {"memories": [], "relations": [
+  {"action": "end", "id": %s, "source": "Maria Lopez", "relation": "works_at", "target": "Acme Corp"},
+  {"action": "end", "id": %s, "source": "Zed", "relation": "works_at", "target": "Globex"},
+  {"action": "end", "id": 0, "source": "x", "relation": "y", "target": "z"},
+  {"action": "rename", "id": 0, "source": "x", "relation": "y", "target": "z"}]}$$, :works_rel, :other_rel),
+       tenant_id => 'ingest', user_id => 'maria');
+-- the extractor was shown Maria's current relations (not the other tenant's)
+SELECT (SELECT jsonb_agg(e - 'id' ORDER BY e ->> 'relation') FROM jsonb_array_elements(current_setting('test.ctx')::jsonb -> 'relations') e) AS shown_relations;
+SELECT valid_to IS NOT NULL AS ended FROM agentmem_entity_relations WHERE id = :works_rel;
+SELECT valid_to IS NULL AS untouched FROM agentmem_entity_relations WHERE id = :other_rel;
+-- ending again: no longer shown
+SELECT action, regexp_replace(coalesce(reason, ''), '\d+', 'N') AS reason
+  FROM agentmem_ingest(format('EXTRACT: {"memories": [], "relations": [{"action": "end", "id": %s, "source": "Maria Lopez", "relation": "works_at", "target": "Acme Corp"}]}', :works_rel),
+                       tenant_id => 'ingest', user_id => 'maria');
+
 -- ---------------- errors ----------------
 SELECT * FROM agentmem_ingest('   ');
 SELECT * FROM agentmem_ingest('EXTRACT: [1, 2]');

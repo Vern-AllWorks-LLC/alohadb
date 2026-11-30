@@ -212,23 +212,72 @@ SELECT current_setting('test.input') AS rendered;
  user: EXTRACT: {"memories": [], "relations": []}
 (1 row)
 
+-- ---------------- ending relations ----------------
+SELECT r.id AS works_rel FROM agentmem_entity_relations r JOIN agentmem_entities d ON d.id = r.dst_id
+ WHERE r.relation = 'works_at' AND d.name = 'Acme Corp' AND r.source ->> 'via' = 'agentmem_ingest' \gset
+SELECT agentmem_remember(tenant_id => 'other', content => 'Zed works at Globex', entities => '["Zed"]') AS zed \gset
+SELECT agentmem_link('Zed', 'works_at', 'Globex', tenant_id => 'other') AS other_rel \gset
+SELECT action, regexp_replace(content, '\d+', 'N') AS content, regexp_replace(coalesce(reason, ''), '\d+', 'N') AS reason
+  FROM agentmem_ingest(format($$Maria left Acme.
+EXTRACT: {"memories": [], "relations": [
+  {"action": "end", "id": %s, "source": "Maria Lopez", "relation": "works_at", "target": "Acme Corp"},
+  {"action": "end", "id": %s, "source": "Zed", "relation": "works_at", "target": "Globex"},
+  {"action": "end", "id": 0, "source": "x", "relation": "y", "target": "z"},
+  {"action": "rename", "id": 0, "source": "x", "relation": "y", "target": "z"}]}$$, :works_rel, :other_rel),
+       tenant_id => 'ingest', user_id => 'maria');
+ action  |               content               |                                      reason                                      
+---------+-------------------------------------+----------------------------------------------------------------------------------
+ unlink  | Maria Lopez -[works_at]-> Acme Corp | 
+ skipped | Zed -[works_at]-> Globex            | end of relation N refused: it was not among the relations shown to the extractor
+ skipped | x -[y]-> z                          | end of relation N refused: it was not among the relations shown to the extractor
+ skipped | x -[y]-> z                          | unknown relation action "rename"
+(4 rows)
+
+-- the extractor was shown Maria's current relations (not the other tenant's)
+SELECT (SELECT jsonb_agg(e - 'id' ORDER BY e ->> 'relation') FROM jsonb_array_elements(current_setting('test.ctx')::jsonb -> 'relations') e) AS shown_relations;
+                                                                  shown_relations                                                                  
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ [{"source": "Maria Lopez", "target": "Berlin", "relation": "lives_in"}, {"source": "Maria Lopez", "target": "Acme Corp", "relation": "works_at"}]
+(1 row)
+
+SELECT valid_to IS NOT NULL AS ended FROM agentmem_entity_relations WHERE id = :works_rel;
+ ended 
+-------
+ t
+(1 row)
+
+SELECT valid_to IS NULL AS untouched FROM agentmem_entity_relations WHERE id = :other_rel;
+ untouched 
+-----------
+ t
+(1 row)
+
+-- ending again: no longer shown
+SELECT action, regexp_replace(coalesce(reason, ''), '\d+', 'N') AS reason
+  FROM agentmem_ingest(format('EXTRACT: {"memories": [], "relations": [{"action": "end", "id": %s, "source": "Maria Lopez", "relation": "works_at", "target": "Acme Corp"}]}', :works_rel),
+                       tenant_id => 'ingest', user_id => 'maria');
+ action  |                                      reason                                      
+---------+----------------------------------------------------------------------------------
+ skipped | end of relation N refused: it was not among the relations shown to the extractor
+(1 row)
+
 -- ---------------- errors ----------------
 SELECT * FROM agentmem_ingest('   ');
 ERROR:  nothing to ingest: input and messages are both empty
-CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 36 at RAISE
+CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 39 at RAISE
 SELECT * FROM agentmem_ingest('EXTRACT: [1, 2]');
 ERROR:  extractor public.test_extractor returned an invalid result
 DETAIL:  [1, 2]
 HINT:  Expected {"memories": [...], "relations": [...]}; see agentmem_extraction_schema().
-CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 76 at RAISE
+CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 103 at RAISE
 SELECT * FROM agentmem_ingest('EXTRACT: {"memories": {"a": 1}}');
 ERROR:  extractor public.test_extractor returned an invalid result
 DETAIL:  {"memories": {"a": 1}}
 HINT:  Expected {"memories": [...], "relations": [...]}; see agentmem_extraction_schema().
-CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 76 at RAISE
+CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 103 at RAISE
 SELECT * FROM agentmem_ingest(messages => '{"role": "user"}');
 ERROR:  messages must be a jsonb array of {"role": ..., "content": ...} objects
-CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 30 at RAISE
+CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 33 at RAISE
 -- the built-in LLM extractor needs pg_nl2sql
 SELECT agentmem_configure(extractor => '') ->> 'extractor' AS extractor;
  extractor 
@@ -238,6 +287,6 @@ SELECT agentmem_configure(extractor => '') ->> 'extractor' AS extractor;
 
 SELECT * FROM agentmem_ingest('hello', tenant_id => 'ingest');
 ERROR:  agentmem_ingest() needs an extractor: install pg_nl2sql (CREATE EXTENSION pg_nl2sql) and set pg_nl2sql.endpoint / pg_nl2sql.api_key, or configure your own with agentmem_configure(extractor => ...)
-CONTEXT:  PL/pgSQL function agentmem_extract_llm(text,jsonb) line 14 at RAISE
+CONTEXT:  PL/pgSQL function agentmem_extract_llm(text,jsonb) line 15 at RAISE
 SQL statement "SELECT public.agentmem_extract_llm($1, $2)"
-PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 71 at EXECUTE
+PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 98 at EXECUTE
