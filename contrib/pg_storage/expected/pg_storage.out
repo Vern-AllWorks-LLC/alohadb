@@ -20,9 +20,7 @@ SELECT storage.like_escape('50%_off\x');
 
 -- listing as an ordinary role under row-level security
 CREATE ROLE storage_test_alice;
-ERROR:  role "storage_test_alice" already exists
 CREATE ROLE storage_test_bob;
-ERROR:  role "storage_test_bob" already exists
 GRANT USAGE ON SCHEMA storage TO storage_test_alice, storage_test_bob;
 GRANT SELECT, INSERT, UPDATE, DELETE ON storage.buckets, storage.objects TO storage_test_alice, storage_test_bob;
 INSERT INTO storage.buckets (id, name) VALUES ('docs', 'docs');

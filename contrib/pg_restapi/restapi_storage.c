@@ -1092,7 +1092,7 @@ blob_read(StorageReq *sr, BlobHandle *h, int64 off, int64 len, MemoryContext cxt
 		bytea	   *b;
 
 		priv_on(sr);
-		if (SQL("SELECT pg_catalog.substring(data FROM $3::int + 1 FOR $4::int) "
+		if (SQL("SELECT pg_catalog.substr(data, $3::int + 1, $4::int) "
 				"FROM storage.object_blobs WHERE object_id = $1::uuid AND version = $2",
 				h->id, h->version, psprintf(INT64_FORMAT, off), psprintf(INT64_FORMAT, len)) != 1)
 			elog(ERROR, "object data disappeared");
@@ -1168,9 +1168,9 @@ blob_copy(StorageReq *sr, const char *id, const char *version,
  * ---------------------------------------------------------------- */
 
 /*
- * Remove files under <storage_path>/<db oid> that no storage.objects row
- * references and that are older than min_age seconds (so uploads in
- * progress are left alone).  Needs SPI and a transaction; runs its queries
+ * Remove files under <storage_path>/<db oid> (and rows of
+ * storage.object_blobs) that no storage.objects row references and that
+ * are older than min_age seconds (so uploads in progress are left alone).  Needs SPI and a transaction; runs its queries
  * as the current role, which must be able to read storage.objects (the
  * caller makes sure it is a superuser).  Returns the number of files
  * removed.
@@ -1184,12 +1184,18 @@ storage_gc_files(int64 min_age)
 	time_t		now = time(NULL);
 	int64		removed = 0;
 
+	/* database backend: blobs whose version no row references */
+	removed += SQL("DELETE FROM storage.object_blobs b WHERE b.created_at < pg_catalog.now() - "
+				   "pg_catalog.make_interval(secs => $1::double precision) "
+				   "AND NOT EXISTS (SELECT 1 FROM storage.objects o "
+				   "WHERE o.id = b.object_id AND o.version = b.version)",
+				   psprintf(INT64_FORMAT, min_age));
 	if (!file_backend_configured())
-		return 0;
+		return removed;
 	root = blob_root();
 	d1 = AllocateDir(root);
 	if (d1 == NULL)
-		return 0;				/* nothing stored yet */
+		return removed;			/* nothing stored yet */
 	while ((e1 = ReadDirExtended(d1, root, LOG)) != NULL)
 	{
 		char	   *p1 = psprintf("%s/%s", root, e1->d_name);
@@ -3368,8 +3374,7 @@ maybe_gc(void)
 	static TimestampTz last = 0;
 	TimestampTz now = GetCurrentTimestamp();
 
-	if (!file_backend_configured() ||
-		!TimestampDifferenceExceeds(last, now, STORAGE_GC_INTERVAL_SECS * 1000))
+	if (!TimestampDifferenceExceeds(last, now, STORAGE_GC_INTERVAL_SECS * 1000))
 		return;
 	last = now;
 	PG_TRY();

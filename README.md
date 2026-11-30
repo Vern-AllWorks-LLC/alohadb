@@ -774,6 +774,51 @@ For Claude Desktop and project `.mcp.json` files see `clients/examples/mcp.json`
 
 **Use case:** Give any agent (a Python or TypeScript service, or Claude through MCP) per-user long-term memory and graph queries over HTTP, with per-tenant API keys and no database driver in the agent.
 
+### `pg_storage` — Supabase-compatible file storage (`/storage/v1`)
+
+`pg_restapi` serves a file storage API at `/storage/v1` that speaks Supabase Storage's HTTP protocol, so the official `@supabase/supabase-js` client works unchanged: `supabase.storage` bucket calls (`listBuckets`, `getBucket`, `createBucket`, `updateBucket`, `emptyBucket`, `deleteBucket`) and file calls (`upload` and `update` with strings, `Buffer`s, `Blob`s or `FormData`, `upsert`, `contentType`, `cacheControl`, `metadata`; `download`, `info`, `exists`, `list`, `listV2`, `move`, `copy`, `remove`, `createSignedUrl(s)`, `createSignedUploadUrl` / `uploadToSignedUrl`, `getPublicUrl`). It also answers HEAD, `Range` (single ranges, 206/416), `If-None-Match` (304), `download=<name>` and resumable uploads over the tus 1.0 protocol (`/storage/v1/upload/resumable`, creation and termination extensions; used with `tus-js-client` or Uppy). It was written from Supabase's public API documentation and the client's observed behaviour, not from Supabase's code.
+
+The schema comes from the SQL-only `pg_storage` extension, with Supabase's names so storage policies port over: `storage.buckets` (`id`, `name`, `owner`, `owner_id`, `public`, `file_size_limit`, `allowed_mime_types`, `created_at`, `updated_at`), `storage.objects` (`id`, `bucket_id`, `name`, `owner`, `owner_id`, `metadata` with `size`, `mimetype`, `cacheControl`, `eTag`, `lastModified`, `contentLength`; `user_metadata`, `version`, `created_at`, `updated_at`, `last_accessed_at`, `path_tokens`) and the policy helpers `storage.foldername(name)`, `storage.filename(name)` and `storage.extension(name)`. Row-level security is on for both tables, and every request runs as its authenticated role (the `apikey` header and `Authorization: Bearer` JWT, an `ak_` API key, or `pg_restapi.default_role`, as for the rest of `pg_restapi`), so your policies decide everything; a role with `BYPASSRLS` (Supabase's `service_role`) sees all. Superuser roles are refused. The JWT's claims are available as `request.jwt.claims` and `request.jwt.claim.sub` / `.role` / `.email`, and uploads record `sub` as the owner. What each call needs, as in Supabase: upload `INSERT` (with `upsert` also `SELECT` and `UPDATE`), update and move `SELECT` and `UPDATE`, download, info, list and signing `SELECT`, remove `SELECT` and `DELETE`, copy `SELECT` on the source and `INSERT` on the target; bucket calls the same on `storage.buckets`.
+
+```
+shared_preload_libraries = 'pg_restapi'
+pg_restapi.jwt_secret = '...at least 32 characters...'   # JWTs; also signs signed URLs
+pg_restapi.storage_path = '/srv/alohadb-storage'         # absolute; the server must own it
+pg_restapi.storage_max_file_size = '50MB'                # global object limit (default 50MB, max 512MB)
+#pg_restapi.storage_backend = 'database'                 # bytes in storage.object_blobs instead of files
+```
+
+```sql
+CREATE ROLE anon NOLOGIN;  CREATE ROLE authenticated NOLOGIN;  CREATE ROLE service_role NOLOGIN BYPASSRLS;
+CREATE EXTENSION pg_storage;      -- grants the three roles access to storage.buckets/objects (create them first)
+SELECT pg_restapi_jwt_sign('{"role": "anon"}');           -- the "anon key" for createClient()
+SELECT pg_restapi_jwt_sign('{"role": "service_role"}');   -- the service key (keep it secret)
+
+-- every signed-in user owns the folder named after their user id
+CREATE POLICY "read own" ON storage.objects FOR SELECT TO authenticated
+  USING (bucket_id = 'avatars' AND (storage.foldername(name))[1] = current_setting('request.jwt.claim.sub', true));
+CREATE POLICY "upload own" ON storage.objects FOR INSERT TO authenticated
+  WITH CHECK (bucket_id = 'avatars' AND (storage.foldername(name))[1] = current_setting('request.jwt.claim.sub', true));
+CREATE POLICY "delete own" ON storage.objects FOR DELETE TO authenticated
+  USING (bucket_id = 'avatars' AND owner_id = current_setting('request.jwt.claim.sub', true));
+CREATE POLICY "list buckets" ON storage.buckets FOR SELECT TO anon, authenticated USING (true);
+```
+
+```js
+const supabase = createClient('http://db-host:8432', ANON_KEY);   // sign-in session or user JWT as Authorization
+await supabase.storage.createBucket('avatars', { public: false, fileSizeLimit: '2MB', allowedMimeTypes: ['image/*'] }); // with the service key
+await supabase.storage.from('avatars').upload(`${userId}/me.png`, file, { contentType: 'image/png', upsert: true });
+const { data } = await supabase.storage.from('avatars').createSignedUrl(`${userId}/me.png`, 3600);
+```
+
+Bytes are stored under `pg_restapi.storage_path/<database oid>/<id prefix>/<object id>/<version>`: object names never reach the file system, so there is no path traversal; files are opened without following symlinks. A write stores the bytes first (temporary file, `fsync`, rename), then commits the row in the same request's transaction; the replaced or deleted version is removed after the commit, and a new file is removed if the transaction fails. A crash in between can only leave an unreferenced file, which `storage.gc(min_age interval)` (superusers; the worker also runs it about once an hour) deletes, together with unreferenced `storage.object_blobs` rows and abandoned resumable uploads (after a day). Because files are bound to the object's id, a user who may `UPDATE` a row cannot point it at another object's bytes. With `pg_restapi.storage_backend = 'database'` the bytes live in `storage.object_blobs` (uncompressed TOAST, so range reads stay cheap) and everything is transactional; that suits small deployments. Copies are hard links.
+
+**Limits.** Object names are 1-1024 bytes of valid text without control characters or backslashes, and `/`-separated segments that are not empty, `.` or `..`; bucket ids are 1-100 letters, digits, `.`, `_` or `-` and not one of the route words (`list`, `sign`, `public`, ...). Uploads are limited by `pg_restapi.storage_max_file_size` and the bucket's `file_size_limit` (413), and by its `allowed_mime_types` (`type/subtype` or `type/*`, 415). The HTTP worker buffers whole requests and responses in memory, so `/storage/v1/` requests may be as large as `storage_max_file_size` plus 1MB even above `pg_restapi.max_body_size`; keep that in mind with up to 64 concurrent connections, and prefer resumable uploads (each chunk is one request) for large files. Larger downloads can be fetched in parts with `Range`. Signed URLs and signed upload URLs (valid two hours) are HS256 tokens bound to bucket, path and expiry, signed with a key derived from `pg_restapi.jwt_secret` (so they are never valid login tokens, and rotating the secret revokes them); a signed upload creates the object with the signer as owner and the signer's upsert choice. Downloads carry `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` and a `Content-Disposition` (`inline`, or `attachment` with `download`), so an uploaded HTML file cannot run script in the API's origin. Errors are `{"statusCode", "code", "error", "message"}` (e.g. 404 `NoSuchKey`, 409 `Duplicate`, 403 `AccessDenied`), as storage-js expects. Requests are served one at a time by the worker, like the rest of `pg_restapi`.
+
+**Not supported:** image transformations (`render/image`, `transform` options): resizing and format conversion would need image codec libraries with mixed licences and patent-encumbered formats, so these requests answer 501. Also object versioning (`versionId`), the S3 protocol endpoint, bucket lifecycle rules, analytics and vector buckets, CDN cache purging, `last_accessed_at` updates on reads, multi-range requests (answered with the whole object), tus `Upload-Defer-Length` and concatenation, and an S3 byte backend (`pg_objectstore` could provide one later). `auth.uid()` is not provided by `pg_storage`; use `current_setting('request.jwt.claim.sub', true)` in policies. End-to-end tests: `contrib/pg_restapi/test_storage_http.sh` (supabase-js); fuzzers in `contrib/pg_restapi/fuzz/`.
+
+**Use case:** User uploads (avatars, attachments, exports) for an app built on supabase-js, with access rules written as ordinary Postgres policies next to the rest of the data.
+
 ### `pg_http` — HTTP client
 
 An HTTP client for PostgreSQL, supporting GET/POST/PUT/DELETE and arbitrary methods with headers and timeouts.

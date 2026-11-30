@@ -109,10 +109,10 @@ http_status_reason(int status)
 			return "Method Not Allowed";
 		case 409:
 			return "Conflict";
-		case 412:
-			return "Precondition Failed";
 		case 411:
 			return "Length Required";
+		case 412:
+			return "Precondition Failed";
 		case 413:
 			return "Content Too Large";
 		case 415:
@@ -782,13 +782,6 @@ restapi_conn_write(RestApiConn *conn)
 	}
 }
 
-/*
- * Check if we have received a complete HTTP request.  Once the headers are
- * in, parse the framing headers once (Content-Length / chunked / Expect),
- * enforce the size limits and answer "Expect: 100-continue".  An early
- * error (conn->error_status) counts as complete: the error is sent back
- * without reading the rest of the body.
- */
 /* Does the request line target a path starting with prefix? */
 static bool
 request_targets_prefix(const char *buf, int len, const char *prefix)
@@ -802,6 +795,13 @@ request_targets_prefix(const char *buf, int len, const char *prefix)
 	return (buf + len - sp) >= plen && strncmp(sp, prefix, plen) == 0;
 }
 
+/*
+ * Check if we have received a complete HTTP request.  Once the headers are
+ * in, parse the framing headers once (Content-Length / chunked / Expect),
+ * enforce the size limits and answer "Expect: 100-continue".  An early
+ * error (conn->error_status) counts as complete: the error is sent back
+ * without reading the rest of the body.
+ */
 static bool
 restapi_request_complete(RestApiConn *conn)
 {

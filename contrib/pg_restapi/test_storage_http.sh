@@ -2,8 +2,10 @@
 # End-to-end test of the Supabase-compatible Storage API (/storage/v1) with
 # the official @supabase/supabase-js client.
 #
-#   test_storage_http.sh <http-port> <node_modules-dir>
+#   test_storage_http.sh <http-port> <node_modules-dir> [file|database]
 #
+# The third argument picks pg_restapi.storage_backend for the run (set with
+# ALTER SYSTEM and reset afterwards); default file.
 # <node_modules-dir> must contain @supabase/supabase-js (npm install
 # @supabase/supabase-js).  Needs a running server with pg_restapi (1.2) and
 # pg_storage available, and:
@@ -17,7 +19,7 @@
 # PGHOST/PGPORT/PGUSER must reach it as a superuser; DB defaults to postgres
 # (= pg_restapi.database).  Uses psql and node (18+).
 set -u
-HTTP=$1 NODE_MODULES=$2 DB=${DB:-postgres}
+HTTP=$1 NODE_MODULES=$2 BACKEND=${3:-file} DB=${DB:-postgres}
 export PGOPTIONS='-c client_min_messages=warning'
 q() { psql -X -At -q -d "$DB" -c "$1"; }
 fail=0
@@ -59,29 +61,38 @@ export USER_A USER_B
 export STORAGE_PATH=$(q "SHOW pg_restapi.storage_path")
 export DBOID=$(q "SELECT oid FROM pg_database WHERE datname = current_database()")
 
+export SB_BACKEND=$BACKEND
+q "ALTER SYSTEM SET pg_restapi.storage_backend = '$BACKEND'" >/dev/null
 # let a JWT name a superuser role, to see the API refuse it
 q "ALTER SYSTEM SET pg_restapi.jwt_roles = 'anon, authenticated, service_role, storage_super'" && q "SELECT pg_reload_conf()" >/dev/null
 sleep 1
 NODE_PATH=$NODE_MODULES node "$(dirname "$0")/test_storage_http.js" || fail=1
-q "ALTER SYSTEM RESET pg_restapi.jwt_roles" && q "SELECT pg_reload_conf()" >/dev/null
+q "ALTER SYSTEM RESET pg_restapi.jwt_roles" && q "ALTER SYSTEM RESET pg_restapi.storage_backend" &&
+  q "SELECT pg_reload_conf()" >/dev/null
 
-# ---- after the run: rows and files agree
+# ---- after the run: rows and stored bytes agree
 nfiles=$(find "$STORAGE_PATH/$DBOID" -type f -not -path '*/uploads/*' 2>/dev/null | wc -l)
 nrows=$(q "SELECT count(*) FROM storage.objects")
-if [ "$nfiles" = "$nrows" ]; then echo "ok   - one file per object ($nrows)"; else echo "FAIL - files $nfiles != objects $nrows"; fail=1; fi
+if [ "$BACKEND" = database ]; then
+  nfiles=$(q "SELECT count(*) FROM storage.object_blobs b JOIN storage.objects o ON o.id = b.object_id AND o.version = b.version")
+  nblobs=$(q "SELECT count(*) FROM storage.object_blobs")
+  if [ "$nblobs" = "$nrows" ]; then echo "ok   - no stale blobs"; else echo "FAIL - blobs $nblobs != objects $nrows"; fail=1; fi
+fi
+if [ "$nfiles" = "$nrows" ]; then echo "ok   - stored bytes for every object ($nrows)"; else echo "FAIL - stored $nfiles != objects $nrows"; fail=1; fi
 nnames=$(find "$STORAGE_PATH" -name '*hello*' | wc -l)
 if [ "$nnames" = 0 ]; then echo "ok   - object names never reach the file system"; else echo "FAIL - object names on disk"; fail=1; fi
 owner=$(q "SELECT owner_id FROM storage.objects WHERE name = '$USER_A/signed-upload.txt'")
 if [ "$owner" = "$USER_A" ]; then echo "ok   - signed upload records the signer as owner"; else echo "FAIL - owner '$owner'"; fail=1; fi
 
 # orphan collection: a file without a row, older than min_age
+nbefore=$(find "$STORAGE_PATH/$DBOID" -type f -not -path '*/uploads/*' 2>/dev/null | wc -l)
 orphan_dir="$STORAGE_PATH/$DBOID/ab/abababab-abab-4bab-8bab-abababababab"
 mkdir -p "$orphan_dir" && echo x > "$orphan_dir/cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd"
 touch -d '2 hours ago' "$orphan_dir/cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd"
 removed=$(q "SELECT storage.gc('1 hour')")
 if [ "$removed" = 1 ] && [ ! -e "$orphan_dir" ]; then echo "ok   - storage.gc() removes orphans"; else echo "FAIL - storage.gc() removed $removed"; fail=1; fi
 nfiles2=$(find "$STORAGE_PATH/$DBOID" -type f -not -path '*/uploads/*' | wc -l)
-if [ "$nfiles2" = "$nrows" ]; then echo "ok   - storage.gc() keeps referenced files"; else echo "FAIL - gc removed referenced files"; fail=1; fi
+if [ "$nfiles2" = "$nbefore" ]; then echo "ok   - storage.gc() keeps referenced files"; else echo "FAIL - gc removed referenced files"; fail=1; fi
 
 [ $fail = 0 ] && echo "ALL STORAGE TESTS PASSED" || echo "STORAGE TESTS FAILED"
 exit $fail

@@ -313,7 +313,10 @@ async function main() {
   check('remove large objects', !r.error && r.data.length === 2, r.error || r.data);
 
   // ---------------- resumable (TUS) upload
-  {
+  if (process.env.SB_BACKEND === 'database') {
+    res = await fetch(`${URL_}/storage/v1/upload/resumable`, { method: 'POST', headers: { ...authz, 'Tus-Resumable': '1.0.0', 'Upload-Length': '1' } });
+    check('TUS needs the file backend (501)', res.status === 501, res.status);
+  } else {
     const tusData = crypto.randomBytes(3 * 1024 * 1024 + 5);
     const b64 = (s) => Buffer.from(s).toString('base64');
     const h = { ...authz, 'Tus-Resumable': '1.0.0' };
