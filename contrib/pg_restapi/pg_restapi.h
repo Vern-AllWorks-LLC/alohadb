@@ -281,4 +281,16 @@ extern bool restapi_h2_read(RestApiConn *conn);
 extern bool restapi_h2_write(RestApiConn *conn);
 extern void restapi_h2_free(RestApiConn *conn);
 
+/* ----------------------------------------------------------------
+ * PostgREST-compatible API at /rest/v1 (restapi_postgrest.c)
+ * ---------------------------------------------------------------- */
+
+#define RESTAPI_REST_PATH	"/rest/v1"
+
+extern char *restapi_rest_schemas;
+extern int	restapi_rest_max_rows;
+extern bool restapi_rest_aggregates;
+
+extern RestApiResponse *restapi_handle_postgrest(RestApiRequest *req, MemoryContext resp_cxt);
+
 #endif							/* ALOHADB_RESTAPI_H */

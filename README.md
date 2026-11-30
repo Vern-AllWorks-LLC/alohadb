@@ -698,6 +698,48 @@ SELECT * FROM pg_restapi_status();
 
 **Use case:** Stand up a CRUD REST API over your schema with no application server, or an OTLP endpoint that writes agent traces straight into the database.
 
+#### Supabase-compatible APIs → REST (`/rest/v1`)
+
+`pg_restapi` also serves a PostgREST-compatible API at `/rest/v1`, so the official clients work unchanged: `supabase.from(...)` and `supabase.rpc(...)` in `@supabase/supabase-js` (postgrest-js), and `supabase-py` / `postgrest-py`. It follows PostgREST v12's URL syntax, headers, status codes and JSON shapes. It was written from PostgREST's public documentation and the requests the clients send; no PostgREST code is used. Each request runs as one transaction under the role chosen like for the other endpoints: a Supabase-style JWT (HS256, signed with `pg_restapi.jwt_secret`, its `role` claim listed in `pg_restapi.jwt_roles`) in `Authorization: Bearer` or `apikey`, an `ak_` API key, or else `pg_restapi.default_role` as the anonymous role, so table and column privileges and row-level security apply. A JWT's claims are visible as `request.jwt.claims` and `request.jwt.claim.sub`/`.role`/`.email`, so `USING (owner = current_setting('request.jwt.claim.sub', true))` works as an RLS policy. `request.method`, `request.path` and `request.headers` (JSON, lower-case names) are set too. Every identifier is double-quoted and every value is a query parameter, never part of the SQL text. Each read is one SQL statement: embeds become `LEFT JOIN LATERAL` subqueries and `json_agg` builds the response in the database.
+
+```
+shared_preload_libraries = 'pg_restapi'
+pg_restapi.port = 8432
+pg_restapi.jwt_secret = '...at least 32 characters...'   # Supabase JWT secret
+pg_restapi.default_role = 'anon'              # requests without a token
+pg_restapi.rest_schemas = 'public'            # exposed schemas; the first is the default ('' disables /rest/v1)
+pg_restapi.rest_max_rows = 1000               # cap on rows per read (0 = none)
+pg_restapi.rest_aggregates = off              # allow count()/sum()/avg()/min()/max() in select=
+```
+
+```js
+import { createClient } from '@supabase/supabase-js'
+const supabase = createClient('http://db-host:8432', ANON_KEY)   // ANON_KEY: a JWT with "role": "anon"
+const { data, count } = await supabase.from('countries')
+  .select('name, cities!inner(name, population)', { count: 'exact' })
+  .gt('cities.population', 1000000).order('name').range(0, 9)
+await supabase.from('todos').insert({ task: 'write docs' }).select().single()
+await supabase.rpc('search_cities', { q: 'par' }).select('name').limit(5)
+```
+
+Supported (PostgREST v12 behaviour):
+
+| Area | Syntax |
+|---|---|
+| Resources | `GET/HEAD/POST/PATCH/PUT/DELETE /rest/v1/<table or view>`; `GET /rest/v1/` = OpenAPI 2.0 (Swagger) of the tables, views and functions the role can use |
+| Schemas | `pg_restapi.rest_schemas`; `Accept-Profile` (GET/HEAD) / `Content-Profile` (others) pick one, otherwise 406 `PGRST106`; `Content-Profile` answers when several are exposed |
+| `select=` | `*`, columns, `alias:col`, casts `col::text`, JSON paths `col->a->>b` / `col->0`, computed columns (functions taking the row type), quoted names `"a b"`, aggregates `count()`, `col.sum()`, `avg`, `min`, `max` (with `pg_restapi.rest_aggregates`; non-aggregated columns are grouped) |
+| Embedding | many-to-one, one-to-many, one-to-one, many-to-many (junction table whose primary key holds both foreign keys), computed relationships (functions `f(parent) RETURNS SETOF other`), views (through the foreign keys of the table a view selects from, one level), `alias:rel(...)`, hints `rel!fk_name`, `rel!column`, `rel!junction`, `!inner` / `!left`, nested embeds, `rel()` (filter only), spread `...rel(cols)` for to-one, `rel=is.null` / `rel=not.is.null`; ambiguity gives 300 `PGRST201` with the candidates |
+| Filters | `eq neq gt gte lt lte like ilike match imatch in is isdistinct fts plfts phfts wfts` (with `(config)`), `cs cd ov sl sr nxr nxl adj`, `not.`, quantifiers `eq(any).{a,b}` / `like(all).{...}`, on JSON paths too; `or=(...)`, `and=(...)`, `not.or=`, nested `and(...)`/`or(...)`, double-quoted values (`"a,b"`, `\"`); `like` takes `*` for `%`; embedded `rel.col=...`, `rel.or=(...)` |
+| Order / paging | `order=col.desc.nullslast,data->>k`, `rel.order=`, `limit`, `offset`, `rel.limit`, `rel.offset`, `Range: 0-9` (+ `Range-Unit`), `Content-Range: 0-9/123`, 206 for partial results, 416 `PGRST103` past the end |
+| `Prefer` | `count=exact\|planned\|estimated`, `return=minimal\|headers-only\|representation`, `resolution=merge-duplicates\|ignore-duplicates`, `missing=default`, `params=single-object`, `tx=rollback`, `handling=strict` + `max-affected=N` (`PGRST124`), `timezone=`; `Preference-Applied` echoes what was applied |
+| Writes | insert of an object or array (`columns=`, otherwise all objects need the same keys: `PGRST102`), upsert with `on_conflict=` (default: primary key), `PATCH` / `DELETE` with filters (and `order` + `limit` on tables), `PUT` single-row upsert by the full primary key (`PGRST105`, `PGRST115`), `Location` for `return=headers-only`, `select=` (with embeds) on the returned rows |
+| Accept | `application/json`, `application/vnd.pgrst.object+json` (exactly one row, else 406 `PGRST116`; mutations roll back), `text/csv` |
+| RPC | `POST /rest/v1/rpc/<fn>` with named arguments, a single unnamed `json`/`jsonb` argument (or `Prefer: params=single-object`), variadic arguments; `GET`/`HEAD` with query-string arguments in a read-only transaction (writes give 405 `25006`); set-returning and table functions take `select`, filters, `order`, `limit` and embeds; scalar results come back as the value, `void` as 204; `response.status` / `response.headers` set by the function are applied; `RAISE SQLSTATE 'PGRST' USING message = '{"code":..,"message":..}', detail = '{"status":402,"headers":{..}}'` sets a custom error |
+| Errors | `{"code","details","hint","message"}`: `PGRST100` parse errors (400), `PGRST2xx` schema cache misses (`PGRST205` unknown table, `PGRST202` unknown function: 404), SQLSTATEs mapped like PostgREST (`42501` 401 for the anonymous role / 403 otherwise, `23505`/`23503` 409, `42P01`/`42883` 404, `25006` 405, `P0001` 400, ...), JWT errors `PGRST301` (401) |
+
+Limitations: no ordering by an embedded column (`order=rel(col)`), no `application/geo+json`, `nulls=stripped`, `application/vnd.pgrst.plan` (`explain()`) or `Prefer: params=multiple-objects` (array bodies for RPC); a single unnamed `text`/`bytea` RPC argument does not take the raw body; RPC only by `POST`/`GET`/`HEAD`; aggregates cannot be combined with `*` or embeds in the same level; CSV renders arrays and JSON values in JSON form; one level of views for relationship detection, by column name; `db-pre-request` and role-specific settings are not applied. CORS preflight (`OPTIONS`) is answered for every path with a fixed list of allowed headers. The relationship and function lookups read the catalogs on every request (there is no schema cache to reload). Tests: `contrib/pg_restapi/test_postgrest_http.sh` (curl edge cases, then supabase-js and supabase-py against `postgrest/setup.sql`) and `contrib/pg_restapi/fuzz/run_pgrst_fuzz.sh` (parser unit tests and fuzzing, natively and under valgrind).
+
 ### Client SDKs and MCP server
 
 Agents reach AlohaDB over HTTP through the `pg_restapi` function-call API: `POST /rpc/<function>` with a JSON object of named arguments calls a SQL function (set-returning functions answer with an array of row objects, scalar ones with the value), and `GET /rpc` lists the callable functions with their arguments. Only functions in the schemas listed in `pg_restapi.rpc_schemas` are reachable, and only those the caller's role may EXECUTE. Requests authenticate with an API key (`Authorization: Bearer ak_...`) that acts as one non-superuser role; only the key's SHA-256 hash is stored. Errors come back as `{"error", "sqlstate", "detail", "hint"}` with status 400 (bad input, or the function raised), 401 (bad key), 403 (privilege, or another tenant: SQLSTATE 42501), 404 (unknown function or no EXECUTE), 503 (retryable: serialization failure, deadlock, lock timeout) or 500. The SDKs in `clients/` wrap this API:

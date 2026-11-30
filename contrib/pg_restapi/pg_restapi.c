@@ -73,6 +73,11 @@ char	   *restapi_jwt_roles = NULL;
 int			restapi_jwt_leeway = 30;
 int			restapi_otlp_grpc_port = 0;
 
+/* PostgREST-compatible API (/rest/v1) */
+char	   *restapi_rest_schemas = NULL;
+int			restapi_rest_max_rows = 1000;
+bool		restapi_rest_aggregates = false;
+
 /* ----------------------------------------------------------------
  * _PG_init
  *
@@ -250,6 +255,32 @@ _PG_init(void)
 
 	/* Storage API settings (pg_restapi.storage_*, restapi_storage.c) */
 	restapi_storage_define_gucs();
+	/* PostgREST-compatible API (/rest/v1, restapi_postgrest.c) */
+	DefineCustomStringVariable("pg_restapi.rest_schemas",
+							   "Schemas exposed by the PostgREST-compatible API at /rest/v1 (comma-separated).",
+							   "The first is the default; Accept-Profile / Content-Profile select another.  "
+							   "Empty disables /rest/v1.",
+							   &restapi_rest_schemas,
+							   "public",
+							   PGC_SIGHUP,
+							   GUC_LIST_INPUT,
+							   NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_restapi.rest_max_rows",
+							"Maximum rows returned by one /rest/v1 read (PostgREST db-max-rows); 0 means no limit.",
+							NULL,
+							&restapi_rest_max_rows,
+							1000, 0, INT_MAX,
+							PGC_SIGHUP,
+							0,
+							NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_restapi.rest_aggregates",
+							 "Allow aggregate functions (count(), col.sum(), ...) in /rest/v1 select= (PostgREST db-aggregates-enabled).",
+							 NULL,
+							 &restapi_rest_aggregates,
+							 false,
+							 PGC_SIGHUP,
+							 0,
+							 NULL, NULL, NULL);
 
 	if (!process_shared_preload_libraries_in_progress)
 		return;

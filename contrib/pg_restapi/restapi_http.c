@@ -1112,6 +1112,9 @@ restapi_process_conn(RestApiConn *conn)
 		resp = restapi_handle_otlp(&req, work_cxt);
 	else if (strncmp(req.path, "/functions/v1/", 14) == 0)
 		resp = restapi_handle_functions(&req, work_cxt);
+	else if (strcmp(req.path, RESTAPI_REST_PATH) == 0 ||
+			 strncmp(req.path, RESTAPI_REST_PATH "/", strlen(RESTAPI_REST_PATH) + 1) == 0)
+		resp = restapi_handle_postgrest(&req, work_cxt);
 	else if (strcmp(req.path, RESTAPI_RPC_PATH) == 0 ||
 			 strncmp(req.path, RESTAPI_RPC_PATH "/", strlen(RESTAPI_RPC_PATH) + 1) == 0)
 		resp = restapi_handle_rpc(&req, work_cxt);
