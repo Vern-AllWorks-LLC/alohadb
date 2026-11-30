@@ -260,17 +260,17 @@ SELECT graph_cypher_sql('social', 'MATCH (a)-[:follows]->(b) RETURN a.name AS a,
 
 | Construct | Supported |
 |---|---|
-| Clauses | `MATCH` (comma-separated patterns), `OPTIONAL MATCH`, `WHERE`, `WITH` (projection, aggregation, `DISTINCT`, `ORDER BY`/`SKIP`/`LIMIT`, `WHERE`), `UNWIND`, `RETURN`, `UNION` / `UNION ALL` |
+| Clauses | `MATCH` (comma-separated patterns), `OPTIONAL MATCH`, `WHERE`, `WITH` (projection, aggregation, `DISTINCT`, `ORDER BY`/`SKIP`/`LIMIT`, `WHERE`), `UNWIND`, `CALL ... YIELD` (1.3, see below), `RETURN`, `UNION` / `UNION ALL` |
 | Node patterns | `(n)`, `(n:Label)`, `(:Label {prop: value})`, `{prop: $param}`; unlabeled nodes match every vertex label |
 | Relationships | `-[r:TYPE]->`, `<-[r]-`, undirected `-[r]-`, `-->`, `--`, several types `[:A\|B]`, inline `{prop: value}`; undirected edge labels match either arrow |
 | Variable length | `-[:T*]->`, `*2`, `*1..3`, `*..3`, `*2..`, `*0..2`; recursive CTE in which a relationship is never used twice (cycle-safe); unbounded upper limits are capped by `pg_graph.cypher_max_hops` (default 10); `r` is bound to the list of relationships |
 | Uniqueness | relationships matched by one `MATCH` are pairwise distinct (Cypher relationship isomorphism) |
 | Predicates | `=`, `<>`/`!=`, `<`, `<=`, `>`, `>=` (chainable: `a < b <= c` means `a < b AND b <= c`), `AND`, `OR`, `XOR`, `NOT`, `IS [NOT] NULL`, `IN` list or `$param`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` (whole-string POSIX regex), label tests `n:Label` / `r:TYPE`; openCypher precedence: `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` and `IS [NOT] NULL` bind tighter than comparisons (`x IN $l = false` is `(x IN $l) = false`), which bind tighter than `NOT`, `AND`, `XOR`, `OR` |
 | Expressions | literals (numbers, strings, booleans, `null`, lists, maps), `$params`, property access, `x[i]` / `m['key']`, `+ - * / % ^`, string and list `+`, `CASE` (simple and generic) |
-| Functions | `id`, `labels`, `type`, `properties`, `keys`, `coalesce`, `size`, `length`, `toLower`, `toUpper`, `toString`, `toInteger`, `toFloat`, `toBoolean`, `abs`, `trim`, `head`, `last`, `exists` |
+| Functions | `id`, `labels`, `type`, `properties`, `keys`, `coalesce`, `size`, `length`, `toLower`, `toUpper`, `toString`, `toInteger`, `toFloat`, `toBoolean`, `abs`, `trim`, `head`, `last`, `exists`; 1.2: `nodes`, `relationships`; 1.3: see below |
 | Aggregates | `count(*)`, `count(x)`, `collect`, `sum`, `avg`, `min`, `max` (with `DISTINCT`), implicit grouping by the non-aggregated items |
 | Results | nodes as `{"id", "label", "properties"}`, relationships as `{"id", "type", "start", "end", "properties"}`; columns without `AS` are named by their expression text |
-| Not supported | write clauses, named paths `p = (...)`, `shortestPath()`, pattern expressions and `EXISTS {}` subqueries, list comprehensions, list slices, `CALL` procedures, map projections |
+| Not supported | write clauses in `graph_cypher()` (use `graph_cypher_exec()`), pattern expressions and `EXISTS {}` subqueries, `CALL {}` subqueries, list slices, map projections |
 
 Values follow Cypher semantics: comparing values of different types yields `null`, integer division truncates. Numbers, strings, booleans and lists are orderable; lists compare lexicographically element by element (`[2] < [1, 5]` is false, `[1] < [1, 0]` is true) and are incomparable (`null`) when an element pair before the first difference is (`[1, 2] < [1, null]`); maps, nodes and relationships are incomparable. `ORDER BY`, `min()` and `max()` use Cypher's global sort order (maps, nodes, relationships, lists, strings, booleans, numbers, then `null`). Every vertex a pattern matches is read as the calling user: an anonymous node such as `()` in `(p)-[:WORKS_AT]->()` is not joined when foreign keys guarantee it exists, but still probed with `EXISTS` on its vertex table, so table privileges and row-level security on that table apply. Inline property filters run on each row's JSON properties, so very large vertex tables are best entered through a selective `id(n) = $id` or a pattern that starts from an already-bound node.
 
@@ -294,7 +294,47 @@ SELECT * FROM graph_cypher('social',
    RETURN length(p) AS hops, [n IN nodes(p) | n.name] AS via');
 ```
 
-Not supported: MERGE of whole patterns with unbound nodes, multi-label nodes and label SET/REMOVE (a label is a table), `FOREACH`, `CALL`, write clauses combined with `UNION`, and `range()`.
+Not supported: MERGE of whole patterns with unbound nodes, multi-label nodes and label SET/REMOVE (a label is a table), and write clauses combined with `UNION`.
+
+**Functions, `FOREACH` and `CALL` procedures (`pg_graph` 1.3).** `ALTER EXTENSION pg_graph UPDATE` adds the SQL helpers. Until then, a query that needs them fails with an error that says to update.
+
+- List and string functions: `range(start, end [, step])`. It is inclusive and takes integers only. A negative step counts down, a range that is empty in the step's direction returns `[]`, a step of 0 is an error, and a range of more than 1,000,000 elements is an error. Also `reverse` (strings and lists), `tail`, `split` (an empty delimiter splits into characters), `substring(s, start [, length])` (0-based), `left`, `right`, `ltrim`, `rtrim`, `replace` and `isEmpty`.
+- Numeric functions: `round(x [, precision])`, `ceil`, `floor`, `sqrt`, `sign`, `exp`, `log`, `log10`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `pi()`, `e()` and `rand()`. Out-of-domain arguments such as `sqrt(-1)` return `null`.
+- Entity functions: `startNode(r)` and `endNode(r)` return the end nodes as node values. `elementId(x)` returns `"Label:key"` for nodes and the relationship id for relationships.
+- Conversion and time functions: `toStringOrNull`, `toIntegerOrNull`, `toFloatOrNull` and `toBooleanOrNull` (the plain conversion functions already return `null` when they cannot convert), and `randomUUID()`. `timestamp()` returns milliseconds since the epoch. `date()` and `datetime()` return the current date or time, and `date(str)` and `datetime(str)` parse a string. All of these return ISO 8601 strings (`"2024-03-05"`, `"2024-03-05T10:11:12+00:00"`), and the current time is the transaction's.
+- `FOREACH (x IN list | clauses)` (`graph_cypher_exec()` only) runs `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and nested `FOREACH` for every element and every incoming row. If every element is a node, or every element is a relationship, `x` is bound as one, so `FOREACH (n IN nodes(p) | SET n.seen = true)` and `FOREACH (a IN friends | CREATE (a)-[:KNOWS]->(b))` both work. `x` is not visible after the `FOREACH`, but changes made to entities inside it are. Each inner clause runs over all of the expanded rows in order before the next clause starts, which is the same clause-at-a-time model as the rest of `graph_cypher_exec()`. A `MERGE` therefore sees the nodes that earlier elements created. `graph_cypher()` rejects `FOREACH` like any other write.
+- `CALL proc(args) [YIELD col [AS alias], ... | YIELD *] [WHERE pred]` can be followed by any clause (`MATCH`, `WITH`, `RETURN`, `ORDER BY`/`LIMIT`, and writes in `graph_cypher_exec()`). A query that ends with `CALL` returns the yielded columns. Without `YIELD`, that is every column. It works in `graph_cypher()`, `graph_cypher_exec()` and `graph_cypher_sql()`. Arguments are positional Cypher expressions, so they can be parameters or variables of earlier clauses, and trailing optional arguments can be left out. A node argument can be a node value or an integer vertex key. `relationshipTypes` is a type name or a list of them, and `null` means all types. Procedure names are case-insensitive. An unknown procedure, a wrong number of arguments or an unknown `YIELD` column is an error, and the unknown-procedure error lists the procedures that exist.
+- Algorithm procedures run the algorithm functions above as the caller, with the query's `as_of` (except `temporalPaths`, which takes its own start time). A `node` or `neighbor` column is joined back to the vertex tables, so it is an ordinary node that later clauses can match from, as in `CALL algo.pageRank() YIELD node, score MATCH (node)-[:follows]->(m) RETURN ...`. Vertices the caller cannot read because of privileges or row-level security are dropped from the output. The algorithms traverse edges that the caller can read, and reading a table without privilege is an error. Output order is not guaranteed, so use `ORDER BY` (for example `ORDER BY step` for paths).
+
+| Procedure | YIELD columns | Maps to |
+|---|---|---|
+| `algo.pageRank([dampingFactor [, iterations [, relationshipTypes]]])` | `node`, `score` | `graph_pagerank` (defaults 0.85, 20) |
+| `algo.shortestPath(start, end [, relationshipTypes [, direction]])` | `step`, `node`, `cost` | `graph_shortest_path` (Dijkstra on the weight column, hop count without one; direction `'out'`, `'in'` or `'both'`, default `'out'`); no rows if `end` is unreachable |
+| `algo.bfs(start [, maxDepth [, relationshipTypes [, direction]]])` | `node`, `depth`, `nodeIds` (vertex keys from `start`) | `graph_bfs` (default depth 3) |
+| `algo.connectedComponents([relationshipTypes])` | `node`, `componentId` (smallest vertex key in the component) | `graph_connected_components` |
+| `algo.degree([relationshipTypes])` | `node`, `inDegree`, `outDegree`, `degree` | `graph_degree` (degree centrality) |
+| `algo.neighbors(node [, relationshipTypes [, direction]])` | `neighbor`, `relationshipType`, `direction`, `weight`, `validFrom`, `validTo` | `graph_neighbors` |
+| `algo.temporalPaths(start, startTime [, maxHops [, relationshipTypes [, direction]]])` | `node`, `arrival`, `hops`, `nodeIds` | `graph_temporal_paths` (default 10 hops) |
+| `pg_graph.labels()`, `db.labels()` | `label` | vertex labels of the graph |
+| `pg_graph.relationshipTypes()`, `db.relationshipTypes()` | `relationshipType`, `startLabel`, `endLabel`, `directed` | edge labels of the graph |
+| `pg_graph.propertyKeys()`, `db.propertyKeys()` | `propertyKey` | column names of the label tables |
+| `pg_graph.procedures()` | `name`, `signature`, `yields` | this table |
+
+```sql
+SELECT * FROM graph_cypher('social',
+  'CALL algo.pageRank(0.85, 20, ["follows"]) YIELD node, score
+   MATCH (node)-[:follows]->(m) RETURN node.name AS who, score, count(m) AS follows
+   ORDER BY score DESC LIMIT 5');
+SELECT * FROM graph_cypher('social',
+  'MATCH (a:person {name: $a}), (b:person {name: $b})
+   CALL algo.shortestPath(a, b, "follows") YIELD step, node, cost
+   RETURN step, node.name AS name, cost ORDER BY step', '{"a": "Ada", "b": "Zed"}');
+SELECT * FROM graph_cypher('social', 'CALL db.labels()');
+SELECT * FROM graph_cypher_exec('social',
+  'MATCH (a:person {name: "Ada"}) FOREACH (i IN range(1, 3) | CREATE (a)-[:follows]->(:person {name: "bot" + i}))');
+```
+
+Procedure limits: there are no community-detection or betweenness/closeness procedures (pg_graph has none). Arguments are positional only, with no configuration maps. `graph_sample_neighbors` and `graph_node_features` are not exposed. Vertex keys are expected to be unique across labels, as `graph_validate()` checks. If two labels share a key, an algorithm row matches every vertex with that key.
 
 ### `pg_context` — Entity disambiguation & reranking
 

@@ -61,7 +61,7 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_graph",
-					.version = "1.1"
+					.version = "1.3"
 );
 
 PG_FUNCTION_INFO_V1(graph_neighbors);
