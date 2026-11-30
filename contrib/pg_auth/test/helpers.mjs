@@ -93,7 +93,7 @@ function parseMessage(raw, rcpt) {
   }
   const text = parts['text/plain'] || '';
   const link = (text.match(/https?:\/\/\S+\/auth\/v1\/verify\?\S+/) || [])[0];
-  const code = (text.match(/code: (\d{6,10})/) || [])[1];
+  const code = (text.match(/code[a-z ]*: (\d{6,10})/) || [])[1];
   return { to: rcpt, subject, text, html: parts['text/html'] || '', link, code, raw };
 }
 
@@ -121,7 +121,8 @@ export function totp(secret, t = Date.now(), stepOffset = 0) {
 // ---------------------------------------------------------------- fake OIDC provider
 // Authorization code flow with PKCE; /authorize approves at once as the
 // configured user.  Tokens are checked like a real provider would.
-export async function startOidcProvider({ clientId, clientSecret, user }) {
+export async function startOidcProvider({ clientId, clientSecret, user: initialUser }) {
+  let user = initialUser;
   let issuer;
   const codes = new Map();
   const tokens = new Map();
@@ -176,7 +177,7 @@ export async function startOidcProvider({ clientId, clientSecret, user }) {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   issuer = `http://127.0.0.1:${server.address().port}`;
-  return { issuer, server, close: () => server.close() };
+  return { issuer, server, setUser: (u) => { user = u; }, close: () => server.close() };
 }
 
 // Follow redirects by hand (fetch with redirect: 'manual') until a URL

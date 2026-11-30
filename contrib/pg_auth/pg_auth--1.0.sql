@@ -1089,8 +1089,10 @@ BEGIN
   RETURNING id INTO sid;
   INSERT INTO auth.mfa_amr_claims (session_id, authentication_method) VALUES (sid, p_method);
   UPDATE auth.users SET last_sign_in_at = pg_catalog.now(), updated_at = pg_catalog.now() WHERE id = p_user.id;
-  UPDATE auth.identities SET last_sign_in_at = pg_catalog.now()
-   WHERE user_id = p_user.id AND provider = CASE p_method WHEN 'password' THEN 'email' ELSE provider END;
+  IF p_method = 'password' THEN
+    UPDATE auth.identities SET last_sign_in_at = pg_catalog.now()
+     WHERE user_id = p_user.id AND provider IN ('email', 'phone');
+  END IF;
   PERFORM auth._audit('login', p_user, p_req, pg_catalog.jsonb_build_object('provider', p_method));
   RETURN auth._session_json(p_user.id, sid) || COALESCE(p_extra, '{}');
 END $$;
@@ -1555,8 +1557,12 @@ BEGIN
         PERFORM auth._hash_password(pw);       -- same work as a real sign-up
         RETURN auth._ok(auth._fake_user(v_email, data));
       END IF;
-      -- not confirmed yet: send the confirmation again, credentials unchanged
+      -- not confirmed yet: nobody has proven the address, so the latest
+      -- sign-up's credentials replace the earlier ones; confirm again
       PERFORM auth._check_frequency(u.id, 'confirmation');
+      UPDATE auth.users SET encrypted_password = auth._hash_password(pw),
+                            raw_user_meta_data = data, updated_at = pg_catalog.now()
+       WHERE id = u.id RETURNING * INTO u;
       PERFORM auth._send_email(u, 'confirmation', 'confirmation', 'signup', v_email, redirect,
                                auth._pkce_flow(b, 'otp'));
       UPDATE auth.users SET confirmation_sent_at = pg_catalog.now() WHERE id = u.id RETURNING * INTO u;
@@ -1609,8 +1615,12 @@ BEGIN
   IF v_email IS NULL AND v_phone IS NULL THEN
     PERFORM auth._raise(400, 'validation_failed', 'An email address or phone number is required');
   END IF;
+  -- failed attempts per account and client address (so that strangers
+  -- cannot lock the owner out), and ten times as many per account
   k := COALESCE('email:' || v_email, 'phone:' || v_phone);
-  IF NOT auth._rate_peek('password_failures', k, auth._cfg_int('password_max_failures'), 900) THEN
+  IF NOT auth._rate_peek('password_failures', k || '|' || COALESCE(req ->> 'ip', ''),
+                         auth._cfg_int('password_max_failures'), 900)
+     OR NOT auth._rate_peek('password_failures_account', k, auth._cfg_int('password_max_failures') * 10, 900) THEN
     RETURN auth._err(429, 'over_request_rate_limit', 'Too many failed sign-in attempts; try again later');
   END IF;
   IF v_email IS NOT NULL THEN
@@ -1619,7 +1629,9 @@ BEGIN
     SELECT * INTO u FROM auth.users WHERE phone = v_phone AND deleted_at IS NULL;
   END IF;
   IF NOT auth._password_ok(u.encrypted_password, b ->> 'password') THEN
-    PERFORM auth._rate_hit('password_failures', k, auth._cfg_int('password_max_failures'), 900);
+    PERFORM auth._rate_hit('password_failures', k || '|' || COALESCE(req ->> 'ip', ''),
+                           auth._cfg_int('password_max_failures'), 900);
+    PERFORM auth._rate_hit('password_failures_account', k, auth._cfg_int('password_max_failures') * 10, 900);
     IF u.id IS NOT NULL THEN
       PERFORM auth._audit('login_failed', u, req, '{"provider": "password"}');
     END IF;
@@ -1908,13 +1920,11 @@ BEGIN
       u := auth._create_user(v_email, NULL, NULL, data, '{}', 'email', false, false);
       PERFORM auth._audit('user_signedup', u, req, '{"provider": "email"}');
     END IF;
+    PERFORM auth._check_frequency(u.id, 'magiclink');
+    PERFORM auth._send_email(u, 'magic_link', 'magiclink', 'magiclink', v_email, redirect, auth._pkce_flow(b, 'otp'));
     IF u.email_confirmed_at IS NULL THEN
-      PERFORM auth._check_frequency(u.id, 'confirmation');
-      PERFORM auth._send_email(u, 'confirmation', 'confirmation', 'signup', v_email, redirect, auth._pkce_flow(b, 'otp'));
       UPDATE auth.users SET confirmation_sent_at = pg_catalog.now() WHERE id = u.id;
     ELSE
-      PERFORM auth._check_frequency(u.id, 'magiclink');
-      PERFORM auth._send_email(u, 'magic_link', 'magiclink', 'magiclink', v_email, redirect, auth._pkce_flow(b, 'otp'));
       UPDATE auth.users SET recovery_sent_at = pg_catalog.now() WHERE id = u.id;
     END IF;
     RETURN auth._ok('{}');
@@ -1943,7 +1953,7 @@ CREATE FUNCTION auth._verify_kinds(p_type text) RETURNS text[]
 LANGUAGE plpgsql IMMUTABLE AS $$
 BEGIN
   RETURN CASE p_type
-    WHEN 'signup' THEN ARRAY['confirmation']
+    WHEN 'signup' THEN ARRAY['confirmation', 'magiclink']
     WHEN 'invite' THEN ARRAY['invite']
     WHEN 'magiclink' THEN ARRAY['magiclink', 'confirmation']
     WHEN 'email' THEN ARRAY['confirmation', 'magiclink', 'invite']
@@ -1979,6 +1989,13 @@ BEGIN
   IF t.token_type IN ('confirmation', 'invite', 'magiclink', 'recovery') THEN
     IF u.email IS DISTINCT FROM t.relates_to THEN
       PERFORM auth._raise(403, 'otp_expired', 'Token has expired or is invalid');
+    END IF;
+    IF u.email_confirmed_at IS NULL AND t.token_type <> 'confirmation' THEN
+      -- first proof of the address through a link the account holder did
+      -- not set a password with: drop a password someone else may have
+      -- chosen when pre-registering the address
+      UPDATE auth.users SET encrypted_password = NULL WHERE id = u.id;
+      DELETE FROM auth.sessions WHERE user_id = u.id;
     END IF;
     UPDATE auth.users SET email_confirmed_at = COALESCE(email_confirmed_at, pg_catalog.now()), updated_at = pg_catalog.now()
      WHERE id = u.id RETURNING * INTO u;
@@ -2363,6 +2380,11 @@ BEGIN
       u := auth._create_user(v_email, NULL, NULL, prof, '{}', p.name, verified, false);
       PERFORM auth._audit('user_signedup', u, req, pg_catalog.jsonb_build_object('provider', p.name));
     ELSE
+      IF u.email_confirmed_at IS NULL THEN
+        -- the provider proved the address; an unconfirmed password is not trusted
+        UPDATE auth.users SET encrypted_password = NULL WHERE id = u.id;
+        DELETE FROM auth.sessions WHERE user_id = u.id;
+      END IF;
       PERFORM auth._audit('identity_linked', u, req, pg_catalog.jsonb_build_object('provider', p.name));
     END IF;
   END IF;
@@ -3098,6 +3120,7 @@ BEGIN
   bucket := CASE
     WHEN m = 'POST' AND path = '/token' AND q ->> 'grant_type' = 'refresh_token' THEN 'token_refresh'
     WHEN m = 'POST' AND path = '/token' THEN 'sign_in'
+    WHEN m = 'GET' AND path IN ('/authorize', '/user/identities/authorize') THEN 'sign_in'
     WHEN m = 'POST' AND path = '/signup' AND body ->> 'email' IS NULL AND body ->> 'phone' IS NULL THEN 'anonymous'
     WHEN m = 'POST' AND path = '/signup' THEN 'sign_in'
     WHEN path = '/verify' OR path ~ '^/factors/[^/]+/verify$' THEN 'verify'

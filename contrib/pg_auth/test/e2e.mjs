@@ -144,6 +144,10 @@ test('signInWithPassword, getUser, updateUser', async () => {
   assert.equal(up.error, null);
   assert.deepEqual(up.data.user.user_metadata, { theme: 'dark' });
 
+  const gc = await sb.auth.getClaims();
+  assert.equal(gc.error, null);
+  assert.equal(gc.data.claims.sub, data.user.id);
+
   const weak = await sb.auth.updateUser({ password: 'x' });
   assert.equal(weak.error?.code, 'weak_password');
   assert.deepEqual(weak.error?.reasons, ['length']);
@@ -212,6 +216,25 @@ test('resetPasswordForEmail + verifyOtp(recovery) + updateUser(password)', async
   const same = await sb.auth.updateUser({ password: alice.password });
   assert.equal(same.error?.code, 'same_password');
   assert.equal((await client().auth.signInWithPassword(alice)).error, null);
+});
+
+test('secure password change: reauthenticate() nonce', async () => {
+  sql(`SELECT auth.configure('secure_password_change', 'true')`);
+  try {
+    const sb = client();
+    await sb.auth.signInWithPassword(alice);
+    const no = await sb.auth.updateUser({ password: 'changed-pass-3' });
+    assert.equal(no.error?.code, 'reauthentication_needed');
+    assert.equal((await sb.auth.reauthenticate()).error, null);
+    const mail = await smtp.waitFor(alice.email, /Confirm it is you/);
+    const bad = await sb.auth.updateUser({ password: 'changed-pass-3', nonce: '000000' === mail.code ? '111111' : '000000' });
+    assert.equal(bad.error?.code, 'reauthentication_not_valid');
+    const ok = await sb.auth.updateUser({ password: 'changed-pass-3', nonce: mail.code });
+    assert.equal(ok.error, null);
+    alice.password = 'changed-pass-3';
+  } finally {
+    sql(`SELECT auth.configure('secure_password_change', NULL)`);
+  }
 });
 
 test('PKCE recovery link: GET /verify redirects with ?code=, exchangeCodeForSession', async () => {
@@ -338,6 +361,24 @@ test('OAuth / OIDC: authorize -> provider -> callback -> exchangeCodeForSession'
   const f2 = new URL(await followRedirects(d2.data.url, (u) => u.startsWith(SITE)));
   const ex2 = await sb2.auth.exchangeCodeForSession(f2.searchParams.get('code'));
   assert.equal(ex2.data.user.id, ex.data.user.id);
+
+  // link a second provider identity to a password user, then unlink it
+  const linker = client('pkce');
+  await linker.auth.signInWithPassword(alice);
+  oidc.setUser({ sub: 'oidc-alice', email: 'alice.elsewhere@example.test', email_verified: true, name: 'Alice' });
+  const ln = await linker.auth.linkIdentity({ provider: 'fakeoidc', options: { redirectTo: `${SITE}/linked` } });
+  assert.equal(ln.error, null);
+  const lf = new URL(await followRedirects(ln.data.url, (u) => u.startsWith(SITE)));
+  const lx = await linker.auth.exchangeCodeForSession(lf.searchParams.get('code'));
+  assert.equal(lx.error, null);
+  assert.equal(lx.data.user.email, alice.email);
+  const ids = (await linker.auth.getUserIdentities()).data.identities;
+  assert.deepEqual(ids.map((i) => i.provider).sort(), ['email', 'fakeoidc']);
+  assert.equal((await linker.auth.unlinkIdentity(ids.find((i) => i.provider === 'fakeoidc'))).error, null);
+  assert.deepEqual((await linker.auth.getUserIdentities()).data.identities.map((i) => i.provider), ['email']);
+  const last = await linker.auth.unlinkIdentity((await linker.auth.getUserIdentities()).data.identities[0]);
+  assert.equal(last.error?.code, 'single_identity_not_deletable');
+  oidc.setUser(oidcUser);
 
   // forged / replayed state
   const bad = await fetch(`${BASE}/auth/v1/callback?code=x&state=forged`, { redirect: 'manual' });
