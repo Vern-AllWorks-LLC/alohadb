@@ -22,13 +22,21 @@
  *	  never under user-supplied names:
  *	    file backend:     <pg_restapi.storage_path>/<db oid>/<id[0:2]>/<id>/<version>
  *	    database backend: storage.object_blobs (object_id, version, data)
- *	  A write first stores the bytes (temp file, fsync, rename), then
- *	  commits the row; the replaced or deleted version is unlinked after
- *	  the commit, a new file is unlinked if the transaction aborts.  A
- *	  crash in between leaves an unreferenced file, which storage.gc()
- *	  (also run by the worker about once an hour) removes.  Binding the
+ *	    s3 backend:       key <storage_s3_prefix><db oid>/<id[0:2]>/<id>/<version>
+ *	                      in pg_restapi.storage_s3_bucket (restapi_s3.c)
+ *	  A write first stores the bytes (temp file, fsync, rename; or a
+ *	  complete S3 PUT under the new, unique key), then commits the row;
+ *	  the replaced or deleted version is removed after the commit, a new
+ *	  file or S3 object is removed if the transaction aborts.  A crash (or
+ *	  an unreachable S3) in between leaves an unreferenced file or S3
+ *	  object, which storage.gc() (also run by the worker about once an
+ *	  hour) removes; it also aborts abandoned S3 multipart uploads.  So
+ *	  the database is the truth: a row never points at bytes that were not
+ *	  completely written, and stray bytes are only garbage.  Binding the
  *	  path to the object id means a user who can UPDATE a row cannot point
- *	  it at another object's bytes: ids are unique.
+ *	  it at another object's bytes: ids are unique.  Reads look for a
+ *	  version in the file store, then the database, then S3, so changing
+ *	  the backend keeps older objects readable.
  *
  *	  Not supported: image transformations (render/image, transform
  *	  options; they would need image codecs), object versioning, S3
@@ -66,11 +74,13 @@
 #include "utils/json.h"
 #include "utils/jsonb.h"
 #include "utils/memutils.h"
+#include "utils/resowner.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 
 #include "pg_restapi.h"
 #include "restapi_multipart.h"
+#include "restapi_s3.h"
 
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
@@ -89,6 +99,7 @@ int			restapi_storage_max_file_size = 50 * 1024;	/* kB */
 static const struct config_enum_entry storage_backend_options[] = {
 	{"file", RESTAPI_STORAGE_BACKEND_FILE, false},
 	{"database", RESTAPI_STORAGE_BACKEND_DATABASE, false},
+	{"s3", RESTAPI_STORAGE_BACKEND_S3, false},
 	{NULL, 0, false}
 };
 
@@ -105,8 +116,9 @@ restapi_storage_define_gucs(void)
 							   GUC_SUPERUSER_ONLY,
 							   NULL, NULL, NULL);
 	DefineCustomEnumVariable("pg_restapi.storage_backend",
-							 "Where the Storage API stores new object bytes: file or database.",
-							 "\"database\" keeps them in storage.object_blobs (bytea), for small deployments.",
+							 "Where the Storage API stores new object bytes: file, database or s3.",
+							 "\"database\" keeps them in storage.object_blobs (bytea), for small deployments; "
+							 "\"s3\" in an S3-compatible bucket (pg_restapi.storage_s3_*).",
 							 &restapi_storage_backend,
 							 RESTAPI_STORAGE_BACKEND_FILE,
 							 storage_backend_options,
@@ -124,6 +136,7 @@ restapi_storage_define_gucs(void)
 							PGC_SIGHUP,
 							GUC_UNIT_KB,
 							NULL, NULL, NULL);
+	restapi_s3_define_gucs();
 }
 
 /* Request body limit for /storage/v1/: the object plus form overhead. */
@@ -139,12 +152,16 @@ restapi_storage_body_limit(void)
 #define STORAGE_MAX_BUCKET			100
 #define STORAGE_SIGNED_UPLOAD_SECS	7200
 #define STORAGE_GC_INTERVAL_SECS	3600
+#define STORAGE_GC_S3_PAGES_SQL		100 /* x 1000 keys, storage.gc() */
+#define STORAGE_GC_S3_PAGES_WORKER	10	/* x 1000 keys, hourly */
+#define STORAGE_TUS_MAX_UPLOADS		100 /* in progress, per role and user */
+#define STORAGE_TUS_MAX_PARTS		1000	/* partial uploads in one concatenation */
 
 /* on every storage response */
 #define STORAGE_COMMON_HEADERS \
 	"Access-Control-Expose-Headers: Content-Range, Content-Length, Content-Disposition, " \
-	"ETag, Last-Modified, Location, Upload-Offset, Upload-Length, Tus-Resumable, " \
-	"Tus-Version, Tus-Max-Size, Tus-Extension\r\n" \
+	"ETag, Last-Modified, Location, Upload-Offset, Upload-Length, Upload-Defer-Length, " \
+	"Upload-Concat, Tus-Resumable, Tus-Version, Tus-Max-Size, Tus-Extension\r\n" \
 	"X-Content-Type-Options: nosniff\r\n"
 
 /* ----------------------------------------------------------------
@@ -935,13 +952,65 @@ file_unlink(const char *idver)
 	PG_END_TRY();
 }
 
+/*
+ * Things to clean up after the commit or the abort (cleanup_files):
+ *   "<id>/<version>"          file of an object version
+ *   "upload:<id>"             chunk file of a resumable upload
+ *   "s3:<key>"                S3 object
+ *   "s3mpu:<key>\n<upload>"   S3 multipart upload to abort
+ */
 static void
-remember(StorageReq *sr, List **list, const char *id, const char *version)
+remember_str(StorageReq *sr, List **list, const char *s)
 {
 	MemoryContext old = MemoryContextSwitchTo(sr->resp_cxt);
 
-	*list = lappend(*list, psprintf("%s/%s", id, version));
+	*list = lappend(*list, pstrdup(s));
 	MemoryContextSwitchTo(old);
+}
+
+static void
+remember(StorageReq *sr, List **list, const char *id, const char *version)
+{
+	remember_str(sr, list, psprintf("%s/%s", id, version));
+}
+
+/* S3 keys: <prefix><db oid>/<id[0:2]>/<id>/<version> and .../uploads/<upload id> */
+static char *
+s3_base_key(void)
+{
+	return psprintf("%s%u/", restapi_s3_key_prefix(), MyDatabaseId);
+}
+
+static char *
+s3_blob_key(const char *id, const char *version)
+{
+	if (!valid_uuid(id) || !valid_uuid(version))
+		elog(ERROR, "invalid object id or version");
+	return psprintf("%s%.2s/%s/%s", s3_base_key(), id, id, version);
+}
+
+static char *
+s3_upload_key(const char *upload_id)
+{
+	if (!valid_uuid(upload_id))
+		elog(ERROR, "invalid upload id");
+	return psprintf("%suploads/%s", s3_base_key(), upload_id);
+}
+
+static void
+remember_s3(StorageReq *sr, List **list, const char *key)
+{
+	remember_str(sr, list, psprintf("s3:%s", key));
+}
+
+/* Is there a file for (id, version) in the file store? */
+static bool
+file_version_exists(const char *id, const char *version)
+{
+	struct stat st;
+
+	return file_backend_configured() && is_absolute_path(restapi_storage_path) &&
+		valid_uuid(id) && valid_uuid(version) && stat(blob_file(id, version), &st) == 0;
 }
 
 /* Store the bytes of a new version (configured backend). */
@@ -953,6 +1022,14 @@ blob_write(StorageReq *sr, const char *id, const char *version,
 	{
 		remember(sr, &sr->unlink_abort, id, version);
 		file_put(id, version, data, len);
+	}
+	else if (restapi_storage_backend == RESTAPI_STORAGE_BACKEND_S3)
+	{
+		char	   *key = s3_blob_key(id, version);
+
+		/* a unique key: nothing else refers to it until the row commits */
+		remember_s3(sr, &sr->unlink_abort, key);
+		(void) restapi_s3_put(key, data, len);
 	}
 	else
 	{
@@ -986,7 +1063,11 @@ blob_delete_later(StorageReq *sr, const char *id, const char *version)
 		return;
 	remember(sr, &sr->unlink_commit, id, version);
 	priv_on(sr);
-	SQL("DELETE FROM storage.object_blobs WHERE object_id = $1::uuid AND version = $2", id, version);
+	/* neither in the database nor a file: S3 */
+	if (SQL("DELETE FROM storage.object_blobs WHERE object_id = $1::uuid AND version = $2",
+			id, version) == 0 &&
+		restapi_s3_configured() && !file_version_exists(id, version))
+		remember_s3(sr, &sr->unlink_commit, s3_blob_key(id, version));
 	if (!was)
 		priv_off(sr);
 }
@@ -1005,6 +1086,7 @@ delete_versions_later(StorageReq *sr, List *pairs)
 typedef struct BlobHandle
 {
 	int			fd;				/* file backend, or -1 */
+	char	   *s3key;			/* s3 backend, or NULL */
 	char	   *id;
 	char	   *version;
 	int64		size;
@@ -1018,6 +1100,7 @@ blob_open(StorageReq *sr, const char *id, const char *version, BlobHandle *h)
 	bool		found = false;
 
 	h->fd = -1;
+	h->s3key = NULL;
 	h->id = pstrdup(id ? id : "");
 	h->version = pstrdup(version ? version : "");
 	h->size = 0;
@@ -1057,8 +1140,21 @@ blob_open(StorageReq *sr, const char *id, const char *version, BlobHandle *h)
 	}
 	if (!was)
 		priv_off(sr);
+	if (!found && restapi_s3_configured())
+	{
+		char	   *key = s3_blob_key(id, version);
+
+		if (restapi_s3_head(key, &h->size))
+		{
+			h->s3key = key;
+			found = true;
+		}
+	}
+	/* report a missing configuration */
 	if (!found && restapi_storage_backend == RESTAPI_STORAGE_BACKEND_FILE)
-		(void) blob_root();		/* report a missing configuration */
+		(void) blob_root();
+	if (!found && restapi_storage_backend == RESTAPI_STORAGE_BACKEND_S3)
+		restapi_s3_check_ready();
 	return found;
 }
 
@@ -1084,6 +1180,8 @@ blob_read(StorageReq *sr, BlobHandle *h, int64 off, int64 len, MemoryContext cxt
 			done += n;
 		}
 	}
+	else if (h->s3key)
+		restapi_s3_get_range(h->s3key, off, len, buf);
 	else
 	{
 		bool		was = sr->priv;
@@ -1125,7 +1223,15 @@ blob_copy(StorageReq *sr, const char *id, const char *version,
 
 	if (!blob_open(sr, id, version, &h))
 		return false;
-	if (h.fd >= 0)
+	if (h.s3key)
+	{
+		/* server-side copy */
+		char	   *dst = s3_blob_key(new_id, new_version);
+
+		remember_s3(sr, &sr->unlink_abort, dst);
+		(void) restapi_s3_copy(h.s3key, dst, h.size);
+	}
+	else if (h.fd >= 0)
 	{
 		char	   *src = blob_file(id, version);
 		char	   *dir = blob_dir(new_id);
@@ -1176,7 +1282,7 @@ blob_copy(StorageReq *sr, const char *id, const char *version,
  * removed.
  */
 static int64
-storage_gc_files(int64 min_age)
+storage_gc_local(int64 min_age)
 {
 	char	   *root;
 	DIR		   *d1;
@@ -1268,6 +1374,150 @@ storage_gc_files(int64 min_age)
 	return removed;
 }
 
+/* object version key relative to s3_base_key(): "xx/<id>/<version>" */
+static bool
+s3_rel_version_key(const char *rel, char *id, char *ver)
+{
+	if (strlen(rel) != 2 + 1 + 36 + 1 + 36 || rel[2] != '/' || rel[39] != '/')
+		return false;
+	memcpy(id, rel + 3, 36);
+	id[36] = '\0';
+	memcpy(ver, rel + 40, 36);
+	ver[36] = '\0';
+	return valid_uuid(id) && valid_uuid(ver) && strncmp(rel, id, 2) == 0;
+}
+
+/*
+ * S3 part of the garbage collection: objects under this database's key
+ * prefix that no storage.objects row (or in-progress resumable upload)
+ * references, and multipart uploads no resumable upload references, all
+ * older than min_age.  Lists at most max_pages pages of 1000 keys.
+ */
+static int64
+storage_gc_s3(int64 min_age, int max_pages)
+{
+	char	   *base = s3_base_key();
+	char	   *after = NULL;
+	bool		truncated = true;
+	int64		removed = 0;
+	char	   *age = psprintf(INT64_FORMAT, min_age);
+	List	   *ups;
+	ListCell   *lc;
+	StringInfoData js;
+	uint64		n;
+
+	for (int page = 0; page < max_pages && truncated; page++)
+	{
+		List	   *ents = restapi_s3_list(base, after, 1000, &truncated);
+		List	   *gone = NIL;
+		bool		any = false;
+
+		initStringInfo(&js);
+		appendStringInfoChar(&js, '[');
+		foreach(lc, ents)
+		{
+			RestApiS3Entry *e = lfirst(lc);
+			const char *rel;
+			char		id[37],
+						ver[37];
+
+			after = e->key;
+			if (strncmp(e->key, base, strlen(base)) != 0)
+				continue;
+			rel = e->key + strlen(base);
+			if (any)
+				appendStringInfoChar(&js, ',');
+			appendStringInfoString(&js, "{\"key\": ");
+			escape_json(&js, e->key);
+			appendStringInfoString(&js, ", \"t\": ");
+			escape_json(&js, e->time);
+			if (s3_rel_version_key(rel, id, ver))
+				appendStringInfo(&js, ", \"oid\": \"%s\", \"ver\": \"%s\"}", id, ver);
+			else if (strncmp(rel, "uploads/", 8) == 0 && valid_uuid(rel + 8))
+				appendStringInfo(&js, ", \"upl\": \"%s\"}", rel + 8);
+			else
+			{
+				/* not ours: never touched */
+				appendStringInfoString(&js, ", \"skip\": true}");
+			}
+			any = true;
+		}
+		appendStringInfoChar(&js, ']');
+		if (!any)
+			continue;
+		n = SQL("SELECT k.key FROM pg_catalog.jsonb_to_recordset($1::jsonb) "
+				"AS k(key text, t timestamptz, oid uuid, ver text, upl uuid, skip boolean) "
+				"WHERE k.skip IS NOT TRUE AND k.t < pg_catalog.now() - "
+				"pg_catalog.make_interval(secs => $2::double precision) AND CASE "
+				"WHEN k.oid IS NOT NULL THEN NOT EXISTS (SELECT 1 FROM storage.objects o "
+				"  WHERE o.id = k.oid AND o.version = k.ver) "
+				"  AND NOT EXISTS (SELECT 1 FROM storage.resumable_uploads r "
+				"  WHERE r.object_id = k.oid AND r.version = k.ver) "
+				"ELSE NOT EXISTS (SELECT 1 FROM storage.resumable_uploads r WHERE r.id = k.upl) END",
+				js.data, age);
+		for (uint64 i = 0; i < n; i++)
+			gone = lappend(gone, V(i, 1));
+		if (gone)
+			restapi_s3_delete_many(gone);
+		removed += list_length(gone);
+	}
+
+	/* abandoned multipart uploads */
+	ups = restapi_s3_list_uploads(base, 1000);
+	if (ups == NIL)
+		return removed;
+	initStringInfo(&js);
+	appendStringInfoChar(&js, '[');
+	foreach(lc, ups)
+	{
+		RestApiS3Entry *e = lfirst(lc);
+
+		if (lc != list_head(ups))
+			appendStringInfoChar(&js, ',');
+		appendStringInfoString(&js, "{\"key\": ");
+		escape_json(&js, e->key);
+		appendStringInfoString(&js, ", \"uid\": ");
+		escape_json(&js, e->upload_id);
+		appendStringInfoString(&js, ", \"t\": ");
+		escape_json(&js, e->time);
+		appendStringInfoChar(&js, '}');
+	}
+	appendStringInfoChar(&js, ']');
+	n = SQL("SELECT k.key, k.uid FROM pg_catalog.jsonb_to_recordset($1::jsonb) "
+			"AS k(key text, uid text, t timestamptz) "
+			"WHERE k.t < pg_catalog.now() - pg_catalog.make_interval(secs => $2::double precision) "
+			"AND NOT EXISTS (SELECT 1 FROM storage.resumable_uploads r WHERE r.s3_upload_id = k.uid)",
+			js.data, age);
+	{
+		List	   *keys = NIL;
+		List	   *uids = NIL;
+
+		for (uint64 i = 0; i < n; i++)
+		{
+			keys = lappend(keys, V(i, 1));
+			uids = lappend(uids, V(i, 2));
+		}
+		for (int i = 0; i < list_length(keys); i++)
+			restapi_s3_mpu_abort(list_nth(keys, i), list_nth(uids, i));
+		removed += list_length(keys);
+	}
+	return removed;
+}
+
+/*
+ * Garbage collection of the file store, storage.object_blobs and (when
+ * pg_restapi.storage_s3_bucket is set) S3.
+ */
+static int64
+storage_gc_files(int64 min_age, int max_s3_pages)
+{
+	int64		removed = storage_gc_local(min_age);
+
+	if (restapi_s3_configured() && restapi_s3_available())
+		removed += storage_gc_s3(min_age, max_s3_pages);
+	return removed;
+}
+
 /* storage.gc(min_age interval) RETURNS bigint (pg_storage) */
 Datum
 pg_restapi_storage_gc(PG_FUNCTION_ARGS)
@@ -1283,7 +1533,7 @@ pg_restapi_storage_gc(PG_FUNCTION_ARGS)
 	secs = iv->time / USECS_PER_SEC + (int64) iv->day * SECS_PER_DAY +
 		(int64) iv->month * DAYS_PER_MONTH * SECS_PER_DAY;
 	SPI_connect();
-	removed = storage_gc_files(Max(secs, 0));
+	removed = storage_gc_files(Max(secs, 0), STORAGE_GC_S3_PAGES_SQL);
 	SPI_finish();
 	PG_RETURN_INT64(removed);
 }
@@ -1605,6 +1855,329 @@ typedef enum StoreMode
 	STORE_UPDATE				/* PUT: must exist */
 } StoreMode;
 
+/* A resumable (tus) upload: a row of storage.resumable_uploads */
+typedef struct TusRow
+{
+	char	   *id;
+	char	   *bucket;			/* NULL for partial uploads without one */
+	char	   *name;
+	char	   *owner;
+	int64		length;			/* -1 while deferred (Upload-Defer-Length) */
+	int64		offset;
+	char	   *ctype;
+	char	   *cc;
+	char	   *umeta;
+	bool		upsert;
+	bool		partial;		/* Upload-Concat: partial */
+	int			backend;		/* RESTAPI_STORAGE_BACKEND_* chosen at creation */
+	char	   *object_id;		/* s3: the object key chosen at creation */
+	char	   *version;
+	char	   *s3_key;
+	char	   *s3_upload_id;	/* multipart upload, NULL until the first part */
+	List	   *s3_parts;		/* ETags of the uploaded parts */
+	char	   *s3_etag;		/* S3 finished the upload in this request */
+} TusRow;
+
+/* Where the bytes of a new version come from */
+typedef struct BlobSrc
+{
+	const char *data;			/* in memory ... */
+	size_t		len;
+	List	   *uploads;		/* ... or finished uploads (TusRow *), concatenated */
+	int64		size;			/* their total size */
+} BlobSrc;
+
+static char *upload_path(const char *upload_id);
+
+static char *
+quoted_etag(const char *e)
+{
+	return e[0] == '"' ? pstrdup(e) : psprintf("\"%s\"", e);
+}
+
+/* MD5 of the first len bytes of an open file (quoted, like an ETag) */
+static char *
+md5_fd(int fd, const char *path, int64 len, char *buf, int bufsize)
+{
+	pg_cryptohash_ctx *ctx = pg_cryptohash_create(PG_MD5);
+	uint8		d[16];
+	char		hex[33];
+	int64		done = 0;
+
+	if (ctx == NULL || pg_cryptohash_init(ctx) < 0)
+		elog(ERROR, "could not compute MD5");
+	while (done < len)
+	{
+		ssize_t		n = pg_pread(fd, buf, Min(len - done, bufsize), done);
+
+		if (n <= 0)
+		{
+			pg_cryptohash_free(ctx);
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not read \"%s\": %m", path)));
+		}
+		if (pg_cryptohash_update(ctx, (const uint8 *) buf, n) < 0)
+			elog(ERROR, "could not compute MD5");
+		done += n;
+	}
+	if (pg_cryptohash_final(ctx, d, sizeof(d)) < 0)
+		elog(ERROR, "could not compute MD5");
+	pg_cryptohash_free(ctx);
+	for (int i = 0; i < 16; i++)
+		sprintf(hex + i * 2, "%02x", d[i]);
+	return psprintf("\"%s\"", hex);
+}
+
+/*
+ * File backend: the chunk files of finished uploads become (id, version).
+ * One whole upload is hard-linked; a concatenation is copied 1 MB at a
+ * time into a temporary file, fsynced and renamed.  Returns the ETag.
+ */
+static char *
+file_assemble(StorageReq *sr, const char *id, const char *version, BlobSrc *src)
+{
+	char	   *dir = blob_dir(id);
+	char	   *final = blob_file(id, version);
+	char	   *tmp = psprintf("%s/.tmp.%s", dir, version);
+	int			bufsize = 1024 * 1024;
+	char	   *buf = palloc(bufsize);
+	TusRow	   *t0 = linitial(src->uploads);
+	int			fd;
+	ListCell   *lc;
+	char	   *etag;
+
+	make_dirs(dir);
+	remember(sr, &sr->unlink_abort, id, version);
+	if (list_length(src->uploads) == 1)
+	{
+		char	   *up = upload_path(t0->id);
+		struct stat st;
+
+		/* uploads are never written again once complete: link it */
+		if (stat(up, &st) == 0 && st.st_size == t0->length && link(up, final) == 0)
+		{
+			fsync_fname(dir, true);
+			fd = OpenTransientFile(final, O_RDONLY | O_NOFOLLOW | PG_BINARY);
+			if (fd < 0)
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not open \"%s\": %m", final)));
+			etag = md5_fd(fd, final, t0->length, buf, bufsize);
+			CloseTransientFile(fd);
+			return etag;
+		}
+	}
+
+	fd = OpenTransientFile(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | PG_BINARY);
+	if (fd < 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not create file \"%s\": %m", tmp)));
+	{
+		pg_cryptohash_ctx *ctx = pg_cryptohash_create(PG_MD5);
+		uint8		d[16];
+		char		hex[33];
+
+		if (ctx == NULL || pg_cryptohash_init(ctx) < 0)
+			elog(ERROR, "could not compute MD5");
+		foreach(lc, src->uploads)
+		{
+			TusRow	   *t = lfirst(lc);
+			char	   *up = upload_path(t->id);
+			int			in = OpenTransientFile(up, O_RDONLY | O_NOFOLLOW | PG_BINARY);
+			int64		done = 0;
+
+			if (in < 0)
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not open \"%s\": %m", up)));
+			while (done < t->length)
+			{
+				ssize_t		n = pg_pread(in, buf, Min(t->length - done, bufsize), done);
+
+				if (n <= 0)
+					ereport(ERROR,
+							(errcode_for_file_access(),
+							 errmsg("could not read \"%s\": %m", up)));
+				write_all(fd, tmp, buf, n);
+				if (pg_cryptohash_update(ctx, (const uint8 *) buf, n) < 0)
+					elog(ERROR, "could not compute MD5");
+				done += n;
+			}
+			CloseTransientFile(in);
+		}
+		if (pg_cryptohash_final(ctx, d, sizeof(d)) < 0)
+			elog(ERROR, "could not compute MD5");
+		pg_cryptohash_free(ctx);
+		for (int i = 0; i < 16; i++)
+			sprintf(hex + i * 2, "%02x", d[i]);
+		etag = psprintf("\"%s\"", hex);
+	}
+	if (pg_fsync(fd) != 0)
+	{
+		int			save = errno;
+
+		CloseTransientFile(fd);
+		unlink(tmp);
+		errno = save;
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not fsync file \"%s\": %m", tmp)));
+	}
+	CloseTransientFile(fd);
+	if (durable_rename(tmp, final, LOG) != 0)
+	{
+		unlink(tmp);
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not store object data")));
+	}
+	return etag;
+}
+
+/* Database backend: the chunks of finished uploads become one blob. */
+static char *
+db_assemble(StorageReq *sr, const char *id, const char *version, BlobSrc *src)
+{
+	bool		was = sr->priv;
+	List	   *ids = NIL;
+	ListCell   *lc;
+	char	   *etag;
+
+	foreach(lc, src->uploads)
+		ids = lappend(ids, ((TusRow *) lfirst(lc))->id);
+	priv_on(sr);
+	if (SQL("INSERT INTO storage.object_blobs (object_id, version, data) "
+			"SELECT $1::uuid, $2, COALESCE((SELECT pg_catalog.string_agg(c.data, ''::bytea "
+			"ORDER BY u.ord, c.chunk_offset) "
+			"FROM pg_catalog.jsonb_array_elements_text($3::jsonb) WITH ORDINALITY AS u(id, ord) "
+			"JOIN storage.resumable_upload_chunks c ON c.upload_id = u.id::uuid), ''::bytea) "
+			"RETURNING pg_catalog.md5(data), pg_catalog.octet_length(data)",
+			id, version, json_array_of(ids)) != 1 ||
+		pg_strtoint64(V(0, 2)) != src->size)
+		elog(ERROR, "resumable upload data is incomplete");
+	etag = psprintf("\"%s\"", V(0, 1));
+	if (!was)
+		priv_off(sr);
+	return etag;
+}
+
+/*
+ * S3 backend.  A whole upload already sits at the key chosen when it was
+ * created, which normally is the object's key; otherwise (an upsert that
+ * found a different object) it is copied server-side.  A concatenation of
+ * partial uploads (each a finished S3 object) becomes a new multipart
+ * upload: pieces of at least 5 MB are copied server-side (UploadPartCopy),
+ * smaller ones are read and gathered into parts of storage_s3_part_size,
+ * so at most one part is held in memory.
+ */
+static char *
+s3_assemble(StorageReq *sr, const char *id, const char *version, BlobSrc *src)
+{
+	char	   *dst = s3_blob_key(id, version);
+	TusRow	   *t0 = linitial(src->uploads);
+	int64		part = restapi_s3_part_bytes();
+	char	   *buf;
+	int64		blen = 0;
+	char	   *uid = NULL;
+	List	   *etags = NIL;
+	int			pn = 0;
+	ListCell   *lc;
+	char	   *etag;
+
+	if (list_length(src->uploads) == 1 && !t0->partial)
+	{
+		if (strcmp(t0->s3_key, dst) == 0)
+		{
+			if (t0->s3_etag == NULL)
+				elog(ERROR, "resumable upload is not complete");
+			/* completed in this request: useless if the row is not stored */
+			remember_s3(sr, &sr->unlink_abort, dst);
+			return quoted_etag(t0->s3_etag);
+		}
+		remember_s3(sr, &sr->unlink_abort, dst);
+		etag = restapi_s3_copy(t0->s3_key, dst, t0->length);
+		remember_s3(sr, &sr->unlink_commit, t0->s3_key);
+		return quoted_etag(etag);
+	}
+
+	remember_s3(sr, &sr->unlink_abort, dst);
+	buf = palloc(part);
+	foreach(lc, src->uploads)
+	{
+		TusRow	   *t = lfirst(lc);
+		int64		off = 0;
+
+		while (off < t->length)
+		{
+			if (blen == 0 && t->length - off >= S3_MIN_PART_SIZE)
+			{
+				int64		n = Min(t->length - off, (int64) 1024 * 1024 * 1024);
+
+				if (uid == NULL)
+				{
+					uid = restapi_s3_mpu_create(dst);
+					remember_str(sr, &sr->unlink_abort, psprintf("s3mpu:%s\n%s", dst, uid));
+				}
+				if (pn >= S3_MAX_PARTS)
+					elog(ERROR, "too many S3 parts");
+				etags = lappend(etags, restapi_s3_mpu_part_copy(dst, uid, ++pn, t->s3_key, off, n));
+				off += n;
+			}
+			else
+			{
+				int64		take = Min(t->length - off, part - blen);
+
+				restapi_s3_get_range(t->s3_key, off, take, buf + blen);
+				blen += take;
+				off += take;
+				if (blen >= part)
+				{
+					if (uid == NULL)
+					{
+						uid = restapi_s3_mpu_create(dst);
+						remember_str(sr, &sr->unlink_abort, psprintf("s3mpu:%s\n%s", dst, uid));
+					}
+					if (pn >= S3_MAX_PARTS)
+						elog(ERROR, "too many S3 parts");
+					etags = lappend(etags, restapi_s3_mpu_part(dst, uid, ++pn, buf, blen));
+					blen = 0;
+				}
+			}
+			CHECK_FOR_INTERRUPTS();
+		}
+	}
+	if (uid == NULL)
+	{
+		/* everything fitted in one part */
+		(void) restapi_s3_put(dst, buf, blen);
+		return psprintf("\"%s\"", md5_hex(buf, blen));
+	}
+	if (blen > 0)
+		etags = lappend(etags, restapi_s3_mpu_part(dst, uid, ++pn, buf, blen));
+	return quoted_etag(restapi_s3_mpu_complete(dst, uid, etags));
+}
+
+/* Store the bytes of a new version; returns its ETag. */
+static char *
+blob_store(StorageReq *sr, const char *id, const char *version, BlobSrc *src)
+{
+	TusRow	   *t0;
+
+	if (src->uploads == NIL)
+	{
+		blob_write(sr, id, version, src->data, src->len);
+		return psprintf("\"%s\"", md5_hex(src->data, src->len));
+	}
+	t0 = linitial(src->uploads);
+	if (t0->backend == RESTAPI_STORAGE_BACKEND_FILE)
+		return file_assemble(sr, id, version, src);
+	if (t0->backend == RESTAPI_STORAGE_BACKEND_DATABASE)
+		return db_assemble(sr, id, version, src);
+	return s3_assemble(sr, id, version, src);
+}
+
 /*
  * Write the bytes and the row for bucket/name.  Runs as the current role
  * (the request's, or the worker's for signed uploads).  owner is the sub
@@ -1612,16 +2185,23 @@ typedef enum StoreMode
  */
 static RestApiResponse *
 store_object(StorageReq *sr, const char *bucket, const char *name, StoreMode mode,
-			 const char *owner, const char *data, size_t len, const char *mimetype,
+			 const char *owner, BlobSrc *src, const char *mimetype,
 			 const char *cache_control, const char *user_metadata,
 			 const char *content_encoding, const char **id_out)
 {
 	char	   *old_id = NULL;
 	char	   *old_version = NULL;
 	char	   *id;
-	char	   *version = new_uuid();
-	char	   *etag = psprintf("\"%s\"", md5_hex(data, len));
-	char	   *size = psprintf("%zu", len);
+	char	   *version;
+	char	   *etag;
+	char	   *size = psprintf(INT64_FORMAT, src->uploads ? src->size : (int64) src->len);
+	TusRow	   *pref = NULL;
+
+	/* an S3 upload chose the object's key when it was created */
+	if (list_length(src->uploads) == 1 &&
+		((TusRow *) linitial(src->uploads))->object_id != NULL &&
+		!((TusRow *) linitial(src->uploads))->partial)
+		pref = linitial(src->uploads);
 
 	if (mode != STORE_INSERT)
 	{
@@ -1635,8 +2215,22 @@ store_object(StorageReq *sr, const char *bucket, const char *name, StoreMode mod
 		else if (mode == STORE_UPDATE)
 			return ERR_NO_OBJECT(sr);
 	}
-	id = old_id ? old_id : new_uuid();
-	blob_write(sr, id, version, data, len);
+	if (pref && old_id == NULL)
+	{
+		bool		was = sr->priv;
+		bool		taken;
+
+		/* the id chosen then may belong to an object renamed since */
+		priv_on(sr);
+		taken = SQL("SELECT 1 FROM storage.objects WHERE id = $1::uuid", pref->object_id) > 0;
+		if (!was)
+			priv_off(sr);
+		if (taken)
+			pref = NULL;
+	}
+	id = old_id ? old_id : (pref ? pref->object_id : new_uuid());
+	version = (pref && strcmp(id, pref->object_id) == 0) ? pref->version : new_uuid();
+	etag = blob_store(sr, id, version, src);
 
 	if (old_id)
 	{
@@ -1696,6 +2290,7 @@ upload(StorageReq *sr, const char *bucket, const char *name, StoreMode mode,
 {
 	BucketCfg	cfg;
 	UploadBody	u;
+	BlobSrc		src = {0};
 	RestApiResponse *r;
 	const char *id;
 
@@ -1705,7 +2300,9 @@ upload(StorageReq *sr, const char *bucket, const char *name, StoreMode mode,
 		return r;
 	if ((r = check_limits(sr, &cfg, u.len, u.mimetype)) != NULL)
 		return r;
-	r = store_object(sr, bucket, name, mode, owner, u.data, u.len, u.mimetype,
+	src.data = u.data;
+	src.len = u.len;
+	r = store_object(sr, bucket, name, mode, owner, &src, u.mimetype,
 					 u.cache_control, u.user_metadata, u.content_encoding, &id);
 	if (r != NULL)
 		return r;
@@ -2961,26 +3558,41 @@ dispatch(StorageReq *sr)
 }
 
 /* ----------------------------------------------------------------
- * TUS resumable uploads (tus.io protocol 1.0.0: creation, termination)
+ * TUS resumable uploads (tus.io protocol 1.0.0; extensions creation,
+ * creation-defer-length, termination and concatenation)
  *
- *   POST   /upload/resumable          Upload-Length, Upload-Metadata
- *          (bucketName, objectName, contentType, cacheControl, metadata),
- *          x-upsert -> 201, Location: .../upload/resumable/<id>
- *   HEAD   /upload/resumable/<id>     -> Upload-Offset, Upload-Length
- *   PATCH  /upload/resumable/<id>     Upload-Offset, application/offset+octet-stream
- *          -> 204, Upload-Offset; the last chunk creates the object
+ *   POST   /upload/resumable          Upload-Length or Upload-Defer-Length: 1,
+ *          Upload-Metadata (bucketName, objectName, contentType, cacheControl,
+ *          metadata), x-upsert -> 201, Location: .../upload/resumable/<id>
+ *          With Upload-Concat: partial the upload is a part that never
+ *          becomes an object by itself (bucketName/objectName optional);
+ *          Upload-Concat: final;<url> <url>... creates the object from
+ *          finished partial uploads (no Upload-Length, no PATCH).
+ *   HEAD   /upload/resumable/<id>     -> Upload-Offset, Upload-Length (or
+ *          Upload-Defer-Length: 1), Upload-Concat: partial
+ *   PATCH  /upload/resumable/<id>     Upload-Offset, application/offset+octet-stream,
+ *          Upload-Length once known -> 204, Upload-Offset; the last chunk
+ *          creates the object
  *   DELETE /upload/resumable/<id>     -> 204
  *
- * Chunks are appended to <storage_path>/<db oid>/uploads/<id> (file
- * backend required), state lives in storage.resumable_uploads.  Every
- * request must authenticate as the role that created the upload; the
- * object is created as that role, so storage.objects policies apply.
- * Each chunk is one HTTP request, so it is limited by the body limit,
- * but the object may be as large as pg_restapi.storage_max_file_size.
+ * State lives in storage.resumable_uploads; the bytes collect in the
+ * backend chosen at creation: a file <storage_path>/<db oid>/uploads/<id>
+ * (file), rows of storage.resumable_upload_chunks (database), or an S3
+ * multipart upload whose parts are sent as the chunks arrive (s3; a tail
+ * below S3's 5 MB part minimum waits in resumable_upload_chunks until it
+ * fills a part or the upload ends).  Every request must authenticate as
+ * the role and user that created the upload; the object is created as
+ * that role, so storage.objects policies apply.  Partial uploads that name
+ * no bucket are checked against the global size limit only, and the final
+ * upload against the bucket and the policies.  Each role and user may
+ * have STORAGE_TUS_MAX_UPLOADS uploads in progress.  Each chunk is one
+ * HTTP request, so it is limited by the body limit, but the object may be
+ * as large as pg_restapi.storage_max_file_size.
  * ---------------------------------------------------------------- */
 
 #define TUS_HEADERS \
-	"Tus-Resumable: 1.0.0\r\nTus-Version: 1.0.0\r\nTus-Extension: creation,termination\r\n"
+	"Tus-Resumable: 1.0.0\r\nTus-Version: 1.0.0\r\n" \
+	"Tus-Extension: creation,creation-defer-length,termination,concatenation\r\n"
 
 static char *
 upload_dir(void)
@@ -2988,11 +3600,20 @@ upload_dir(void)
 	return psprintf("%s/uploads", blob_root());
 }
 
+static char *
+upload_path(const char *upload_id)
+{
+	if (!valid_uuid(upload_id))
+		elog(ERROR, "invalid upload id");
+	return psprintf("%s/%s", upload_dir(), upload_id);
+}
+
 static RestApiResponse *
 tus_resp(StorageReq *sr, int status, const char *extra)
 {
 	return sr_resp(sr, status, NULL, 0, NULL,
-				   psprintf("%sCache-Control: no-store\r\n%s", TUS_HEADERS, extra ? extra : ""));
+				   psprintf("%sTus-Max-Size: " INT64_FORMAT "\r\nCache-Control: no-store\r\n%s",
+							TUS_HEADERS, STORAGE_MAX_FILE_BYTES(), extra ? extra : ""));
 }
 
 /* Upload-Metadata: key base64,key base64,... -> value of key or NULL */
@@ -3032,101 +3653,66 @@ tus_meta(const char *hdr, const char *key)
 	return NULL;
 }
 
-static RestApiResponse *
-tus_create(StorageReq *sr)
+/* a non-negative decimal header value */
+static bool
+parse_length(const char *s, int64 *out)
 {
-	char	   *len_h = http_header_value(sr->req, "Upload-Length");
-	char	   *meta = http_header_value(sr->req, "Upload-Metadata");
-	char	   *bucket = tus_meta(meta, "bucketName");
-	char	   *name = tus_meta(meta, "objectName");
-	char	   *ctype = tus_meta(meta, "contentType");
-	char	   *cc = tus_meta(meta, "cacheControl");
-	char	   *umeta = tus_meta(meta, "metadata");
-	bool		upsert = header_true(sr->req, "x-upsert");
-	int64		length;
 	char	   *end;
-	BucketCfg	cfg;
-	RestApiResponse *r;
-	char	   *id = new_uuid();
-	char	   *path;
-	int			fd;
-	char	   *host;
 
-	if (len_h == NULL)
-		return ERR_BAD(sr, "Upload-Length is required (Upload-Defer-Length is not supported)");
+	if (s == NULL || !isdigit((unsigned char) s[0]))
+		return false;
 	errno = 0;
-	length = strtoi64(len_h, &end, 10);
-	if (errno || end == len_h || *end != '\0' || length < 0)
-		return ERR_BAD(sr, "invalid Upload-Length");
-	if (bucket == NULL || name == NULL)
-		return ERR_BAD(sr, "Upload-Metadata must contain bucketName and objectName");
-	if (!valid_bucket_id(bucket))
-		return ERR_BAD(sr, "invalid bucket id");
-	if (!valid_object_name(name))
-		return sr_error(sr, 400, "InvalidKey", psprintf("Invalid key: %s", name));
-	if (ctype == NULL || ctype[0] == '\0')
-		ctype = "application/octet-stream";
-	if (mime_base(ctype) == NULL)
-		return ERR_BAD(sr, "invalid content type");
-	cc = cache_control_value(cc && cc[0] ? cc : "no-cache");
-	if (!safe_header_value(cc, 255))
-		return ERR_BAD(sr, "invalid cache control value");
-	if (umeta && !valid_json_object(umeta))
-		return ERR_BAD(sr, "metadata must be a JSON object");
-	if (!bucket_cfg(sr, bucket, &cfg))
-		return ERR_NO_BUCKET(sr);
-	if ((r = check_limits(sr, &cfg, length, ctype)) != NULL)
-		return r;
-	if ((r = try_insert(sr, bucket, name, upsert)) != NULL)
-		return r;
-
-	/* the (empty) chunk file, then the state row */
-	make_dirs(upload_dir());
-	path = psprintf("%s/%s", upload_dir(), id);
-	fd = OpenTransientFile(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | PG_BINARY);
-	if (fd < 0)
-		ereport(ERROR,
-				(errcode_for_file_access(),
-				 errmsg("could not create file \"%s\": %m", path)));
-	CloseTransientFile(fd);
-	{
-		MemoryContext old = MemoryContextSwitchTo(sr->resp_cxt);
-
-		sr->unlink_abort = lappend(sr->unlink_abort, psprintf("upload:%s", id));
-		MemoryContextSwitchTo(old);
-	}
-	priv_on(sr);
-	SQL("INSERT INTO storage.resumable_uploads (id, bucket_id, name, role, owner_id, "
-		"upload_length, content_type, cache_control, user_metadata, upsert) "
-		"VALUES ($1::uuid, $2, $3, $4, NULLIF($5, ''), $6::bigint, $7, $8, $9::jsonb, $10::boolean)",
-		id, bucket, name, sr->role, sr->sub, psprintf(INT64_FORMAT, length), ctype, cc, umeta,
-		upsert ? "true" : "false");
-	priv_off(sr);
-
-	host = http_header_value(sr->req, "Host");
-	if (host == NULL || !safe_header_value(host, 255) || strchr(host, ' '))
-		host = "localhost";
-	{
-		char	   *fwd = http_header_value(sr->req, "X-Forwarded-Proto");
-		const char *proto = (sr->req->tls || (fwd && strcmp(fwd, "https") == 0)) ? "https" : "http";
-
-		return tus_resp(sr, 201, psprintf("Location: %s://%s/storage/v1/upload/resumable/%s\r\n"
-										  "Upload-Offset: 0\r\n", proto, host, id));
-	}
+	*out = strtoi64(s, &end, 10);
+	return errno == 0 && *end == '\0' && *out >= 0;
 }
 
-typedef struct TusRow
+/* largest object an upload may become (bucket limit, if known) */
+static int64
+tus_limit(BucketCfg *cfg)
 {
-	char	   *bucket;
-	char	   *name;
-	char	   *owner;
-	int64		length;
-	int64		offset;
-	char	   *ctype;
-	char	   *cc;
-	char	   *umeta;
-	bool		upsert;
-} TusRow;
+	int64		limit = STORAGE_MAX_FILE_BYTES();
+
+	if (cfg && cfg->size_limit > 0 && cfg->size_limit < limit)
+		limit = cfg->size_limit;
+	return limit;
+}
+
+/*
+ * Partial uploads that name no bucket are not checked against any policy
+ * until the final upload, so together they may hold at most
+ * storage_max_file_size per role and user (enough for one object).
+ * NULL if `more` bytes fit, besides those of upload `except`.
+ */
+static RestApiResponse *
+tus_check_unbound(StorageReq *sr, const char *except, int64 more)
+{
+	int64		used;
+
+	priv_on(sr);
+	SQL("SELECT COALESCE(pg_catalog.sum(COALESCE(upload_length, upload_offset)), 0) "
+		"FROM storage.resumable_uploads WHERE role = $1 AND COALESCE(owner_id, '') = $2 "
+		"AND is_partial AND bucket_id IS NULL AND id::text <> COALESCE($3, '') "
+		"AND created_at > pg_catalog.now() - interval '1 day'",
+		sr->role, sr->sub, except);
+	used = pg_strtoint64(V(0, 1));
+	priv_off(sr);
+	if (used + more > STORAGE_MAX_FILE_BYTES())
+		return sr_error(sr, 413, "EntityTooLarge",
+						"partial uploads without a bucket exceed the maximum object size together");
+	return NULL;
+}
+
+static const char *
+backend_name(int b)
+{
+	return b == RESTAPI_STORAGE_BACKEND_S3 ? "s3" :
+		b == RESTAPI_STORAGE_BACKEND_DATABASE ? "database" : "file";
+}
+
+#define TUS_COLS \
+	"id::text, bucket_id, name, COALESCE(owner_id, ''), upload_length, upload_offset, " \
+	"content_type, cache_control, user_metadata::text, upsert, is_partial, backend, " \
+	"object_id::text, version, s3_key, s3_upload_id, pg_catalog.array_to_string(s3_parts, E'\\n')"
 
 /* the upload, if it belongs to the request's role and sub; locked */
 static bool
@@ -3134,137 +3720,556 @@ tus_fetch(StorageReq *sr, const char *id, TusRow *t)
 {
 	bool		found = false;
 
+	memset(t, 0, sizeof(*t));
 	priv_on(sr);
-	if (SQL("SELECT bucket_id, name, COALESCE(owner_id, ''), upload_length, upload_offset, "
-			"content_type, cache_control, user_metadata::text, upsert "
-			"FROM storage.resumable_uploads WHERE id = $1::uuid AND role = $2 "
+	if (SQL("SELECT " TUS_COLS " FROM storage.resumable_uploads WHERE id = $1::uuid AND role = $2 "
 			"AND COALESCE(owner_id, '') = $3 AND created_at > pg_catalog.now() - interval '1 day' "
 			"FOR UPDATE", id, sr->role, sr->sub) == 1)
 	{
+		char	   *b;
+		char	   *parts;
+
 		found = true;
-		t->bucket = V(0, 1);
-		t->name = V(0, 2);
-		t->owner = V(0, 3);
-		t->length = pg_strtoint64(V(0, 4));
-		t->offset = pg_strtoint64(V(0, 5));
-		t->ctype = V(0, 6);
-		t->cc = V(0, 7);
-		t->umeta = V(0, 8);
-		t->upsert = strcmp(V(0, 9), "t") == 0;
+		t->id = V(0, 1);
+		t->bucket = V(0, 2);
+		t->name = V(0, 3);
+		t->owner = V(0, 4);
+		t->length = V(0, 5) ? pg_strtoint64(V(0, 5)) : -1;
+		t->offset = pg_strtoint64(V(0, 6));
+		t->ctype = V(0, 7);
+		t->cc = V(0, 8);
+		t->umeta = V(0, 9);
+		t->upsert = strcmp(V(0, 10), "t") == 0;
+		t->partial = strcmp(V(0, 11), "t") == 0;
+		b = V(0, 12);
+		t->backend = strcmp(b, "s3") == 0 ? RESTAPI_STORAGE_BACKEND_S3 :
+			strcmp(b, "database") == 0 ? RESTAPI_STORAGE_BACKEND_DATABASE :
+			RESTAPI_STORAGE_BACKEND_FILE;
+		t->object_id = V(0, 13);
+		t->version = V(0, 14);
+		t->s3_key = V(0, 15);
+		t->s3_upload_id = V(0, 16);
+		parts = V(0, 17);
+		if (parts && parts[0])
+		{
+			char	   *save;
+
+			for (char *tok = strtok_r(parts, "\n", &save); tok; tok = strtok_r(NULL, "\n", &save))
+				t->s3_parts = lappend(t->s3_parts, tok);
+		}
 	}
 	priv_off(sr);
 	return found;
 }
 
-/* Last chunk in: move the chunk file in as the object's first version. */
-static RestApiResponse *
-tus_finish(StorageReq *sr, const char *upload_id, TusRow *t)
+/* write back offset, length and S3 progress */
+static void
+tus_save(StorageReq *sr, TusRow *t)
 {
-	char	   *path = psprintf("%s/%s", upload_dir(), upload_id);
-	BucketCfg	cfg;
-	RestApiResponse *r;
-	char	   *data;
-	int			fd;
-	const char *id;
-	int64		done = 0;
-
-	/*
-	 * The object goes through the same path as a buffered upload; the file
-	 * is read back once (it is at most pg_restapi.storage_max_file_size).
-	 */
-	if (!bucket_cfg(sr, t->bucket, &cfg))
-		return ERR_NO_BUCKET(sr);
-	if ((r = check_limits(sr, &cfg, t->length, t->ctype)) != NULL)
-		return r;
-	fd = OpenTransientFile(path, O_RDONLY | O_NOFOLLOW | PG_BINARY);
-	if (fd < 0)
-		ereport(ERROR,
-				(errcode_for_file_access(),
-				 errmsg("could not open \"%s\": %m", path)));
-	data = MemoryContextAllocHuge(CurrentMemoryContext, t->length + 1);
-	while (done < t->length)
-	{
-		ssize_t		n = pg_pread(fd, data + done, Min(t->length - done, 1024 * 1024), done);
-
-		if (n <= 0)
-		{
-			CloseTransientFile(fd);
-			ereport(ERROR,
-					(errcode_for_file_access(),
-					 errmsg("could not read \"%s\": %m", path)));
-		}
-		done += n;
-	}
-	CloseTransientFile(fd);
-	r = store_object(sr, t->bucket, t->name, t->upsert ? STORE_UPSERT : STORE_INSERT,
-					 t->owner, data, t->length, t->ctype, t->cc, t->umeta, NULL, &id);
-	if (r)
-		return r;
 	priv_on(sr);
-	SQL("DELETE FROM storage.resumable_uploads WHERE id = $1::uuid", upload_id);
+	SQL("UPDATE storage.resumable_uploads SET upload_length = $2::bigint, upload_offset = $3::bigint, "
+		"s3_upload_id = $4, s3_parts = ARRAY(SELECT pg_catalog.jsonb_array_elements_text($5::jsonb)) "
+		"WHERE id = $1::uuid",
+		t->id, t->length >= 0 ? psprintf(INT64_FORMAT, t->length) : NULL,
+		psprintf(INT64_FORMAT, t->offset), t->s3_upload_id, json_array_of(t->s3_parts));
 	priv_off(sr);
-	{
-		MemoryContext old = MemoryContextSwitchTo(sr->resp_cxt);
+}
 
-		sr->unlink_commit = lappend(sr->unlink_commit, psprintf("upload:%s", upload_id));
-		MemoryContextSwitchTo(old);
+/* append a chunk row (database backend; S3 tails); runs privileged */
+static void
+chunk_insert(StorageReq *sr, const char *upload_id, int64 off, const char *data, size_t len)
+{
+	bytea	   *b = palloc(len + VARHDRSZ);
+	Oid			types[3] = {TEXTOID, INT8OID, BYTEAOID};
+	Datum		vals[3];
+
+	SET_VARSIZE(b, len + VARHDRSZ);
+	memcpy(VARDATA(b), data, len);
+	vals[0] = CStringGetTextDatum(upload_id);
+	vals[1] = Int64GetDatum(off);
+	vals[2] = PointerGetDatum(b);
+	priv_on(sr);
+	if (SPI_execute_with_args("INSERT INTO storage.resumable_upload_chunks (upload_id, chunk_offset, data) "
+							  "VALUES ($1::uuid, $2, $3)", 3, types, vals, NULL, false, 0) < 0)
+		elog(ERROR, "could not store upload data");
+	priv_off(sr);
+	pfree(b);
+}
+
+/* all chunk rows of an upload, concatenated; runs privileged */
+static char *
+chunks_load(StorageReq *sr, const char *upload_id, int64 *len)
+{
+	bool		isnull;
+	bytea	   *b;
+	char	   *out;
+
+	priv_on(sr);
+	if (SQL("SELECT COALESCE(pg_catalog.string_agg(data, ''::bytea ORDER BY chunk_offset), ''::bytea) "
+			"FROM storage.resumable_upload_chunks WHERE upload_id = $1::uuid", upload_id) != 1)
+		elog(ERROR, "could not read upload data");
+	b = DatumGetByteaPP(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+	*len = isnull ? 0 : VARSIZE_ANY_EXHDR(b);
+	out = palloc(*len + 1);
+	if (*len > 0)
+		memcpy(out, VARDATA_ANY(b), *len);
+	priv_off(sr);
+	return out;
+}
+
+/*
+ * S3: take a chunk.  Once the waiting tail plus the chunk reach 5 MB (or
+ * the upload ends) they are sent as the next part of the multipart
+ * upload; a whole upload that never filled a part is one PutObject.
+ * When completing, the object (s3_key) is finished and t->s3_etag set.
+ * A failed request leaves the row as it was, so the client's retry sends
+ * the same part number again, which replaces the part.
+ */
+static RestApiResponse *
+tus_s3_append(StorageReq *sr, TusRow *t, const char *data, size_t len, bool completing)
+{
+	int64		plen;
+	char	   *pend = chunks_load(sr, t->id, &plen);
+	int64		total = plen + (int64) len;
+	const char *buf = data;
+
+	if (!completing && total < S3_MIN_PART_SIZE)
+	{
+		if (len > 0)
+			chunk_insert(sr, t->id, t->offset, data, len);
+		return NULL;
+	}
+	if (plen > 0)
+	{
+		char	   *b = palloc(total + 1);
+
+		memcpy(b, pend, plen);
+		if (len > 0)
+			memcpy(b + plen, data, len);
+		buf = b;
+	}
+	if (t->s3_upload_id == NULL && completing)
+		t->s3_etag = restapi_s3_put(t->s3_key, buf ? buf : "", total);
+	else
+	{
+		if (total > 0)
+		{
+			if (list_length(t->s3_parts) >= S3_MAX_PARTS)
+				return sr_error(sr, 413, "EntityTooLarge",
+								"too many chunks for one upload: send larger chunks");
+			if (t->s3_upload_id == NULL)
+				t->s3_upload_id = restapi_s3_mpu_create(t->s3_key);
+			t->s3_parts = lappend(t->s3_parts,
+								  restapi_s3_mpu_part(t->s3_key, t->s3_upload_id,
+													  list_length(t->s3_parts) + 1, buf, total));
+		}
+		if (completing)
+			t->s3_etag = restapi_s3_mpu_complete(t->s3_key, t->s3_upload_id, t->s3_parts);
+	}
+	if (plen > 0)
+	{
+		priv_on(sr);
+		SQL("DELETE FROM storage.resumable_upload_chunks WHERE upload_id = $1::uuid", t->id);
+		priv_off(sr);
 	}
 	return NULL;
 }
 
+/*
+ * The upload is gone (finished, consumed by a concatenation, or
+ * terminated): drop its row and, after the commit, its bytes.
+ */
+static void
+tus_drop(StorageReq *sr, TusRow *t)
+{
+	bool		complete = t->length >= 0 && t->offset == t->length;
+
+	priv_on(sr);
+	SQL("DELETE FROM storage.resumable_uploads WHERE id = $1::uuid", t->id);
+	priv_off(sr);
+	if (t->backend == RESTAPI_STORAGE_BACKEND_FILE)
+		remember_str(sr, &sr->unlink_commit, psprintf("upload:%s", t->id));
+	else if (t->backend == RESTAPI_STORAGE_BACKEND_S3)
+	{
+		if (!complete && t->s3_upload_id)
+			remember_str(sr, &sr->unlink_commit, psprintf("s3mpu:%s\n%s", t->s3_key, t->s3_upload_id));
+		if (t->partial && complete)
+			remember_s3(sr, &sr->unlink_commit, t->s3_key);
+	}
+	/* database: the chunk rows go with the row (ON DELETE CASCADE) */
+}
+
+/* Last chunk in: the upload becomes the object. */
 static RestApiResponse *
-tus_patch(StorageReq *sr, const char *id, TusRow *t)
+tus_finish(StorageReq *sr, TusRow *t)
+{
+	BucketCfg	cfg;
+	BlobSrc		src = {0};
+	RestApiResponse *r;
+	const char *id;
+
+	if (!bucket_cfg(sr, t->bucket, &cfg))
+		return ERR_NO_BUCKET(sr);
+	if ((r = check_limits(sr, &cfg, t->length, t->ctype)) != NULL)
+		return r;
+	src.uploads = list_make1(t);
+	src.size = t->length;
+	r = store_object(sr, t->bucket, t->name, t->upsert ? STORE_UPSERT : STORE_INSERT,
+					 t->owner, &src, t->ctype, t->cc, t->umeta, NULL, &id);
+	if (r)
+		return r;
+	tus_drop(sr, t);
+	return NULL;
+}
+
+/* metadata common to normal and final uploads; NULL if valid */
+typedef struct TusMeta
+{
+	char	   *bucket;
+	char	   *name;
+	char	   *ctype;
+	char	   *cc;
+	char	   *umeta;
+} TusMeta;
+
+static RestApiResponse *
+tus_parse_meta(StorageReq *sr, TusMeta *m, bool name_required)
+{
+	char	   *meta = http_header_value(sr->req, "Upload-Metadata");
+
+	m->bucket = tus_meta(meta, "bucketName");
+	m->name = tus_meta(meta, "objectName");
+	m->ctype = tus_meta(meta, "contentType");
+	m->cc = tus_meta(meta, "cacheControl");
+	m->umeta = tus_meta(meta, "metadata");
+	if (m->bucket || m->name || name_required)
+	{
+		if (m->bucket == NULL || m->name == NULL)
+			return ERR_BAD(sr, "Upload-Metadata must contain bucketName and objectName");
+		if (!valid_bucket_id(m->bucket))
+			return ERR_BAD(sr, "invalid bucket id");
+		if (!valid_object_name(m->name))
+			return sr_error(sr, 400, "InvalidKey", psprintf("Invalid key: %s", m->name));
+	}
+	if (m->ctype == NULL || m->ctype[0] == '\0')
+		m->ctype = "application/octet-stream";
+	if (mime_base(m->ctype) == NULL)
+		return ERR_BAD(sr, "invalid content type");
+	m->cc = cache_control_value(m->cc && m->cc[0] ? m->cc : "no-cache");
+	if (!safe_header_value(m->cc, 255))
+		return ERR_BAD(sr, "invalid cache control value");
+	if (m->umeta && !valid_json_object(m->umeta))
+		return ERR_BAD(sr, "metadata must be a JSON object");
+	return NULL;
+}
+
+static RestApiResponse *
+tus_created(StorageReq *sr, const char *id, int64 offset)
+{
+	char	   *host = http_header_value(sr->req, "Host");
+	char	   *fwd = http_header_value(sr->req, "X-Forwarded-Proto");
+	const char *proto = (sr->req->tls || (fwd && strcmp(fwd, "https") == 0)) ? "https" : "http";
+
+	if (host == NULL || !safe_header_value(host, 255) || strchr(host, ' '))
+		host = "localhost";
+	return tus_resp(sr, 201, psprintf("Location: %s://%s/storage/v1/upload/resumable/%s\r\n"
+									  "Upload-Offset: " INT64_FORMAT "\r\n", proto, host, id, offset));
+}
+
+/* POST with Upload-Concat: final;<urls>: build the object from partial uploads */
+static RestApiResponse *
+tus_concat(StorageReq *sr, const char *urls)
+{
+	TusMeta		m;
+	RestApiResponse *r;
+	bool		upsert = header_true(sr->req, "x-upsert");
+	List	   *parts = NIL;
+	char	   *copy = pstrdup(urls);
+	char	   *save;
+	int64		total = 0;
+	BucketCfg	cfg;
+	BlobSrc		src = {0};
+	const char *oid;
+	ListCell   *lc;
+
+	if (http_header_value(sr->req, "Upload-Length") || http_header_value(sr->req, "Upload-Defer-Length"))
+		return ERR_BAD(sr, "a final upload takes no Upload-Length: it is the sum of its parts");
+	if ((r = tus_parse_meta(sr, &m, true)) != NULL)
+		return r;
+	for (char *tok = strtok_r(copy, " ", &save); tok; tok = strtok_r(NULL, " ", &save))
+	{
+		char	   *seg = strrchr(tok, '/') ? strrchr(tok, '/') + 1 : tok;
+		TusRow	   *p = palloc0(sizeof(TusRow));
+
+		if (!valid_uuid(seg))
+			return ERR_BAD(sr, "Upload-Concat: final needs the URLs of partial uploads");
+		if (list_length(parts) >= STORAGE_TUS_MAX_PARTS)
+			return ERR_BAD(sr, "too many partial uploads");
+		if (!tus_fetch(sr, seg, p))
+			return sr_error(sr, 404, "NotFound", psprintf("Upload not found: %s", seg));
+		if (!p->partial)
+			return ERR_BAD(sr, psprintf("upload %s is not a partial upload", seg));
+		if (p->length < 0 || p->offset != p->length)
+			return ERR_BAD(sr, psprintf("partial upload %s is not complete", seg));
+		if (parts && p->backend != ((TusRow *) linitial(parts))->backend)
+			return ERR_BAD(sr, "partial uploads use different storage backends");
+		total += p->length;
+		if (total > STORAGE_MAX_FILE_BYTES())
+			return sr_error(sr, 413, "EntityTooLarge", "The object exceeded the maximum allowed size");
+		parts = lappend(parts, p);
+	}
+	if (parts == NIL)
+		return ERR_BAD(sr, "Upload-Concat: final needs the URLs of partial uploads");
+	if (!bucket_cfg(sr, m.bucket, &cfg))
+		return ERR_NO_BUCKET(sr);
+	if ((r = check_limits(sr, &cfg, total, m.ctype)) != NULL)
+		return r;
+	src.uploads = parts;
+	src.size = total;
+	r = store_object(sr, m.bucket, m.name, upsert ? STORE_UPSERT : STORE_INSERT, sr->sub, &src,
+					 m.ctype, m.cc, m.umeta, NULL, &oid);
+	if (r)
+		return r;
+	foreach(lc, parts)
+	{
+		TusRow	   *p = lfirst(lc);
+		bool		seen = false;
+
+		/* the same part may be listed twice */
+		for (ListCell *l2 = list_head(parts); l2 != lc; l2 = lnext(parts, l2))
+			if (strcmp(((TusRow *) lfirst(l2))->id, p->id) == 0)
+				seen = true;
+		if (!seen)
+			tus_drop(sr, p);
+	}
+	return tus_created(sr, new_uuid(), total);
+}
+
+static RestApiResponse *
+tus_create(StorageReq *sr)
+{
+	char	   *concat = http_header_value(sr->req, "Upload-Concat");
+	char	   *len_h = http_header_value(sr->req, "Upload-Length");
+	char	   *defer_h = http_header_value(sr->req, "Upload-Defer-Length");
+	bool		upsert = header_true(sr->req, "x-upsert");
+	bool		partial = false;
+	TusMeta		m;
+	TusRow		t;
+	int64		length = -1;
+	BucketCfg	cfg;
+	RestApiResponse *r;
+
+	if (concat)
+	{
+		if (strncmp(concat, "final;", 6) == 0)
+			return tus_concat(sr, concat + 6);
+		if (strcmp(concat, "partial") != 0)
+			return ERR_BAD(sr, "Upload-Concat must be partial or final;<urls>");
+		partial = true;
+	}
+	if (len_h && defer_h)
+		return ERR_BAD(sr, "send either Upload-Length or Upload-Defer-Length");
+	if (len_h)
+	{
+		if (!parse_length(len_h, &length))
+			return ERR_BAD(sr, "invalid Upload-Length");
+	}
+	else if (defer_h == NULL || strcmp(defer_h, "1") != 0)
+		return ERR_BAD(sr, "Upload-Length (or Upload-Defer-Length: 1) is required");
+	if ((r = tus_parse_meta(sr, &m, !partial)) != NULL)
+		return r;
+	if (m.bucket)
+	{
+		if (!bucket_cfg(sr, m.bucket, &cfg))
+			return ERR_NO_BUCKET(sr);
+		if ((r = check_limits(sr, &cfg, Max(length, 0), m.ctype)) != NULL)
+			return r;
+		if ((r = try_insert(sr, m.bucket, m.name, upsert)) != NULL)
+			return r;
+	}
+	else if (length > STORAGE_MAX_FILE_BYTES())
+		return sr_error(sr, 413, "EntityTooLarge", "The object exceeded the maximum allowed size");
+	else if ((r = tus_check_unbound(sr, NULL, Max(length, 0))) != NULL)
+		return r;
+
+	memset(&t, 0, sizeof(t));
+	t.id = new_uuid();
+	t.bucket = m.bucket;
+	t.name = m.name;
+	t.owner = sr->sub;
+	t.length = length;
+	t.ctype = m.ctype;
+	t.cc = m.cc;
+	t.umeta = m.umeta;
+	t.upsert = upsert;
+	t.partial = partial;
+	t.backend = restapi_storage_backend;
+
+	priv_on(sr);
+	if (SQL("SELECT pg_catalog.count(*) >= $3::int FROM storage.resumable_uploads "
+			"WHERE role = $1 AND COALESCE(owner_id, '') = $2 "
+			"AND created_at > pg_catalog.now() - interval '1 day'",
+			sr->role, sr->sub, psprintf("%d", STORAGE_TUS_MAX_UPLOADS)) == 1 &&
+		strcmp(V(0, 1), "t") == 0)
+	{
+		priv_off(sr);
+		return sr_error(sr, 429, "TooManyUploads",
+						"too many resumable uploads in progress: finish or terminate some");
+	}
+
+	/* where the bytes will collect */
+	if (t.backend == RESTAPI_STORAGE_BACKEND_FILE)
+	{
+		char	   *path = upload_path(t.id);
+		int			fd;
+
+		make_dirs(upload_dir());
+		fd = OpenTransientFile(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | PG_BINARY);
+		if (fd < 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not create file \"%s\": %m", path)));
+		CloseTransientFile(fd);
+		remember_str(sr, &sr->unlink_abort, psprintf("upload:%s", t.id));
+	}
+	else if (t.backend == RESTAPI_STORAGE_BACKEND_S3)
+	{
+		restapi_s3_check_ready();
+		if (partial)
+			t.s3_key = s3_upload_key(t.id);
+		else
+		{
+			/* the object's key, so finishing needs no copy */
+			if (upsert && SQL("SELECT id::text FROM storage.objects WHERE bucket_id = $1 AND name = $2",
+							  m.bucket, m.name) == 1)
+				t.object_id = V(0, 1);
+			else
+				t.object_id = new_uuid();
+			t.version = new_uuid();
+			t.s3_key = s3_blob_key(t.object_id, t.version);
+		}
+	}
+	SQL("INSERT INTO storage.resumable_uploads (id, bucket_id, name, role, owner_id, "
+		"upload_length, content_type, cache_control, user_metadata, upsert, is_partial, backend, "
+		"object_id, version, s3_key) "
+		"VALUES ($1::uuid, $2, $3, $4, NULLIF($5, ''), $6::bigint, $7, $8, $9::jsonb, $10::boolean, "
+		"$11::boolean, $12, $13::uuid, $14, $15)",
+		t.id, t.bucket, t.name, sr->role, sr->sub,
+		length >= 0 ? psprintf(INT64_FORMAT, length) : NULL, t.ctype, t.cc, t.umeta,
+		upsert ? "true" : "false", partial ? "true" : "false", backend_name(t.backend),
+		t.object_id, t.version, t.s3_key);
+	priv_off(sr);
+
+	/* an empty upload is complete at once */
+	if (length == 0)
+	{
+		if (t.backend == RESTAPI_STORAGE_BACKEND_S3 &&
+			(r = tus_s3_append(sr, &t, "", 0, true)) != NULL)
+			return r;
+		if (!partial && (r = tus_finish(sr, &t)) != NULL)
+			return r;
+	}
+	return tus_created(sr, t.id, 0);
+}
+
+static RestApiResponse *
+tus_patch(StorageReq *sr, TusRow *t)
 {
 	char	   *off_h = http_header_value(sr->req, "Upload-Offset");
 	char	   *ct = http_header_value(sr->req, "Content-Type");
-	char	   *path = psprintf("%s/%s", upload_dir(), id);
+	char	   *len_h = http_header_value(sr->req, "Upload-Length");
+	int64		blen = sr->req->body_len;
 	int64		off;
-	char	   *end;
-	int			fd;
-	struct stat st;
+	int64		limit;
+	bool		completing;
+	BucketCfg	cfg;
 	RestApiResponse *r;
 
 	if (ct == NULL || pg_strcasecmp(ct, "application/offset+octet-stream") != 0)
 		return sr_error(sr, 415, "InvalidRequest", "Content-Type must be application/offset+octet-stream");
 	if (off_h == NULL)
 		return ERR_BAD(sr, "Upload-Offset is required");
-	errno = 0;
-	off = strtoi64(off_h, &end, 10);
-	if (errno || end == off_h || *end != '\0' || off != t->offset)
+	if (!parse_length(off_h, &off) || off != t->offset)
 		return sr_error(sr, 409, "InvalidRequest", "Upload-Offset does not match the upload");
-	if ((int64) sr->req->body_len > t->length - t->offset)
-		return sr_error(sr, 413, "EntityTooLarge", "chunk exceeds Upload-Length");
+	if (t->length >= 0 && t->offset == t->length)
+	{
+		/* only a finished partial upload is left behind */
+		if (blen > 0 || (len_h && strcmp(len_h, psprintf(INT64_FORMAT, t->length)) != 0))
+			return ERR_BAD(sr, "the upload is complete");
+		return tus_resp(sr, 204, psprintf("Upload-Offset: " INT64_FORMAT "\r\n", t->offset));
+	}
+	if (t->bucket)
+	{
+		if (!bucket_cfg(sr, t->bucket, &cfg))
+			return ERR_NO_BUCKET(sr);
+		limit = tus_limit(&cfg);
+	}
+	else
+		limit = tus_limit(NULL);
+	if (len_h)
+	{
+		int64		newlen;
 
-	fd = OpenTransientFile(path, O_WRONLY | O_NOFOLLOW | PG_BINARY);
-	if (fd < 0)
-		ereport(ERROR,
-				(errcode_for_file_access(),
-				 errmsg("could not open \"%s\": %m", path)));
-	/* a chunk from a failed earlier attempt may be there: cut it off */
-	if (fstat(fd, &st) != 0 || (st.st_size != off && ftruncate(fd, off) != 0) ||
-		lseek(fd, off, SEEK_SET) != off)
-	{
-		CloseTransientFile(fd);
-		ereport(ERROR,
-				(errcode_for_file_access(),
-				 errmsg("could not prepare \"%s\": %m", path)));
+		if (!parse_length(len_h, &newlen))
+			return ERR_BAD(sr, "invalid Upload-Length");
+		if (t->length >= 0 && newlen != t->length)
+			return ERR_BAD(sr, "Upload-Length cannot change");
+		if (newlen > limit)
+			return sr_error(sr, 413, "EntityTooLarge", "The object exceeded the maximum allowed size");
+		if (newlen < t->offset)
+			return ERR_BAD(sr, "Upload-Length is smaller than the data already uploaded");
+		t->length = newlen;
 	}
-	if (sr->req->body_len > 0)
-		write_all(fd, path, sr->req->body, sr->req->body_len);
-	if (pg_fsync(fd) != 0)
+	if (t->length >= 0 && blen > t->length - t->offset)
+		return sr_error(sr, 413, "EntityTooLarge", "chunk exceeds Upload-Length");
+	if (t->offset + blen > limit)
+		return sr_error(sr, 413, "EntityTooLarge", "The object exceeded the maximum allowed size");
+	if (t->bucket == NULL &&
+		(r = tus_check_unbound(sr, t->id, t->length >= 0 ? t->length : t->offset + blen)) != NULL)
+		return r;
+	completing = t->length >= 0 && t->offset + blen == t->length;
+
+	if (t->backend == RESTAPI_STORAGE_BACKEND_FILE)
 	{
+		char	   *path = upload_path(t->id);
+		int			fd;
+		struct stat st;
+
+		fd = OpenTransientFile(path, O_WRONLY | O_NOFOLLOW | PG_BINARY);
+		if (fd < 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not open \"%s\": %m", path)));
+		/* a chunk from a failed earlier attempt may be there: cut it off */
+		if (fstat(fd, &st) != 0 || (st.st_size != off && ftruncate(fd, off) != 0) ||
+			lseek(fd, off, SEEK_SET) != off)
+		{
+			CloseTransientFile(fd);
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not prepare \"%s\": %m", path)));
+		}
+		if (blen > 0)
+			write_all(fd, path, sr->req->body, blen);
+		if (pg_fsync(fd) != 0)
+		{
+			CloseTransientFile(fd);
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not fsync \"%s\": %m", path)));
+		}
 		CloseTransientFile(fd);
-		ereport(ERROR,
-				(errcode_for_file_access(),
-				 errmsg("could not fsync \"%s\": %m", path)));
 	}
-	CloseTransientFile(fd);
-	t->offset += sr->req->body_len;
-	priv_on(sr);
-	SQL("UPDATE storage.resumable_uploads SET upload_offset = $2::bigint WHERE id = $1::uuid",
-		id, psprintf(INT64_FORMAT, t->offset));
-	priv_off(sr);
-	if (t->offset == t->length && (r = tus_finish(sr, id, t)) != NULL)
+	else if (t->backend == RESTAPI_STORAGE_BACKEND_DATABASE)
+	{
+		if (blen > 0)
+			chunk_insert(sr, t->id, t->offset, sr->req->body, blen);
+	}
+	else if ((r = tus_s3_append(sr, t, sr->req->body ? sr->req->body : "", blen, completing)) != NULL)
+		return r;
+	t->offset += blen;
+	tus_save(sr, t);
+	if (completing && !t->partial && (r = tus_finish(sr, t)) != NULL)
 		return r;
 	return tus_resp(sr, 204, psprintf("Upload-Offset: " INT64_FORMAT "\r\n", t->offset));
 }
@@ -3278,9 +4283,6 @@ dispatch_tus(StorageReq *sr, const char *rest)
 
 	if (v == NULL || strcmp(v, "1.0.0") != 0)
 		return sr_resp(sr, 412, NULL, 0, NULL, TUS_HEADERS);
-	if (restapi_storage_backend != RESTAPI_STORAGE_BACKEND_FILE || !file_backend_configured())
-		return sr_error(sr, 501, "NotSupported",
-						"resumable uploads need the file backend (pg_restapi.storage_path)");
 	if (rest[0] == '\0' || strcmp(rest, "/") == 0)
 		return METHOD_IS(sr, "POST") ? tus_create(sr) : ERR_METHOD(sr);
 	if (rest[0] != '/' || !valid_uuid(rest + 1))
@@ -3289,21 +4291,16 @@ dispatch_tus(StorageReq *sr, const char *rest)
 	if (!tus_fetch(sr, id, &t))
 		return sr_error(sr, 404, "NotFound", "Upload not found");
 	if (METHOD_IS(sr, "HEAD"))
-		return tus_resp(sr, 200, psprintf("Upload-Offset: " INT64_FORMAT "\r\n"
-										  "Upload-Length: " INT64_FORMAT "\r\n",
-										  t.offset, t.length));
+		return tus_resp(sr, 200, psprintf("Upload-Offset: " INT64_FORMAT "\r\n%s%s",
+										  t.offset,
+										  t.length >= 0 ? psprintf("Upload-Length: " INT64_FORMAT "\r\n", t.length)
+										  : "Upload-Defer-Length: 1\r\n",
+										  t.partial ? "Upload-Concat: partial\r\n" : ""));
 	if (METHOD_IS(sr, "PATCH"))
-		return tus_patch(sr, id, &t);
+		return tus_patch(sr, &t);
 	if (METHOD_IS(sr, "DELETE"))
 	{
-		MemoryContext old;
-
-		priv_on(sr);
-		SQL("DELETE FROM storage.resumable_uploads WHERE id = $1::uuid", id);
-		priv_off(sr);
-		old = MemoryContextSwitchTo(sr->resp_cxt);
-		sr->unlink_commit = lappend(sr->unlink_commit, psprintf("upload:%s", id));
-		MemoryContextSwitchTo(old);
+		tus_drop(sr, &t);
 		return tus_resp(sr, 204, NULL);
 	}
 	return ERR_METHOD(sr);
@@ -3313,9 +4310,32 @@ dispatch_tus(StorageReq *sr, const char *rest)
  * Transaction wrapper
  * ---------------------------------------------------------------- */
 
+/* log a caught error (S3 cleanup is best effort: storage.gc() retries) */
 static void
-cleanup_files(List *l)
+log_cleanup_error(MemoryContext cxt, const char *what)
 {
+	ErrorData  *edata;
+
+	MemoryContextSwitchTo(cxt);
+	edata = CopyErrorData();
+	FlushErrorState();
+	ereport(LOG,
+			(errmsg("pg_restapi storage: could not %s (storage.gc() will retry): %s",
+					what, edata->message ? edata->message : "error")));
+	FreeErrorData(edata);
+}
+
+/*
+ * Remove what remember_str() collected (see there).  Outside any
+ * transaction.  S3 is skipped when the request failed because S3 could
+ * not be reached: storage.gc() collects those leftovers later.
+ */
+static void
+cleanup_files(List *l, bool s3_reachable)
+{
+	MemoryContext cxt = CurrentMemoryContext;
+	List	   *s3keys = NIL;
+	List	   *mpus = NIL;
 	ListCell   *lc;
 
 	foreach(lc, l)
@@ -3328,17 +4348,64 @@ cleanup_files(List *l)
 			{
 				PG_TRY();
 				{
-					(void) unlink(psprintf("%s/%s", upload_dir(), s + 7));
+					(void) unlink(upload_path(s + 7));
 				}
 				PG_CATCH();
 				{
+					MemoryContextSwitchTo(cxt);
 					FlushErrorState();
 				}
 				PG_END_TRY();
 			}
 		}
+		else if (strncmp(s, "s3:", 3) == 0)
+			s3keys = lappend(s3keys, (char *) s + 3);
+		else if (strncmp(s, "s3mpu:", 6) == 0)
+			mpus = lappend(mpus, (char *) s + 6);
 		else
 			file_unlink(s);
+	}
+	if ((s3keys != NIL || mpus != NIL) && s3_reachable)
+	{
+		/* hashing (OpenSSL contexts) needs a resource owner */
+		ResourceOwner save = CurrentResourceOwner;
+		ResourceOwner owner = ResourceOwnerCreate(NULL, "pg_restapi storage cleanup");
+
+		CurrentResourceOwner = owner;
+		foreach(lc, mpus)
+		{
+			const char *s = lfirst(lc);
+			const char *nl = strchr(s, '\n');
+
+			if (nl == NULL)
+				continue;
+			PG_TRY();
+			{
+				restapi_s3_mpu_abort(pnstrdup(s, nl - s), nl + 1);
+			}
+			PG_CATCH();
+			{
+				log_cleanup_error(cxt, "abort an S3 multipart upload");
+			}
+			PG_END_TRY();
+		}
+		if (s3keys != NIL)
+		{
+			PG_TRY();
+			{
+				restapi_s3_delete_many(s3keys);
+			}
+			PG_CATCH();
+			{
+				log_cleanup_error(cxt, "remove S3 objects");
+			}
+			PG_END_TRY();
+		}
+		CurrentResourceOwner = save;
+		ResourceOwnerRelease(owner, RESOURCE_RELEASE_BEFORE_LOCKS, false, true);
+		ResourceOwnerRelease(owner, RESOURCE_RELEASE_LOCKS, false, true);
+		ResourceOwnerRelease(owner, RESOURCE_RELEASE_AFTER_LOCKS, false, true);
+		ResourceOwnerDelete(owner);
 	}
 }
 
@@ -3355,6 +4422,17 @@ error_response(StorageReq *sr, ErrorData *edata)
 		return sr_error(sr, 403, "AccessDenied", edata->message);
 	if (edata->sqlerrcode == ERRCODE_CONFIG_FILE_ERROR)
 		return sr_error(sr, 503, "StorageNotReady", edata->message);
+	if (edata->sqlerrcode == ERRCODE_CONNECTION_FAILURE)
+	{
+		/* S3 unreachable, timed out or 5xx: retryable */
+		ereport(LOG,
+				(errmsg("pg_restapi storage: %s %s: %s", sr->req->method, sr->route,
+						edata->message ? edata->message : "error")));
+		return sr_error(sr, 503, "StorageUnavailable",
+						"the object store is unavailable, try again later");
+	}
+	if (edata->sqlerrcode == ERRCODE_FEATURE_NOT_SUPPORTED)
+		return sr_error(sr, 501, "NotSupported", edata->message);
 	if (strncmp(state, "22", 2) == 0 || strncmp(state, "23", 2) == 0 ||
 		strcmp(state, "P0001") == 0)
 		return sr_error(sr, 400, "InvalidRequest", edata->message);
@@ -3373,6 +4451,7 @@ maybe_gc(void)
 {
 	static TimestampTz last = 0;
 	TimestampTz now = GetCurrentTimestamp();
+	MemoryContext outer = CurrentMemoryContext;
 
 	if (!TimestampDifferenceExceeds(last, now, STORAGE_GC_INTERVAL_SECS * 1000))
 		return;
@@ -3395,12 +4474,17 @@ maybe_gc(void)
 			List	   *gone = NIL;
 
 			for (uint64 i = 0; i < k; i++)
+			{
+				MemoryContext old = MemoryContextSwitchTo(outer);
+
 				gone = lappend(gone, psprintf("upload:%s", V(i, 1)));
-			n = storage_gc_files(STORAGE_GC_INTERVAL_SECS);
+				MemoryContextSwitchTo(old);
+			}
+			n = storage_gc_files(STORAGE_GC_INTERVAL_SECS, STORAGE_GC_S3_PAGES_WORKER);
 			PopActiveSnapshot();
 			SPI_finish();
 			CommitTransactionCommand();
-			cleanup_files(gone);
+			cleanup_files(gone, false);
 			if (n > 0)
 				elog(LOG, "pg_restapi storage: removed " INT64_FORMAT " unreferenced files", n);
 		}
@@ -3416,6 +4500,7 @@ maybe_gc(void)
 		EmitErrorReport();
 		FlushErrorState();
 		AbortCurrentTransaction();
+		MemoryContextSwitchTo(outer);
 	}
 	PG_END_TRY();
 }
@@ -3479,7 +4564,8 @@ restapi_handle_storage(RestApiRequest *req, MemoryContext resp_cxt)
 
 	MemoryContextSwitchTo(resp_cxt);
 	pgstat_report_activity(STATE_IDLE, NULL);
-	cleanup_files(committed ? sr.unlink_commit : sr.unlink_abort);
+	cleanup_files(committed ? sr.unlink_commit : sr.unlink_abort,
+				  edata == NULL || edata->sqlerrcode != ERRCODE_CONNECTION_FAILURE);
 	if (edata)
 		resp = error_response(&sr, edata);
 	return resp;

@@ -667,7 +667,7 @@ http_format_response(RestApiResponse *resp, int *out_len)
 		appendStringInfoString(&buf, "WWW-Authenticate: Bearer\r\n");
 	/* request headers of the Storage API (storage-js, tus) */
 	appendStringInfoString(&buf, "Access-Control-Allow-Headers: x-upsert, cache-control, x-metadata, "
-						   "tus-resumable, upload-length, upload-offset, upload-metadata, upload-defer-length\r\n"
+						   "tus-resumable, upload-length, upload-offset, upload-metadata, upload-defer-length, upload-concat\r\n"
 						   "Access-Control-Allow-Methods: HEAD, PATCH\r\n");
 	if (resp->extra_headers)
 		appendStringInfoString(&buf, resp->extra_headers);

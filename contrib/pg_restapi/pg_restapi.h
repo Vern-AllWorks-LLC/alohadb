@@ -268,6 +268,7 @@ extern int	restapi_storage_max_file_size;	/* kB */
 
 #define RESTAPI_STORAGE_BACKEND_FILE		0
 #define RESTAPI_STORAGE_BACKEND_DATABASE	1
+#define RESTAPI_STORAGE_BACKEND_S3			2	/* restapi_s3.c */
 
 extern void restapi_storage_define_gucs(void);
 extern int	restapi_storage_body_limit(void);

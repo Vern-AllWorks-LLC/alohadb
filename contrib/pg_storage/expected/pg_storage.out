@@ -100,6 +100,10 @@ SELECT count(*) FROM storage.list_objects('docs', 'alice');
 -- the byte tables are server-only
 SELECT count(*) FROM storage.object_blobs;
 ERROR:  permission denied for table object_blobs
+SELECT count(*) FROM storage.resumable_uploads;
+ERROR:  permission denied for table resumable_uploads
+SELECT count(*) FROM storage.resumable_upload_chunks;
+ERROR:  permission denied for table resumable_upload_chunks
 RESET ROLE;
 -- storage.gc() needs a superuser
 SET ROLE storage_test_bob;

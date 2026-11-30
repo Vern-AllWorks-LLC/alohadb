@@ -313,51 +313,186 @@ async function main() {
   r = await svc.from('scratch').remove(['big.bin', 'big2.bin']);
   check('remove large objects', !r.error && r.data.length === 2, r.error || r.data);
 
-  // ---------------- resumable (TUS) upload
-  if (process.env.SB_BACKEND === 'database') {
-    res = await fetch(`${URL_}/storage/v1/upload/resumable`, { method: 'POST', headers: { ...authz, 'Tus-Resumable': '1.0.0', 'Upload-Length': '1' } });
-    check('TUS needs the file backend (501)', res.status === 501, res.status);
-  } else {
+  // ---------------- resumable (TUS) upload (every backend)
+  {
     const tusData = crypto.randomBytes(3 * 1024 * 1024 + 5);
     const b64 = (s) => Buffer.from(s).toString('base64');
     const h = { ...authz, 'Tus-Resumable': '1.0.0' };
-    res = await fetch(`${URL_}/storage/v1/upload/resumable`, {
-      method: 'POST',
-      headers: { ...h, 'Upload-Length': String(tusData.length),
-        'Upload-Metadata': `bucketName ${b64('private')},objectName ${b64(`${A}/tus.bin`)},contentType ${b64('application/x-tus')},cacheControl ${b64('120')}` },
-    });
+    const hB = { Authorization: `Bearer ${process.env.SB_USER_B}`, 'Tus-Resumable': '1.0.0' };
+    const octet = { 'Content-Type': 'application/offset+octet-stream' };
+    const meta = (bucket, name, extra = '') => `bucketName ${b64(bucket)},objectName ${b64(name)}${extra}`;
+    const tusPost = (headers) => fetch(`${URL_}/storage/v1/upload/resumable`, { method: 'POST', headers });
+    const tusPatch = (path, headers, body) => fetch(`${URL_}${path}`, { method: 'PATCH', headers: { ...headers, ...octet }, body });
+    const locPath = (res) => (res.headers.get('location') ? new URL(res.headers.get('location')).pathname : '/none');
+
+    res = await tusPost({ ...h, 'Upload-Length': String(tusData.length),
+      'Upload-Metadata': meta('private', `${A}/tus.bin`, `,contentType ${b64('application/x-tus')},cacheControl ${b64('120')}`) });
     const loc = res.headers.get('location');
     check('TUS create -> 201 + Location', res.status === 201 && loc && loc.includes('/storage/v1/upload/resumable/'), [res.status, loc, await res.text()]);
+    const ext = (res.headers.get('tus-extension') || '').split(',');
+    check('Tus-Extension advertises creation-defer-length and concatenation',
+      ['creation', 'creation-defer-length', 'termination', 'concatenation'].every((e) => ext.includes(e)), ext);
     const path = loc ? new URL(loc).pathname : '/none';
     const chunk = 2 * 1024 * 1024;
-    res = await fetch(`${URL_}${path}`, { method: 'PATCH', headers: { ...h, 'Upload-Offset': '0', 'Content-Type': 'application/offset+octet-stream' }, body: tusData.subarray(0, chunk) });
+    res = await tusPatch(path, { ...h, 'Upload-Offset': '0' }, tusData.subarray(0, chunk));
     check('TUS PATCH chunk 1 -> 204', res.status === 204 && res.headers.get('upload-offset') === String(chunk), res.status);
     res = await fetch(`${URL_}${path}`, { method: 'HEAD', headers: h });
     check('TUS HEAD offset', res.status === 200 && res.headers.get('upload-offset') === String(chunk) &&
       res.headers.get('upload-length') === String(tusData.length), res.status);
-    res = await fetch(`${URL_}${path}`, { method: 'PATCH', headers: { ...h, 'Upload-Offset': '5', 'Content-Type': 'application/offset+octet-stream' }, body: Buffer.from('x') });
+    res = await tusPatch(path, { ...h, 'Upload-Offset': '5' }, Buffer.from('x'));
     check('TUS wrong offset -> 409', res.status === 409, res.status);
-    res = await fetch(`${URL_}${path}`, { method: 'HEAD', headers: { Authorization: `Bearer ${process.env.SB_USER_B}`, 'Tus-Resumable': '1.0.0' } });
+    res = await fetch(`${URL_}${path}`, { method: 'HEAD', headers: hB });
     check("TUS upload invisible to another user", res.status === 404, res.status);
-    res = await fetch(`${URL_}${path}`, { method: 'PATCH', headers: { ...h, 'Upload-Offset': String(chunk), 'Content-Type': 'application/offset+octet-stream' }, body: tusData.subarray(chunk) });
+    res = await tusPatch(path, { ...h, 'Upload-Offset': String(chunk), 'Upload-Length': '99' }, tusData.subarray(chunk));
+    check('TUS PATCH may not change Upload-Length -> 400', res.status === 400, res.status);
+    res = await tusPatch(path, { ...h, 'Upload-Offset': String(chunk) }, tusData.subarray(chunk));
     check('TUS last chunk -> 204', res.status === 204 && res.headers.get('upload-offset') === String(tusData.length), res.status);
     r = await ua.from('private').download(`${A}/tus.bin`);
     check('TUS object: sha256 round trip + type', !r.error && sha(await blobBytes(r.data)) === sha(tusData) && r.data.type === 'application/x-tus', r.error);
-    res = await fetch(`${URL_}/storage/v1/upload/resumable`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${process.env.SB_USER_B}`, 'Tus-Resumable': '1.0.0', 'Upload-Length': '10',
-        'Upload-Metadata': `bucketName ${b64('private')},objectName ${b64(`${A}/tus-intrusion.bin`)}` },
-    });
+    res = await tusPost({ ...hB, 'Upload-Length': '10', 'Upload-Metadata': meta('private', `${A}/tus-intrusion.bin`) });
     check('TUS create refused by RLS (403)', res.status === 403, res.status);
-    res = await fetch(`${URL_}/storage/v1/upload/resumable`, {
-      method: 'POST',
-      headers: { ...h, 'Upload-Length': '10', 'Upload-Metadata': `bucketName ${b64('private')},objectName ${b64(`${A}/tus-cancel.bin`)}` },
-    });
-    const loc2 = new URL(res.headers.get('location')).pathname;
+    res = await tusPost({ ...h, 'Upload-Length': '10', 'Upload-Metadata': meta('private', `${A}/tus-cancel.bin`) });
+    const loc2 = locPath(res);
+    res = await tusPatch(loc2, { ...h, 'Upload-Offset': '0' }, Buffer.from('12345'));
+    check('TUS partial chunk before terminate', res.status === 204, res.status);
     res = await fetch(`${URL_}${loc2}`, { method: 'DELETE', headers: h });
     check('TUS terminate -> 204', res.status === 204, res.status);
     res = await fetch(`${URL_}${loc2}`, { method: 'HEAD', headers: h });
     check('TUS terminated upload gone', res.status === 404, res.status);
+    res = await tusPost({ ...h, 'Upload-Length': '0', 'Upload-Metadata': meta('private', `${A}/tus-empty.bin`) });
+    r = await ua.from('private').download(`${A}/tus-empty.bin`);
+    check('TUS empty upload is complete at creation', res.status === 201 && !r.error && (await blobBytes(r.data)).length === 0, [res.status, r.error]);
+    res = await tusPost({ ...h, 'Upload-Length': String(21 * 1024 * 1024), 'Upload-Metadata': meta('scratch', 'tus-huge.bin') });
+    check('TUS create over the limit -> 413', res.status === 413, res.status);
+
+    // ---- creation-defer-length
+    const dData = crypto.randomBytes(1024 * 1024 + 77);
+    res = await tusPost({ ...h, 'Upload-Defer-Length': '1', 'Upload-Metadata': meta('private', `${A}/tus-deferred.bin`) });
+    const dPath = locPath(res);
+    check('TUS Upload-Defer-Length create -> 201', res.status === 201, res.status);
+    res = await fetch(`${URL_}${dPath}`, { method: 'HEAD', headers: h });
+    check('TUS HEAD of deferred upload: Upload-Defer-Length, no Upload-Length', res.status === 200 &&
+      res.headers.get('upload-defer-length') === '1' && res.headers.get('upload-length') === null, [res.status, res.headers.get('upload-length')]);
+    res = await tusPatch(dPath, { ...h, 'Upload-Offset': '0' }, dData.subarray(0, 1000));
+    check('TUS deferred PATCH without length -> 204', res.status === 204 && res.headers.get('upload-offset') === '1000', res.status);
+    r = await ua.from('private').exists(`${A}/tus-deferred.bin`);
+    check('TUS deferred upload not an object before its length is known', r.data === false, r);
+    res = await tusPatch(dPath, { ...h, 'Upload-Offset': '1000', 'Upload-Length': '999' }, Buffer.alloc(0));
+    check('TUS Upload-Length below the offset -> 400', res.status === 400, res.status);
+    res = await tusPatch(dPath, { ...h, 'Upload-Offset': '1000', 'Upload-Length': String(dData.length) }, dData.subarray(1000));
+    check('TUS deferred last PATCH with Upload-Length -> 204', res.status === 204 && res.headers.get('upload-offset') === String(dData.length), res.status);
+    r = await ua.from('private').download(`${A}/tus-deferred.bin`);
+    check('TUS deferred object: sha256 round trip', !r.error && sha(await blobBytes(r.data)) === sha(dData), r.error);
+    res = await tusPost({ ...h, 'Upload-Defer-Length': '1', 'Upload-Length': '5', 'Upload-Metadata': meta('private', `${A}/x.bin`) });
+    check('TUS Upload-Length and Upload-Defer-Length together -> 400', res.status === 400, res.status);
+    res = await tusPost({ ...h, 'Upload-Defer-Length': '2', 'Upload-Metadata': meta('private', `${A}/x.bin`) });
+    check('TUS Upload-Defer-Length other than 1 -> 400', res.status === 400, res.status);
+    res = await tusPost({ ...h, 'Upload-Metadata': meta('private', `${A}/x.bin`) });
+    check('TUS without Upload-Length -> 400', res.status === 400, res.status);
+    res = await tusPost({ ...h, 'Upload-Defer-Length': '1', 'Upload-Metadata': meta('limited', `${A}/deferred.txt`, `,contentType ${b64('text/plain')}`) });
+    const lPath = locPath(res);
+    res = await tusPatch(lPath, { ...h, 'Upload-Offset': '0' }, Buffer.alloc(2000, 'a'));
+    check('TUS deferred chunk within the bucket limit', res.status === 204, res.status);
+    res = await tusPatch(lPath, { ...h, 'Upload-Offset': '2000' }, Buffer.alloc(100, 'a'));
+    check('TUS deferred upload past the bucket limit -> 413', res.status === 413, res.status);
+    res = await tusPatch(lPath, { ...h, 'Upload-Offset': '2000', 'Upload-Length': '4096' }, Buffer.alloc(0));
+    check('TUS deferred Upload-Length over the bucket limit -> 413', res.status === 413, res.status);
+    await fetch(`${URL_}${lPath}`, { method: 'DELETE', headers: h });
+
+    // ---- concatenation (parallel uploads)
+    const p1 = crypto.randomBytes(6 * 1024 * 1024 + 3);
+    const p2 = crypto.randomBytes(1000);
+    const p3 = crypto.randomBytes(5 * 1024 * 1024 + 1);
+    const partial = async (data, headers = h, chunkSize = 4 * 1024 * 1024) => {
+      const res1 = await tusPost({ ...headers, 'Upload-Concat': 'partial', 'Upload-Length': String(data.length) });
+      const p = locPath(res1);
+      for (let off = 0; off < data.length; off += chunkSize) {
+        const res2 = await tusPatch(p, { ...headers, 'Upload-Offset': String(off) }, data.subarray(off, off + chunkSize));
+        if (res2.status !== 204) return { status: res2.status, path: p };
+      }
+      return { status: res1.status, path: p, url: res1.headers.get('location') };
+    };
+    const q1 = await partial(p1);
+    const q2 = await partial(p2);
+    const q3 = await partial(p3, h, 1024 * 1024);
+    check('TUS partial uploads -> 201', q1.status === 201 && q2.status === 201 && q3.status === 201, [q1.status, q2.status, q3.status]);
+    res = await fetch(`${URL_}${q2.path}`, { method: 'HEAD', headers: h });
+    check('TUS HEAD of a partial upload: Upload-Concat: partial', res.status === 200 &&
+      res.headers.get('upload-concat') === 'partial' && res.headers.get('upload-offset') === String(p2.length), res.status);
+    r = await ua.from('private').list(A);
+    check('TUS partial uploads are not objects', !r.error && !r.data.some((o) => o.name.startsWith('tus-concat')), r.error);
+    const qx = await tusPost({ ...h, 'Upload-Concat': 'partial', 'Upload-Length': '100' });
+    const qxPath = locPath(qx);
+    const final = (headers, urls, name, extra = {}) => tusPost({ ...headers, ...extra, 'Upload-Concat': `final;${urls.join(' ')}`,
+      'Upload-Metadata': meta('private', name, `,contentType ${b64('application/x-concat')}`) });
+    res = await final(h, [q1.url, qxPath], `${A}/tus-concat-bad.bin`);
+    check('TUS final with an unfinished partial -> 400', res.status === 400, res.status);
+    res = await final(h, [q1.url], `${A}/tus-concat-bad.bin`, { 'Upload-Length': String(p1.length) });
+    check('TUS final with Upload-Length -> 400', res.status === 400, res.status);
+    res = await final(h, ['/storage/v1/upload/resumable/not-a-uuid'], `${A}/tus-concat-bad.bin`);
+    check('TUS final with a bad URL -> 400', res.status === 400, res.status);
+    res = await final(hB, [q2.url], `${B}/tus-concat-steal.bin`);
+    check("TUS final with another user's partial -> 404", res.status === 404, res.status);
+    const qb = await partial(Buffer.from('from B'), hB);
+    res = await final(hB, [qb.url], `${A}/tus-concat-intrusion.bin`);
+    check('TUS final refused by RLS (403)', res.status === 403, res.status);
+    res = await fetch(`${URL_}${qb.path}`, { method: 'HEAD', headers: hB });
+    check('TUS partial kept after a refused final', res.status === 200, res.status);
+    const qs = await partial(Buffer.alloc(1500, 'a'));
+    res = await tusPost({ ...h, 'Upload-Concat': `final;${qs.url} ${qs.url}`, 'Upload-Metadata': meta('limited', `${A}/concat.txt`, `,contentType ${b64('text/plain')}`) });
+    check('TUS final over the bucket limit -> 413', res.status === 413, res.status);
+    res = await final(h, [q1.url, q2.path, q3.url], `${A}/tus-concat.bin`);
+    check('TUS final concatenation -> 201', res.status === 201 && res.headers.get('location'), [res.status, await res.text()]);
+    r = await ua.from('private').download(`${A}/tus-concat.bin`);
+    check('TUS concatenated object: sha256 round trip + type', !r.error &&
+      sha(await blobBytes(r.data)) === sha(Buffer.concat([p1, p2, p3])) && r.data.type === 'application/x-concat', r.error);
+    res = await fetch(`${URL_}${q1.path}`, { method: 'HEAD', headers: h });
+    check('TUS partial uploads gone after concatenation', res.status === 404, res.status);
+    res = await final(h, [q2.url], `${A}/tus-concat-again.bin`);
+    check('TUS consumed partial cannot be used again -> 404', res.status === 404, res.status);
+    const qd = await tusPost({ ...h, 'Upload-Concat': 'partial', 'Upload-Defer-Length': '1' });
+    const qdPath = locPath(qd);
+    res = await tusPatch(qdPath, { ...h, 'Upload-Offset': '0', 'Upload-Length': '3' }, Buffer.from('xyz'));
+    res = await final(h, [qdPath, qdPath], `${A}/tus-concat-small.bin`);
+    r = await ua.from('private').download(`${A}/tus-concat-small.bin`);
+    check('TUS deferred-length partial, listed twice', res.status === 201 && !r.error && (await r.data.text()) === 'xyzxyz', [res.status, r.error]);
+    for (const p of [qxPath, qs.path]) await fetch(`${URL_}${p}`, { method: 'DELETE', headers: h });
+    res = await tusPost({ ...h, 'Upload-Concat': 'partial', 'Upload-Length': String(15 * 1024 * 1024) });
+    const big1 = locPath(res);
+    res = await tusPost({ ...h, 'Upload-Concat': 'partial', 'Upload-Length': String(15 * 1024 * 1024) });
+    check('TUS partial uploads without a bucket: at most one object size together (413)', res.status === 413, res.status);
+    res = await tusPost({ ...h, 'Upload-Concat': 'partial', 'Upload-Defer-Length': '1' });
+    const big2 = locPath(res);
+    res = await tusPatch(big2, { ...h, 'Upload-Offset': '0' }, Buffer.alloc(6 * 1024 * 1024));
+    check('... also for deferred-length partial uploads (413)', res.status === 413, res.status);
+    for (const p of [big1, big2]) await fetch(`${URL_}${p}`, { method: 'DELETE', headers: h });
+    await fetch(`${URL_}${qb.path}`, { method: 'DELETE', headers: hB });
+    r = await ua.from('private').remove([`${A}/tus-concat.bin`, `${A}/tus-concat-small.bin`, `${A}/tus-deferred.bin`, `${A}/tus-empty.bin`]);
+    check('remove TUS objects', !r.error && r.data.length === 4, r.error || r.data);
+
+    // ---- the official tus-js-client, if it is on NODE_PATH (npm install tus-js-client)
+    let tus = null;
+    try { tus = require('tus-js-client'); } catch (e) { console.log('# tus-js-client not found: its checks are skipped'); }
+    if (tus) {
+      const runTus = (data, opts) => new Promise((resolve) => {
+        new tus.Upload(data, {
+          endpoint: `${URL_}/storage/v1/upload/resumable`, headers: { ...authz, 'x-upsert': 'true' },
+          chunkSize: 6 * 1024 * 1024, retryDelays: [], ...opts,
+          onError: (e) => resolve(String(e)), onSuccess: () => resolve(null),
+        }).start();
+      });
+      const td = crypto.randomBytes(9 * 1024 * 1024 + 11);
+      const md = (name) => ({ bucketName: 'private', objectName: `${A}/${name}`, contentType: 'application/x-tusjs' });
+      for (const [what, name, opts] of [['6MB chunks', 'tusjs.bin', {}],
+        ['parallelUploads: 3 (concatenation)', 'tusjs-parallel.bin', { parallelUploads: 3 }],
+        ['uploadLengthDeferred', 'tusjs-deferred.bin', { uploadLengthDeferred: true }]]) {
+        const err = await runTus(td, { metadata: md(name), ...opts });
+        r = await ua.from('private').download(`${A}/${name}`);
+        check(`tus-js-client ${what}: sha256 round trip`, err === null && !r.error && sha(await blobBytes(r.data)) === sha(td), err || r.error);
+      }
+      r = await ua.from('private').remove([`${A}/tusjs.bin`, `${A}/tusjs-parallel.bin`, `${A}/tusjs-deferred.bin`]);
+      check('remove tus-js-client objects', !r.error && r.data.length === 3, r.error || r.data);
+    }
   }
 
   // ---------------- path safety (raw requests: fetch would normalise them)

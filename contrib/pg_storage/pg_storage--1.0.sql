@@ -62,28 +62,53 @@ CREATE TABLE storage.object_blobs (
 -- uncompressed out-of-line storage: Range reads fetch only what they need
 ALTER TABLE storage.object_blobs ALTER COLUMN data SET STORAGE EXTERNAL;
 
--- In-progress resumable (TUS) uploads; chunks are files under
--- <storage_path>/<db oid>/uploads.  Server-only, like object_blobs.
+-- In-progress resumable (TUS) uploads.  Server-only, like object_blobs.
+-- Where the bytes collect depends on the backend chosen at creation:
+--   file:     <storage_path>/<db oid>/uploads/<id>
+--   database: storage.resumable_upload_chunks
+--   s3:       an S3 multipart upload (s3_upload_id, s3_parts) to s3_key,
+--             with tails under the 5 MB part minimum kept in
+--             storage.resumable_upload_chunks until they fill a part
+-- bucket_id and name may be NULL for partial uploads (tus concatenation),
+-- upload_length until it is known (Upload-Defer-Length).
 CREATE TABLE storage.resumable_uploads (
     id             uuid PRIMARY KEY,
-    bucket_id      text NOT NULL,
-    name           text NOT NULL,
+    bucket_id      text,
+    name           text,
     role           text NOT NULL,
     owner_id       text,
-    upload_length  bigint NOT NULL,
+    upload_length  bigint CHECK (upload_length IS NULL OR upload_length >= 0),
     upload_offset  bigint NOT NULL DEFAULT 0,
     content_type   text NOT NULL,
     cache_control  text NOT NULL,
     user_metadata  jsonb,
     upsert         boolean NOT NULL DEFAULT false,
-    created_at     timestamptz NOT NULL DEFAULT now()
+    is_partial     boolean NOT NULL DEFAULT false,
+    backend        text NOT NULL DEFAULT 'file' CHECK (backend IN ('file', 'database', 's3')),
+    object_id      uuid,
+    version        text,
+    s3_key         text,
+    s3_upload_id   text,
+    s3_parts       text[] NOT NULL DEFAULT '{}',
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    CHECK (is_partial OR (bucket_id IS NOT NULL AND name IS NOT NULL))
 );
+CREATE INDEX resumable_uploads_role_idx ON storage.resumable_uploads (role, owner_id);
+
+CREATE TABLE storage.resumable_upload_chunks (
+    upload_id     uuid NOT NULL REFERENCES storage.resumable_uploads (id) ON DELETE CASCADE,
+    chunk_offset  bigint NOT NULL,
+    data          bytea NOT NULL,
+    PRIMARY KEY (upload_id, chunk_offset)
+);
+ALTER TABLE storage.resumable_upload_chunks ALTER COLUMN data SET STORAGE EXTERNAL;
 
 ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE storage.object_blobs ENABLE ROW LEVEL SECURITY;      -- no policies: server only
 ALTER TABLE storage.resumable_uploads ENABLE ROW LEVEL SECURITY; -- no policies: server only
-REVOKE ALL ON storage.object_blobs, storage.resumable_uploads FROM PUBLIC;
+ALTER TABLE storage.resumable_upload_chunks ENABLE ROW LEVEL SECURITY; -- no policies: server only
+REVOKE ALL ON storage.object_blobs, storage.resumable_uploads, storage.resumable_upload_chunks FROM PUBLIC;
 
 -- ----------------------------------------------------------------
 -- Helpers for policies (same names and results as Supabase)
@@ -222,6 +247,8 @@ END;
 
 -- Remove stored files that no storage.objects row references (left by a
 -- crash between writing a file and committing), older than min_age.
+-- With pg_restapi.storage_s3_bucket set, also unreferenced S3 objects and
+-- abandoned S3 multipart uploads under this database's key prefix.
 -- pg_restapi's worker also does this about once an hour.
 CREATE FUNCTION storage.gc(min_age interval DEFAULT '1 hour')
 RETURNS bigint

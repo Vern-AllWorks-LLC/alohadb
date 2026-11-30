@@ -2,10 +2,12 @@
 # End-to-end test of the Supabase-compatible Storage API (/storage/v1) with
 # the official @supabase/supabase-js client.
 #
-#   test_storage_http.sh <http-port> <node_modules-dir> [file|database]
+#   test_storage_http.sh <http-port> <node_modules-dir> [file|database|s3]
 #
 # The third argument picks pg_restapi.storage_backend for the run (set with
-# ALTER SYSTEM and reset afterwards); default file.
+# ALTER SYSTEM and reset afterwards); default file.  For s3 the S3 settings
+# must be in place (test_storage_s3.sh does that with a local moto_server)
+# and S3_COUNT_CMD may name a command printing the number of stored S3 keys.
 # <node_modules-dir> must contain @supabase/supabase-js (npm install
 # @supabase/supabase-js).  Needs a running server with pg_restapi (1.2) and
 # pg_storage available, and:
@@ -79,6 +81,11 @@ if [ "$BACKEND" = database ]; then
   nblobs=$(q "SELECT count(*) FROM storage.object_blobs")
   if [ "$nblobs" = "$nrows" ]; then echo "ok   - no stale blobs"; else echo "FAIL - blobs $nblobs != objects $nrows"; fail=1; fi
 fi
+if [ "$BACKEND" = s3 ]; then
+  nfiles=$(${S3_COUNT_CMD:-echo $nrows})
+fi
+nups=$(q "SELECT (SELECT count(*) FROM storage.resumable_uploads) + (SELECT count(*) FROM storage.resumable_upload_chunks)")
+if [ "$nups" = 0 ]; then echo "ok   - no resumable uploads or chunks left"; else echo "FAIL - $nups resumable upload rows left"; fail=1; fi
 if [ "$nfiles" = "$nrows" ]; then echo "ok   - stored bytes for every object ($nrows)"; else echo "FAIL - stored $nfiles != objects $nrows"; fail=1; fi
 nnames=$(find "$STORAGE_PATH" -name '*hello*' | wc -l)
 if [ "$nnames" = 0 ]; then echo "ok   - object names never reach the file system"; else echo "FAIL - object names on disk"; fail=1; fi

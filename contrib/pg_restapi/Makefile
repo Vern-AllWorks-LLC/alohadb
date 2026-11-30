@@ -14,6 +14,7 @@ OBJS = \
 	restapi_jwt.o \
 	restapi_functions.o \
 	restapi_storage.o \
+	restapi_s3.o \
 	restapi_multipart.o \
 	restapi_postgrest.o \
 	restapi_pgrst_parse.o \
@@ -34,6 +35,11 @@ DATA = pg_restapi--1.0.sql pg_restapi--1.0--1.1.sql pg_restapi--1.1--1.2.sql
 PGFILEDESC = "pg_restapi - auto-generated REST API with HTTP background worker"
 
 REGRESS = pg_restapi
+
+# libcurl (optional): the S3 byte backend of the Storage API.  Expanded
+# lazily: with_libcurl comes from Makefile.global, included below.
+PG_CPPFLAGS = $(if $(filter yes,$(with_libcurl)),-DUSE_RESTAPI_CURL $(LIBCURL_CPPFLAGS))
+SHLIB_LINK = $(if $(filter yes,$(with_libcurl)),$(LIBCURL_LDFLAGS) $(LIBCURL_LDLIBS))
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

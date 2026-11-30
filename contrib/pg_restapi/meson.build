@@ -14,6 +14,7 @@ pg_restapi_sources = files(
   'restapi_jwt.c',
   'restapi_functions.c',
   'restapi_storage.c',
+  'restapi_s3.c',
   'restapi_multipart.c',
   'restapi_auth.c',
   'restapi_tls.c',
@@ -44,6 +45,10 @@ endif
 # OpenSSL for native TLS (restapi_tls.c); without it pg_restapi.ssl stays off
 if ssl.found()
   pg_restapi_deps += ssl
+endif
+# libcurl (optional): the S3 byte backend of the Storage API
+if libcurl.found()
+  pg_restapi_deps += [libcurl, declare_dependency(compile_args: ['-DUSE_RESTAPI_CURL'])]
 endif
 
 pg_restapi = shared_module('pg_restapi',

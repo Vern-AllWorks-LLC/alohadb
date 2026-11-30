@@ -36,6 +36,8 @@ SELECT name FROM storage.list_objects('docs', 'bob');
 SELECT count(*) FROM storage.list_objects('docs', 'alice');
 -- the byte tables are server-only
 SELECT count(*) FROM storage.object_blobs;
+SELECT count(*) FROM storage.resumable_uploads;
+SELECT count(*) FROM storage.resumable_upload_chunks;
 RESET ROLE;
 
 -- storage.gc() needs a superuser
