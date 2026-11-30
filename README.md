@@ -69,7 +69,7 @@ SELECT agenttrace_ingest_span('5b8efff798038103d269b633813fc60c', '00f067aa0ba90
          now(), now() + interval '2 s', attributes => '{"gen_ai.usage.input_tokens": 812}');
 ```
 
-**Receiving traces over HTTP.** With `pg_restapi` preloaded, `POST /v1/traces` accepts OTLP/HTTP with JSON bodies (gzip too) and calls the ingest function in its own transaction as `pg_restapi.default_role`. That setting is required, and it must not be a superuser role; otherwise the endpoint answers 403. In `postgresql.conf`:
+**Receiving traces over HTTP.** With `pg_restapi` preloaded, `POST /v1/traces` accepts OTLP/HTTP in both encodings, protobuf (`application/x-protobuf`, the OpenTelemetry SDK default) and JSON, optionally gzip-compressed, and calls the ingest function in its own transaction as `pg_restapi.default_role`. That setting is required, and it must not be a superuser role; otherwise the endpoint answers 403. In `postgresql.conf`:
 
 ```
 shared_preload_libraries = 'pg_restapi'
@@ -81,24 +81,26 @@ pg_restapi.default_role = 'trace_writer'
 pg_restapi.max_body_size = '16MB'
 ```
 
-Then point the agent framework's OpenTelemetry exporter at it (protobuf is not supported, so the protocol must be `http/json`):
+Then point the agent framework's OpenTelemetry exporter at it. Any OTLP/HTTP protocol works (`http/protobuf`, the default, or `http/json`); gRPC does not:
 
 ```
 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://db-host:4318/v1/traces
-OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20long-random-secret
 OTEL_SERVICE_NAME=my-agent
 ```
 
 (`%20` is how the OTel spec encodes the space in that header value; most SDKs also accept a literal space.)
 
-**Python SDK.** The Python `otlp` exporter always sends protobuf and ignores `OTEL_EXPORTER_OTLP_PROTOCOL`. Install the JSON exporter and select it instead (tested with SDK 1.45 / exporter 0.66b2, including `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip`):
+**Python SDK.** The standard exporter works as is (tested with SDK 1.45, protobuf with and without `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip`, and the JSON exporter `opentelemetry-exporter-otlp-json-http`; both encodings store identical rows):
 
 ```
-pip install opentelemetry-sdk opentelemetry-exporter-otlp-json-http
-OTEL_TRACES_EXPORTER=otlp_json_http opentelemetry-instrument python my_agent.py
-# or in code: from opentelemetry.exporter.otlp.json.http.trace_exporter import OTLPSpanExporter
+pip install opentelemetry-sdk opentelemetry-distro opentelemetry-exporter-otlp-proto-http
+opentelemetry-instrument python my_agent.py
+# or in code: from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 ```
+
+Responses use the request's encoding: an empty `ExportTraceServiceResponse` on success and a `google.rpc.Status` on errors (400 for malformed or invalid data, 401 bad token, 403 role problems, 413 too large, 503 retryable).
 
 Agents that emit spans in bursts may need a larger SDK buffer (`OTEL_BSP_MAX_QUEUE_SIZE`, default 2048). Otherwise the SDK drops spans before sending them and logs "Queue full, dropping Span".
 
@@ -159,14 +161,23 @@ SELECT model_rollback('churn');
 
 ### `pg_nl2sql` — Natural language to SQL
 
-Natural language to SQL translation via an LLM API, with optional read-only execution and plain-English explanations.
+Natural language to SQL translation via an LLM API, with optional read-only execution and plain-English explanations, plus `pg_llm_complete()` for any other LLM call from SQL (used by `agentmem_ingest()`).
 
 ```sql
 CREATE EXTENSION pg_nl2sql;
+ALTER SYSTEM SET pg_nl2sql.endpoint = 'https://api.anthropic.com/v1/messages';
+ALTER SYSTEM SET pg_nl2sql.api_key = 'sk-ant-...';
+SELECT pg_reload_conf();
 SELECT pg_nl2sql('top 5 customers by revenue last month');
 SELECT * FROM pg_nl2sql_execute('how many orders shipped today')
   AS t(order_count bigint);
+SELECT pg_llm_complete('Classify the sentiment: "late again"', system => 'Answer with one word.',
+                       max_tokens => 1000, effort => 'low');
+SELECT pg_llm_complete('Extract the city', json_schema => '{"type": "object", "properties": {"city": {"type": "string"}},
+                       "required": ["city"], "additionalProperties": false}')::jsonb;
 ```
+
+`pg_llm_complete(prompt, system, max_tokens DEFAULT 16000, model, json_schema, effort)` returns the reply text. `json_schema` asks for structured JSON output, and `effort` (`low` … `max`) is sent to Anthropic endpoints. A refusal or a reply cut off at `max_tokens` raises an error instead of returning partial text, and the call can be cancelled (`statement_timeout`, `pg_cancel_backend`). It is not granted to `PUBLIC`, because calls cost money and send data to an outside service: `GRANT EXECUTE ON FUNCTION pg_llm_complete TO app_role`. Settings: `pg_nl2sql.endpoint`, `pg_nl2sql.api_key` (superuser-only; hidden from other users), `pg_nl2sql.model` (default `claude-opus-5-5`), `pg_nl2sql.api_format` (`auto`, `anthropic`, `openai` for OpenAI-compatible `/chat/completions` servers, or `generic`), `pg_nl2sql.timeout` (default 300 s) and `pg_nl2sql.anthropic_version`.
 
 **Use case:** Let non-technical users query data conversationally without writing SQL.
 
@@ -232,7 +243,7 @@ SELECT * FROM graph_sample_neighbors('social', ARRAY[42, 7], ARRAY[10, 5],
 
 **Use case:** Fraud rings, recommendation and supply-chain graphs kept in normal tables, queried with SQL, and sampled at a point in time to build leak-free GNN training sets.
 
-**OpenCypher (read-only subset, `pg_graph` 1.1).** `graph_cypher(graph, query, params jsonb DEFAULT '{}', as_of timestamptz DEFAULT NULL)` parses a Cypher query (hand-written C parser) and translates it into one SQL statement over the graph's registered vertex and edge tables; each result row is a `jsonb` object keyed by the `RETURN` aliases. `graph_cypher_sql(graph, query, params)` shows the generated SQL. Parameters are bound, never interpolated (`$name` becomes `$1->'name'` on the params `jsonb`), table and column names come from the pg_graph catalog and labels are checked against it, so queries are injection-safe; errors report the position in the query. With `as_of`, edge labels that have `valid_from`/`valid_to` columns only contribute edges valid at that time, as in `graph_bfs(..., as_of)`. Write clauses (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`, ...) are rejected as not supported.
+**OpenCypher (read-only subset, `pg_graph` 1.1).** `graph_cypher(graph, query, params jsonb DEFAULT '{}', as_of timestamptz DEFAULT NULL)` parses a Cypher query (hand-written C parser) and translates it into one SQL statement over the graph's registered vertex and edge tables; each result row is a `jsonb` object keyed by the `RETURN` aliases. `graph_cypher_sql(graph, query, params)` shows the generated SQL. Parameters are bound, never interpolated (`$name` becomes `$1->'name'` on the params `jsonb`), table and column names come from the pg_graph catalog and labels are checked against it, so queries are injection-safe; errors report the position in the query. With `as_of`, edge labels that have `valid_from`/`valid_to` columns only contribute edges valid at that time, as in `graph_bfs(..., as_of)`. `graph_cypher()` itself is read-only: write clauses are rejected there.
 
 ```sql
 SELECT * FROM graph_cypher('social',
@@ -262,6 +273,28 @@ SELECT graph_cypher_sql('social', 'MATCH (a)-[:follows]->(b) RETURN a.name AS a,
 | Not supported | write clauses, named paths `p = (...)`, `shortestPath()`, pattern expressions and `EXISTS {}` subqueries, list comprehensions, list slices, `CALL` procedures, map projections |
 
 Values follow Cypher semantics: comparing values of different types yields `null`, integer division truncates. Numbers, strings, booleans and lists are orderable; lists compare lexicographically element by element (`[2] < [1, 5]` is false, `[1] < [1, 0]` is true) and are incomparable (`null`) when an element pair before the first difference is (`[1, 2] < [1, null]`); maps, nodes and relationships are incomparable. `ORDER BY`, `min()` and `max()` use Cypher's global sort order (maps, nodes, relationships, lists, strings, booleans, numbers, then `null`). Every vertex a pattern matches is read as the calling user: an anonymous node such as `()` in `(p)-[:WORKS_AT]->()` is not joined when foreign keys guarantee it exists, but still probed with `EXISTS` on its vertex table, so table privileges and row-level security on that table apply. Inline property filters run on each row's JSON properties, so very large vertex tables are best entered through a selective `id(n) = $id` or a pattern that starts from an already-bound node.
+
+**Writes, paths and shortest paths (`pg_graph` 1.2).** `graph_cypher_exec(graph, query, params jsonb DEFAULT '{}')` runs the same language plus write clauses. It is a separate function, so `graph_cypher()` stays read-only and safe for user-supplied queries, and `EXECUTE` on the write function can be granted or revoked on its own. Writes become ordinary `INSERT` / `UPDATE` / `DELETE` statements on the label tables, run as the caller, so privileges, row-level security, constraints, triggers, edge enforcement and property rules all apply. Writes need `SELECT` on those tables as well, and they are refused in read-only transactions and on standbys. A write query without `RETURN` returns one row of counters: `{nodes_created, nodes_deleted, relationships_created, relationships_deleted, properties_set}`.
+
+- `CREATE (n:Label {props})`, and relationships between bound or new nodes. The vertex key comes from the key column's default or identity, or from a key property.
+- `MERGE (n:Label {props})`, or `MERGE (a)-[r:TYPE {props}]->(b)` between bound nodes, with `ON CREATE SET` / `ON MATCH SET`. MERGE checks, then inserts: concurrent sessions need a unique constraint to stay idempotent.
+- `SET n.p = expr`, `SET n += {map}`, `SET n = {map}`, and `REMOVE n.p` (sets the column to NULL). These work on relationships too.
+- `DELETE` and `DETACH DELETE` of nodes, relationships, paths and lists of them. Deleting a node that still has relationships is an error; DETACH removes them first, across every edge label that references the vertex label.
+- Named paths `p = (a)-[*]->(b)` return `{"nodes": [...], "relationships": [...]}`, with `length(p)`, `nodes(p)` and `relationships(p)`. List comprehensions `[x IN list WHERE pred | expr]` are supported.
+- `shortestPath((a)-[:T*..6]->(b))` and `allShortestPaths(...)`: an unweighted breadth-first search that honours direction, types, `as_of` and row-level security (hidden vertices are skipped). The hop limit is the pattern's upper bound, else `pg_graph.cypher_max_hops`. Use `graph_dijkstra()` for weighted paths.
+
+```sql
+SELECT * FROM graph_cypher_exec('social', 'CREATE (:person {name: $n})', '{"n": "Ada"}');
+SELECT * FROM graph_cypher_exec('social',
+  'MATCH (a:person {name: "Ada"}), (b:person {name: "Bob"})
+   MERGE (a)-[f:follows]->(b) ON CREATE SET f.since = 2026 RETURN f.since AS since');
+SELECT * FROM graph_cypher_exec('social', 'MATCH (p:person {name: "Old"}) DETACH DELETE p');
+SELECT * FROM graph_cypher('social',
+  'MATCH p = shortestPath((a:person {name: "Ada"})-[:follows*..6]-(b:person {name: "Zed"}))
+   RETURN length(p) AS hops, [n IN nodes(p) | n.name] AS via');
+```
+
+Not supported: MERGE of whole patterns with unbound nodes, multi-label nodes and label SET/REMOVE (a label is a table), `FOREACH`, `CALL`, write clauses combined with `UNION`, and `range()`.
 
 ### `pg_context` — Entity disambiguation & reranking
 
@@ -312,7 +345,18 @@ SELECT * FROM graph_cypher('memory', 'MATCH (m:Memory)-[:MENTIONS]->(:Entity {na
 | `agentmem_entity(name, kind, tenant_id, aliases, metadata)`, `agentmem_link(src, relation, dst, weight, tenant_id, ...)`, `agentmem_unlink(src, relation, dst, tenant_id)` | entities (resolved by name or alias, case and punctuation insensitive) and versioned relations (relation names are trimmed); see **Tenancy** |
 | `agentmem_recall(tenant_id, user_id, agent_id, session_id, query, query_embedding, k, filters, as_of, weights, read_only)` | hybrid recall; updates `access_count`/`last_accessed` of the returned memories unless `read_only` |
 | `agentmem_context(tenant_id, user_id, agent_id, session_id, query, token_budget, k, ...)` | prompt-ready text block (about chars/4 tokens) |
-| `agentmem_configure(notify, embedding_model)`, `agentmem_register_graph(graph_name)`, `agentmem_default_weights()` | settings and integrations |
+| `agentmem_ingest(input, tenant_id, user_id, agent_id, session_id, messages, source, observed_at, instructions, k_existing, dry_run)` | extract memories from conversation text or a `messages` array; see **Ingest** |
+| `agentmem_configure(notify, embedding_model, extractor, extract_model)`, `agentmem_register_graph(graph_name)`, `agentmem_default_weights()` | settings and integrations |
+
+**Ingest.** `agentmem_ingest()` turns raw conversation text into memories. It recalls the `k_existing` (default 20) existing memories most relevant to the text and hands them, with the text, to an extractor. The extractor proposes actions: add a memory, update (supersede) or delete (soft-forget) an existing one, or leave it alone, plus relations between named entities. The actions are applied through `agentmem_remember` / `agentmem_update` / `agentmem_forget` / `agentmem_link`, so deduplication, versions, entity resolution and embeddings work as usual. It returns one row per action (`add`, `duplicate`, `update`, `unchanged`, `delete`, `none`, `link` or `skipped`), with the extractor's reason. `dry_run => true` only reports the actions. The default extractor makes one LLM call through `pg_nl2sql`'s `pg_llm_complete()`, with a fixed system prompt (`agentmem_extraction_prompt()`) and structured JSON output (`agentmem_extraction_schema()`); pick its model with `agentmem_configure(extract_model => 'claude-haiku-5-5')`. Any function `(input text, context jsonb) RETURNS jsonb` that returns the same shape can replace it: `agentmem_configure(extractor => 'my_extractor')`. The context holds `now`, `scope`, `existing` (id, kind, content, editable) and `instructions`. Guard rails: the extractor can only update or delete memories it was shown that belong to exactly the ingest scope, so text in a transcript cannot alter other users' memories or shared ones (such actions come back as `skipped`). A call applies at most 200 actions, and everything runs with the caller's privileges.
+
+```sql
+CREATE EXTENSION pg_nl2sql;                     -- endpoint and api_key set as in pg_nl2sql
+SELECT action, content, reason
+  FROM agentmem_ingest(messages => '[{"role": "user", "content": "I moved to Berlin and now work at Initech."},
+                                     {"role": "assistant", "content": "Congratulations!"}]',
+                       tenant_id => 'acme', user_id => 'u42', source => '{"conversation": "c-981"}');
+```
 
 **Tenancy.** Calls with a `tenant_id` only read and write that tenant's entities and relations; global entities (`tenant_id` NULL, created by calls without a tenant) are never modified from a tenant. When a name is unknown in the tenant but matches a global entity, the tenant gets its own *overlay* entity (`global_id` = the global entity) that starts as a copy of the global entity's name, kind, aliases and metadata; the tenant's aliases, metadata, mentions and relations go to the overlay, so they never show up in other tenants' entity resolution, recall or the `agentmem_register_graph()` graph. Recall treats an overlay and its global entity as one node, so relations between global entities (world knowledge) still connect a tenant's memories. `agentmem_unlink()` closes only relations between entities of the caller's scope.
 
@@ -571,7 +615,7 @@ SELECT graphql_schema();
 
 ### `pg_restapi` — Auto-generated REST API
 
-Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
+Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`; Linux, macOS and Windows), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP protobuf or JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
 
 ```sql
 CREATE EXTENSION pg_restapi;
