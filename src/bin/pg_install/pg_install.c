@@ -25,6 +25,7 @@
 #include "postgres_fe.h"
 
 #include <dirent.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -456,6 +457,23 @@ acquire_lock(void)
 	if (!is_dir(state_dir) && pg_mkdir_p(state_dir, 0755) != 0)
 		pg_fatal("could not create directory \"%s\": %m", state_dir);
 	fd = open(lock_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+#ifndef WIN32
+	if (fd < 0 && errno == EEXIST)
+	{
+		/* take over the lock of a pg_install that died */
+		char	   *text = read_file(lock_path, NULL);
+		int			owner = text ? atoi(text) : 0;
+
+		if (owner > 0 && kill(owner, 0) != 0 && errno == ESRCH)
+		{
+			pg_log_warning("removing stale lock file \"%s\" (process %d is gone)", lock_path, owner);
+			unlink(lock_path);
+			fd = open(lock_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+		}
+		else
+			errno = EEXIST;
+	}
+#endif
 	if (fd < 0)
 	{
 		if (errno == EEXIST)
@@ -1136,10 +1154,11 @@ same_dir(const char *a, const char *b)
 				cb[MAXPGPATH];
 
 #ifndef WIN32
-	char		ra[MAXPGPATH],
-				rb[MAXPGPATH];
+	/* let realpath() allocate: a fixed buffer must be PATH_MAX long */
+	char	   *ra = realpath(a, NULL);
+	char	   *rb = realpath(b, NULL);
 
-	if (realpath(a, ra) && realpath(b, rb))
+	if (ra && rb)
 	{
 		a = ra;
 		b = rb;

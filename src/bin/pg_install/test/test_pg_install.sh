@@ -49,7 +49,7 @@ esac
 rm -rf "$W"
 mkdir -p "$W/pkgs"
 "$B/initdb" -D "$W/data" -A trust -U "$PGUSER" >"$W/initdb.log" 2>&1 || { cat "$W/initdb.log"; exit 1; }
-SERVER_OPTS="-p $PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories=''"
+SERVER_OPTS="-p $PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories="
 "$B/pg_ctl" -D "$W/data" -l "$W/server.log" -w -o "$SERVER_OPTS" start >/dev/null ||
   { cat "$W/server.log"; exit 1; }
 restart() { "$B/pg_ctl" -D "$W/data" -l "$W/server.log" -w -m fast -o "$SERVER_OPTS" restart >/dev/null; }

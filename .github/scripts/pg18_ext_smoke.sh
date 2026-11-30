@@ -15,7 +15,7 @@ SRC_LIB=/usr/lib/postgresql/18/lib
 rm -rf "$W" && mkdir -p "$W"
 "$B/initdb" -D "$W/data" -A trust -U ci --no-instructions >/dev/null
 "$B/pg_ctl" -D "$W/data" -l "$W/server.log" -w \
-  -o "-p $PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories='' -c extension_abi_compat=pg18" start >/dev/null
+  -o "-p $PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c extension_abi_compat=pg18" start >/dev/null
 trap '"$B/pg_ctl" -D "$W/data" -m fast stop >/dev/null 2>&1 || true' EXIT
 
 pack() {  # pack NAME LIBNAME
