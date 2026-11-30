@@ -63,7 +63,7 @@ if command -v openssl >/dev/null 2>&1; then
   done
   [ "$code" = 200 ] || { echo "HTTPS download: $code"; exit 1; }
   "$CURL" -sk -o "$T/tls.png" "https://127.0.0.1:$HTTP/storage/v1/object/public/pub/a.png"
-  cmp -s "$T/tls.png" "$T/a.png" || { echo "HTTPS download differs"; exit 1; }
+  [ "$(base64 < "$T/tls.png")" = "$(base64 < "$T/a.png")" ] || { echo "HTTPS download differs"; exit 1; }
   psql -c "ALTER SYSTEM RESET pg_restapi.ssl" -c "SELECT pg_reload_conf()" >/dev/null
   echo "pg_restapi TLS: ok"
 else
