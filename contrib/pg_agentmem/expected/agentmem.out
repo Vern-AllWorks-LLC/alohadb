@@ -269,9 +269,9 @@ SELECT agentmem_forget(:v2) AS missing;
 
 -- ---------------- notifications (indexing webhook) ----------------
 SELECT agentmem_configure(notify => true);
-            agentmem_configure             
--------------------------------------------
- {"notify": "on", "embedding_model": null}
+                                 agentmem_configure                                  
+-------------------------------------------------------------------------------------
+ {"notify": "on", "extractor": null, "extract_model": null, "embedding_model": null}
 (1 row)
 
 SELECT agentmem_remember(tenant_id => 'acme', session_id => 's9', content => 'Notify me', kind => 'episode') AS n1 \gset
@@ -328,9 +328,9 @@ SELECT current_setting('agentmem.last_notify')::jsonb - 'id' - 'deleted' AS payl
 (1 row)
 
 SELECT agentmem_configure(notify => false);
-             agentmem_configure             
---------------------------------------------
- {"notify": "off", "embedding_model": null}
+                                  agentmem_configure                                  
+--------------------------------------------------------------------------------------
+ {"notify": "off", "extractor": null, "extract_model": null, "embedding_model": null}
 (1 row)
 
 SELECT set_config('agentmem.last_notify', '', false) IS NOT NULL;

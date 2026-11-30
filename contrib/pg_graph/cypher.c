@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * cypher.c
- *	  Read-only OpenCypher subset for pg_graph.
+ *	  OpenCypher subset for pg_graph.
  *
  *	  graph_cypher(graph, query, params, as_of) parses a Cypher query with a
  *	  hand-written recursive-descent parser and translates it into one SQL
@@ -9,7 +9,11 @@
  *	  the pg_graph catalog.  The statement is executed through SPI as the
  *	  calling user (table privileges and RLS apply) and every result row is
  *	  returned as a jsonb object keyed by the RETURN aliases.
- *	  graph_cypher_sql() returns the generated SQL instead.
+ *	  graph_cypher_sql() returns the generated SQL instead.  Both are
+ *	  read-only; graph_cypher_exec() also runs write clauses (see "Write
+ *	  execution" below).  Named paths are jsonb objects
+ *	  {"nodes": [...], "relationships": [...]}; shortestPath() and
+ *	  allShortestPaths() call the C helper _graph_cypher_shortest().
  *
  *	  Value model: every Cypher value is a jsonb value in the generated SQL,
  *	  Cypher null is SQL NULL.  Nodes are rows (id bigint, label text,
@@ -47,6 +51,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/formatting.h"
 #include "utils/json.h"
@@ -59,6 +64,8 @@
 
 PG_FUNCTION_INFO_V1(graph_cypher);
 PG_FUNCTION_INFO_V1(graph_cypher_sql);
+PG_FUNCTION_INFO_V1(graph_cypher_exec);
+PG_FUNCTION_INFO_V1(graph_cypher_shortest);
 
 /* ----------------------------------------------------------------
  * Data structures
@@ -84,11 +91,21 @@ typedef struct Tok
 	bool		quoted;			/* backtick-quoted identifier */
 } Tok;
 
+/* column of a label table (loaded on demand, for write clauses) */
+typedef struct ColInfo
+{
+	char	   *name;
+	bool		hasdef;			/* default, identity or generated */
+	bool		noassign;		/* generated or GENERATED ALWAYS identity */
+} ColInfo;
+
 typedef struct VLabel
 {
 	char	   *label;
 	char	   *tbl;			/* regclass output, already quoted */
 	char	   *key;
+	List	   *cols;			/* ColInfo*, see label_cols() */
+	bool		cols_loaded;
 } VLabel;
 
 typedef struct ELabel
@@ -103,6 +120,9 @@ typedef struct ELabel
 	char	   *vt;
 	bool		directed;
 	bool		enforced;
+	bool		cascade;		/* FKs are ON DELETE CASCADE */
+	List	   *cols;
+	bool		cols_loaded;
 } ELabel;
 
 typedef enum ExprKind
@@ -121,7 +141,8 @@ typedef enum ExprKind
 	EK_ISNULL,					/* flag = IS NOT NULL */
 	EK_FUNC,					/* str = lower-cased name, flag = DISTINCT */
 	EK_COUNTSTAR,
-	EK_CASE						/* a = operand, args = whens, keys = thens, b = else */
+	EK_CASE,					/* a = operand, args = whens, keys = thens, b = else */
+	EK_LISTCOMP					/* [str IN a WHERE b | linitial(args)] */
 } ExprKind;
 
 typedef struct CyExpr
@@ -162,10 +183,16 @@ typedef struct RelPat
 	int			pos;
 } RelPat;
 
+#define SP_NONE 0
+#define SP_SHORTEST 1
+#define SP_ALL 2
+
 typedef struct PathPat
 {
 	List	   *nodes;
 	List	   *rels;
+	char	   *pvar;			/* named path variable, or NULL */
+	int			shortest;		/* SP_* */
 	int			pos;
 } PathPat;
 
@@ -198,8 +225,30 @@ typedef enum ClauseKind
 	CK_MATCH,
 	CK_WITH,
 	CK_UNWIND,
-	CK_RETURN
+	CK_RETURN,
+	CK_CREATE,
+	CK_MERGE,
+	CK_SET,
+	CK_REMOVE,
+	CK_DELETE
 } ClauseKind;
+
+typedef enum SetKind
+{
+	SI_PROP,					/* var.prop = e */
+	SI_MERGE,					/* var += e */
+	SI_REPLACE,					/* var = e */
+	SI_REMOVE					/* REMOVE var.prop */
+} SetKind;
+
+typedef struct SetItem
+{
+	SetKind		kind;
+	char	   *var;
+	char	   *prop;
+	CyExpr	   *e;
+	int			pos;
+} SetItem;
 
 typedef struct Clause
 {
@@ -210,6 +259,11 @@ typedef struct Clause
 	Projection *proj;
 	CyExpr	   *expr;
 	char	   *var;
+	List	   *items;			/* SetItem*: SET, REMOVE */
+	List	   *on_create;		/* SetItem*: MERGE ... ON CREATE SET */
+	List	   *on_match;		/* SetItem*: MERGE ... ON MATCH SET */
+	List	   *exprs;			/* CyExpr*: DELETE */
+	bool		detach;
 	int			pos;
 } Clause;
 
@@ -233,6 +287,7 @@ typedef struct CVar
 	/* value */
 	char	   *expr;
 	char	   *eids;			/* text[] of a variable-length relationship */
+	bool		ispath;			/* value is a path {"nodes", "relationships"} */
 } CVar;
 
 typedef struct Stage
@@ -247,6 +302,20 @@ typedef struct CExp
 	char	   *sql;
 	bool		isbool;
 } CExp;
+
+/* how write clauses are treated by the parser */
+#define CY_READONLY 0			/* graph_cypher(): rejected */
+#define CY_EXEC 1				/* graph_cypher_exec(): allowed */
+#define CY_EXEC_UNION 2			/* graph_cypher_exec() UNION part: rejected */
+
+typedef struct CyCounters
+{
+	int64		nodes_created;
+	int64		nodes_deleted;
+	int64		rels_created;
+	int64		rels_deleted;
+	int64		props_set;
+} CyCounters;
 
 typedef struct CyCtx
 {
@@ -263,6 +332,12 @@ typedef struct CyCtx
 	bool		in_agg;
 	bool		allow_agg;
 	List	   *ret_aliases;	/* of the last RETURN (for UNION checks) */
+	int			mode;			/* CY_* */
+	bool		sp_checked;		/* shortestPath helper presence verified */
+	/* write execution state (graph_cypher_exec) */
+	CyCounters	counters;
+	HTAB	   *entmap;			/* EntKey -> latest entity JSON */
+	List	   *plans;			/* PlanEnt* cache */
 } CyCtx;
 
 /* ----------------------------------------------------------------
@@ -841,6 +916,21 @@ parse_atom(CyCtx *cx)
 			if (tok_is_op(t, "["))
 			{
 				advance(cx);
+				if (peek(cx)->type == TK_IDENT && !is_reserved(peek(cx)) &&
+					tok_is_kw(peekn(cx, 1), "IN"))
+				{
+					/* list comprehension */
+					e = mkexpr(EK_LISTCOMP, t->pos);
+					e->str = expect_var(cx);
+					expect_kw(cx, "IN");
+					e->a = parse_expr(cx);
+					if (accept_kw(cx, "WHERE"))
+						e->b = parse_expr(cx);
+					if (accept_op(cx, "|"))
+						e->args = list_make1(parse_expr(cx));
+					expect_op(cx, "]");
+					return e;
+				}
 				e = mkexpr(EK_LIST, t->pos);
 				if (accept_op(cx, "]"))
 					return e;
@@ -1327,26 +1417,142 @@ parse_rel(CyCtx *cx)
 	return r;
 }
 
+/*
+ * Parse a path pattern.  In MATCH (in_match) a path may be named
+ * (p = ...) and may be a shortestPath() / allShortestPaths() call.
+ */
 static PathPat *
-parse_path(CyCtx *cx)
+parse_path(CyCtx *cx, bool in_match)
 {
 	PathPat    *p = palloc0(sizeof(PathPat));
+	Tok		   *t;
 
 	p->pos = peek(cx)->pos;
 	if (peek(cx)->type == TK_IDENT && tok_is_op(peekn(cx, 1), "="))
-		cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, p->pos, "named paths are not supported");
-	if (peek(cx)->type == TK_IDENT &&
-		(pg_strcasecmp(peek(cx)->s, "shortestPath") == 0 ||
-		 pg_strcasecmp(peek(cx)->s, "allShortestPaths") == 0))
-		cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, p->pos,
-				 "%s() is not supported; use graph_shortest_path()", peek(cx)->s);
+	{
+		if (!in_match)
+			cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, p->pos,
+					 "named paths are only supported in MATCH");
+		p->pvar = expect_var(cx);
+		expect_op(cx, "=");
+	}
+	t = peek(cx);
+	if (t->type == TK_IDENT && !t->quoted &&
+		(pg_strcasecmp(t->s, "shortestPath") == 0 ||
+		 pg_strcasecmp(t->s, "allShortestPaths") == 0))
+	{
+		if (!in_match)
+			cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, t->pos,
+					 "%s() is only supported in MATCH", t->s);
+		p->shortest = pg_strcasecmp(t->s, "shortestPath") == 0 ? SP_SHORTEST : SP_ALL;
+		advance(cx);
+		expect_op(cx, "(");
+	}
 	p->nodes = lappend(p->nodes, parse_node(cx));
 	while (tok_is_op(peek(cx), "-") || tok_is_op(peek(cx), "<"))
 	{
 		p->rels = lappend(p->rels, parse_rel(cx));
 		p->nodes = lappend(p->nodes, parse_node(cx));
 	}
+	if (p->shortest != SP_NONE)
+	{
+		expect_op(cx, ")");
+		if (list_length(p->rels) != 1)
+			cy_error(cx, ERRCODE_SYNTAX_ERROR, t->pos,
+					 "%s() requires a pattern with exactly one relationship", t->s);
+	}
 	return p;
+}
+
+/* SET items (also ON CREATE SET / ON MATCH SET) */
+static List *
+parse_set_items(CyCtx *cx, List *items)
+{
+	for (;;)
+	{
+		SetItem    *si = palloc0(sizeof(SetItem));
+
+		si->pos = peek(cx)->pos;
+		si->var = expect_var(cx);
+		if (accept_op(cx, "."))
+		{
+			si->kind = SI_PROP;
+			si->prop = expect_name(cx, "property name");
+			expect_op(cx, "=");
+		}
+		else if (tok_is_op(peek(cx), "+") && tok_is_op(peekn(cx, 1), "="))
+		{
+			si->kind = SI_MERGE;
+			advance(cx);
+			advance(cx);
+		}
+		else if (accept_op(cx, "="))
+			si->kind = SI_REPLACE;
+		else if (tok_is_op(peek(cx), ":"))
+			cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, peek(cx)->pos,
+					 "setting labels is not supported (a label is a table)");
+		else
+			syntax_error(cx, "\".\", \"=\" or \"+=\"");
+		si->e = parse_expr(cx);
+		items = lappend(items, si);
+		if (!accept_op(cx, ","))
+			return items;
+	}
+}
+
+static List *
+parse_remove_items(CyCtx *cx)
+{
+	List	   *items = NIL;
+
+	for (;;)
+	{
+		SetItem    *si = palloc0(sizeof(SetItem));
+
+		si->pos = peek(cx)->pos;
+		si->kind = SI_REMOVE;
+		si->var = expect_var(cx);
+		if (tok_is_op(peek(cx), ":"))
+			cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, peek(cx)->pos,
+					 "removing labels is not supported (a label is a table)");
+		expect_op(cx, ".");
+		si->prop = expect_name(cx, "property name");
+		items = lappend(items, si);
+		if (!accept_op(cx, ","))
+			return items;
+	}
+}
+
+static bool
+is_write_clause(Clause *c)
+{
+	return c->kind == CK_CREATE || c->kind == CK_MERGE || c->kind == CK_SET ||
+		c->kind == CK_REMOVE || c->kind == CK_DELETE;
+}
+
+static bool
+has_write_clause(List *clauses)
+{
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+		if (is_write_clause(lfirst(lc)))
+			return true;
+	return false;
+}
+
+pg_noreturn static void
+write_not_allowed(CyCtx *cx, Tok *t)
+{
+	const char *kw = asc_toupper(t->s, strlen(t->s));
+
+	if (cx->mode == CY_READONLY)
+		cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, t->pos,
+				 "%s is not supported: graph_cypher is read-only", kw);
+	if (cx->mode == CY_EXEC_UNION)
+		cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, t->pos,
+				 "%s cannot be used in a query with UNION", kw);
+	cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, t->pos, "%s is not supported", kw);
 }
 
 /* ----------------------------------------------------------------
@@ -1436,7 +1642,7 @@ parse_single_query(CyCtx *cx)
 			c->kind = CK_MATCH;
 			for (;;)
 			{
-				c->patterns = lappend(c->patterns, parse_path(cx));
+				c->patterns = lappend(c->patterns, parse_path(cx, true));
 				if (!accept_op(cx, ","))
 					break;
 			}
@@ -1468,24 +1674,83 @@ parse_single_query(CyCtx *cx)
 			t = peek(cx);
 			if (t->type != TK_EOF && !tok_is_kw(t, "UNION") && !tok_is_op(t, ";"))
 			{
-				if (write_clause_kw(t))
-					cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, t->pos,
-							 "%s is not supported: graph_cypher is read-only",
-							 asc_toupper(t->s, strlen(t->s)));
+				if (write_clause_kw(t) && cx->mode != CY_EXEC)
+					write_not_allowed(cx, t);
 				syntax_error(cx, "end of query or UNION after RETURN");
 			}
 			return clauses;
 		}
-		else if (write_clause_kw(t))
-			cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, t->pos,
-					 "%s is not supported: graph_cypher is read-only",
-					 asc_toupper(t->s, strlen(t->s)));
+		else if (write_clause_kw(t) &&
+				 (cx->mode != CY_EXEC || tok_is_kw(t, "FOREACH") ||
+				  tok_is_kw(t, "CALL") || tok_is_kw(t, "LOAD")))
+			write_not_allowed(cx, t);
+		else if (tok_is_kw(t, "CREATE"))
+		{
+			advance(cx);
+			c->kind = CK_CREATE;
+			for (;;)
+			{
+				c->patterns = lappend(c->patterns, parse_path(cx, false));
+				if (!accept_op(cx, ","))
+					break;
+			}
+		}
+		else if (tok_is_kw(t, "MERGE"))
+		{
+			advance(cx);
+			c->kind = CK_MERGE;
+			c->patterns = list_make1(parse_path(cx, false));
+			while (accept_kw(cx, "ON"))
+			{
+				if (accept_kw(cx, "CREATE"))
+				{
+					expect_kw(cx, "SET");
+					c->on_create = parse_set_items(cx, c->on_create);
+				}
+				else if (accept_kw(cx, "MATCH"))
+				{
+					expect_kw(cx, "SET");
+					c->on_match = parse_set_items(cx, c->on_match);
+				}
+				else
+					syntax_error(cx, "CREATE or MATCH after ON");
+			}
+		}
+		else if (tok_is_kw(t, "SET"))
+		{
+			advance(cx);
+			c->kind = CK_SET;
+			c->items = parse_set_items(cx, NIL);
+		}
+		else if (tok_is_kw(t, "REMOVE"))
+		{
+			advance(cx);
+			c->kind = CK_REMOVE;
+			c->items = parse_remove_items(cx);
+		}
+		else if (tok_is_kw(t, "DETACH") || tok_is_kw(t, "DELETE"))
+		{
+			c->kind = CK_DELETE;
+			c->detach = accept_kw(cx, "DETACH");
+			expect_kw(cx, "DELETE");
+			for (;;)
+			{
+				c->exprs = lappend(c->exprs, parse_expr(cx));
+				if (!accept_op(cx, ","))
+					break;
+			}
+		}
 		else if (t->type == TK_EOF || tok_is_kw(t, "UNION") || tok_is_op(t, ";"))
 		{
+			/* a write query may end with a write clause */
+			if (clauses != NIL && is_write_clause(llast(clauses)))
+				return clauses;
 			cy_error(cx, ERRCODE_SYNTAX_ERROR, t->pos, "query must end with a RETURN clause");
 		}
 		else
-			syntax_error(cx, "MATCH, OPTIONAL MATCH, WITH, UNWIND or RETURN");
+			syntax_error(cx, cx->mode == CY_EXEC ?
+						 "MATCH, OPTIONAL MATCH, WITH, UNWIND, CREATE, MERGE, SET, REMOVE, DELETE or RETURN" :
+						 "MATCH, OPTIONAL MATCH, WITH, UNWIND or RETURN");
 		clauses = lappend(clauses, c);
 	}
 }
@@ -1583,7 +1848,7 @@ vertex_rel(CyCtx *cx, List *labels)
 }
 
 static void
-edge_part(CyCtx *cx, StringInfo b, ELabel *e, bool reverse)
+edge_part(CyCtx *cx, StringInfo b, ELabel *e, bool reverse, bool labels)
 {
 	const char *s = quote_identifier(e->src);
 	const char *d = quote_identifier(e->dst);
@@ -1593,10 +1858,15 @@ edge_part(CyCtx *cx, StringInfo b, ELabel *e, bool reverse)
 					 "%s::pg_catalog.text AS type, "
 					 "t.%s::pg_catalog.int8 AS s, t.%s::pg_catalog.int8 AS d, "
 					 "t.%s::pg_catalog.int8 AS sid, t.%s::pg_catalog.int8 AS did, "
-					 "pg_catalog.jsonb_strip_nulls(pg_catalog.to_jsonb(t)) AS props "
-					 "FROM %s t WHERE t.%s IS NOT NULL AND t.%s IS NOT NULL",
+					 "pg_catalog.jsonb_strip_nulls(pg_catalog.to_jsonb(t)) AS props",
 					 quote_literal_cstr(e->label), quote_literal_cstr(e->label),
-					 reverse ? d : s, reverse ? s : d, s, d, e->tbl, s, d);
+					 reverse ? d : s, reverse ? s : d, s, d);
+	if (labels)
+		appendStringInfo(b, ", %s::pg_catalog.text AS sl, %s::pg_catalog.text AS dl",
+						 quote_literal_cstr(reverse ? e->dst_label : e->src_label),
+						 quote_literal_cstr(reverse ? e->src_label : e->dst_label));
+	appendStringInfo(b, " FROM %s t WHERE t.%s IS NOT NULL AND t.%s IS NOT NULL",
+					 e->tbl, s, d);
 	if (e->vf || e->vt)
 	{
 		appendStringInfoString(b, " AND ($2 IS NULL OR (");
@@ -1613,12 +1883,12 @@ edge_part(CyCtx *cx, StringInfo b, ELabel *e, bool reverse)
 }
 
 /*
- * (eid, type, s, d, sid, did, props) relation over the given edge labels
- * (NIL = all).  both: every edge in both orientations; otherwise only
- * undirected labels are doubled.
+ * (eid, type, s, d, sid, did, props [, sl, dl]) relation over the given edge
+ * labels (NIL = all).  both: every edge in both orientations; otherwise only
+ * undirected labels are doubled.  labels: add the vertex labels of s and d.
  */
 static char *
-edge_rel(CyCtx *cx, List *types, bool both)
+edge_rel_ext(CyCtx *cx, List *types, bool both, bool labels)
 {
 	StringInfoData b;
 	ListCell   *lc;
@@ -1635,21 +1905,28 @@ edge_rel(CyCtx *cx, List *types, bool both)
 		if (!first)
 			appendStringInfoString(&b, " UNION ALL ");
 		first = false;
-		edge_part(cx, &b, e, false);
+		edge_part(cx, &b, e, false, labels);
 		if (both || !e->directed)
 		{
 			appendStringInfoString(&b, " UNION ALL ");
-			edge_part(cx, &b, e, true);
+			edge_part(cx, &b, e, true, labels);
 		}
 	}
 	if (first)
-		appendStringInfoString(&b,
-							   "SELECT NULL::pg_catalog.text AS eid, NULL::pg_catalog.text AS type, "
-							   "NULL::pg_catalog.int8 AS s, NULL::pg_catalog.int8 AS d, "
-							   "NULL::pg_catalog.int8 AS sid, NULL::pg_catalog.int8 AS did, "
-							   "NULL::pg_catalog.jsonb AS props WHERE false");
+		appendStringInfo(&b,
+						 "SELECT NULL::pg_catalog.text AS eid, NULL::pg_catalog.text AS type, "
+						 "NULL::pg_catalog.int8 AS s, NULL::pg_catalog.int8 AS d, "
+						 "NULL::pg_catalog.int8 AS sid, NULL::pg_catalog.int8 AS did, "
+						 "NULL::pg_catalog.jsonb AS props%s WHERE false",
+						 labels ? ", NULL::pg_catalog.text AS sl, NULL::pg_catalog.text AS dl" : "");
 	appendStringInfoChar(&b, ')');
 	return b.data;
+}
+
+static char *
+edge_rel(CyCtx *cx, List *types, bool both)
+{
+	return edge_rel_ext(cx, types, both, false);
 }
 
 static char *
@@ -1856,6 +2133,24 @@ comp_func(CyCtx *cx, List *vars, CyExpr *e)
 			return mkcexp(psprintf("%s(%s)", fn(cx, "props"), x), false);
 		return mkcexp(psprintf("%s(%s(%s))", fn(cx, "keys"), fn(cx, "props"), x), false);
 	}
+	if (strcmp(f, "nodes") == 0 || strcmp(f, "relationships") == 0 ||
+		strcmp(f, "rels") == 0 ||
+		(strcmp(f, "length") == 0 && list_length(e->args) == 1 &&
+		 arg_var(vars, e) && arg_var(vars, e)->ispath))
+	{
+		char	   *x;
+
+		check_nargs(cx, e, 1);
+		x = compj(cx, vars, linitial(e->args));
+		if (strcmp(f, "nodes") == 0)
+			return mkcexp(psprintf("CASE WHEN pg_catalog.jsonb_typeof(%s) = 'object' THEN (%s) -> 'nodes' END",
+								   x, x), false);
+		if (strcmp(f, "length") == 0)
+			return mkcexp(psprintf("pg_catalog.to_jsonb(pg_catalog.jsonb_array_length((%s) -> 'relationships'))",
+								   x), false);
+		return mkcexp(psprintf("CASE WHEN pg_catalog.jsonb_typeof(%s) = 'object' THEN (%s) -> 'relationships' END",
+							   x, x), false);
+	}
 	if (strcmp(f, "coalesce") == 0)
 	{
 		if (e->args == NIL || e->flag)
@@ -2020,6 +2315,24 @@ comp(CyCtx *cx, List *vars, CyExpr *e)
 			return mkcexp("pg_catalog.to_jsonb(pg_catalog.count(*))", false);
 		case EK_FUNC:
 			return comp_func(cx, vars, e);
+		case EK_LISTCOMP:
+			{
+				char	   *al = next_alias(cx, "lc");
+				char	   *list = compj(cx, vars, e->a);
+				CVar	   *v = palloc0(sizeof(CVar));
+				List	   *scope;
+
+				v->name = e->str;
+				v->kind = VK_VALUE;
+				v->expr = psprintf("%s.x", al);
+				scope = list_concat(list_make1(v), vars);
+				return mkcexp(psprintf("CASE WHEN (%s) IS NOT NULL THEN (SELECT COALESCE(pg_catalog.jsonb_agg(%s ORDER BY %s.o), "
+									   "'[]'::pg_catalog.jsonb) FROM %s(%s) WITH ORDINALITY %s(x, o)%s%s) END",
+									   list, e->args ? compj(cx, scope, linitial(e->args)) : v->expr,
+									   al, fn(cx, "unwind"), list, al,
+									   e->b ? " WHERE " : "", e->b ? compb(cx, scope, e->b) : ""),
+							  false);
+			}
 		case EK_CASE:
 			initStringInfo(&b);
 			appendStringInfoString(&b, "CASE");
@@ -2228,6 +2541,88 @@ add_prop_conds(CyCtx *cx, Stage *st, List *outer_vars, const char *props, List *
 									 compj(cx, outer_vars, lfirst(lc2))));
 }
 
+/*
+ * shortestPath((a)-[:T*min..max]-(b)) / allShortestPaths(...): a LATERAL
+ * call of the C helper _graph_cypher_shortest() per (a, b) pair.  It runs
+ * an unweighted breadth-first search through the edge relation used for
+ * variable-length relationships (so privileges, RLS, as_of and undirected
+ * labels behave the same) and returns each path as jsonb.
+ */
+static void
+translate_shortest(CyCtx *cx, Stage *st, PathPat *p, CVar **nvars)
+{
+	RelPat	   *r = linitial(p->rels);
+	List	   *types = validate_types(cx, r);
+	int			maxh = r->varlen ? (r->maxh < 0 ? graph_cypher_max_hops : r->maxh) : 1;
+	char	   *al = next_alias(cx, "sp");
+	StringInfoData tb;
+	ListCell   *lc;
+
+	if (r->pkeys != NIL)
+		cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, r->pos,
+				 "property maps on the relationship of %s() are not supported",
+				 p->shortest == SP_ALL ? "allShortestPaths" : "shortestPath");
+	if (r->minh > 1)
+		cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, r->pos,
+				 "%s() supports a minimum length of 0 or 1",
+				 p->shortest == SP_ALL ? "allShortestPaths" : "shortestPath");
+	if (r->var && find_var(st->vars, r->var))
+		cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, r->pos,
+				 "variable `%s` is already declared; re-binding relationship variables is not supported",
+				 r->var);
+	if (!cx->sp_checked)
+	{
+		char	   *q = psprintf("SELECT pg_catalog.to_regproc(%s)",
+								 quote_literal_cstr(fn(cx, "shortest")));
+		bool		isnull;
+
+		if (SPI_execute(q, true, 1) != SPI_OK_SELECT)
+			elog(ERROR, "SPI_execute failed");
+		(void) SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+		if (isnull)
+			cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, p->pos,
+					 "shortestPath() requires pg_graph 1.2; run ALTER EXTENSION pg_graph UPDATE");
+		cx->sp_checked = true;
+	}
+
+	initStringInfo(&tb);
+	if (types == NIL)
+		appendStringInfoString(&tb, "NULL::pg_catalog.text[]");
+	else
+	{
+		appendStringInfoString(&tb, "ARRAY[");
+		foreach(lc, types)
+			appendStringInfo(&tb, "%s%s", lc == list_head(types) ? "" : ", ",
+							 quote_literal_cstr(strVal(lfirst(lc))));
+		appendStringInfoString(&tb, "]::pg_catalog.text[]");
+	}
+	st->from = lappend(st->from,
+					   psprintf("LATERAL %s(%s::pg_catalog.text, %s, %s, %s, %s, %s, %d, %d, %d, %s, $2) %s(path)",
+								fn(cx, "shortest"), quote_literal_cstr(cx->graph),
+								nvars[0]->id, nvars[0]->label, nvars[1]->id, nvars[1]->label,
+								tb.data, r->dir, r->minh, maxh,
+								p->shortest == SP_ALL ? "true" : "false", al));
+	if (r->var)
+	{
+		CVar	   *v = palloc0(sizeof(CVar));
+
+		v->name = r->var;
+		v->kind = VK_VALUE;
+		v->expr = psprintf("(%s.path -> 'relationships')", al);
+		st->vars = lappend(st->vars, v);
+	}
+	if (p->pvar)
+	{
+		CVar	   *v = palloc0(sizeof(CVar));
+
+		v->name = p->pvar;
+		v->kind = VK_VALUE;
+		v->ispath = true;
+		v->expr = psprintf("%s.path", al);
+		st->vars = lappend(st->vars, v);
+	}
+}
+
 /* Translate the patterns of one MATCH clause into stage st. */
 static void
 translate_patterns(CyCtx *cx, Stage *st, List *patterns)
@@ -2243,7 +2638,15 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 		int			nn = list_length(p->nodes);
 		char	  **ids = palloc0(sizeof(char *) * nn);
 		List	  **probe = palloc0(sizeof(List *) * nn);
+		CVar	  **nvars = palloc0(sizeof(CVar *) * nn);
+		char	  **rparts = palloc0(sizeof(char *) * nn);	/* path pieces */
+		char	  **inner = palloc0(sizeof(char *) * nn);
+		bool		whole = (p->pvar != NULL || p->shortest != SP_NONE);
 		int			i;
+
+		if (p->pvar && find_var(st->vars, p->pvar))
+			cy_error(cx, ERRCODE_DUPLICATE_ALIAS, p->pos,
+					 "variable `%s` is already declared", p->pvar);
 
 		/* nodes */
 		for (i = 0; i < nn; i++)
@@ -2273,7 +2676,7 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 				 * taken from the edge, and an EXISTS probe on the possible
 				 * vertex tables (added below) applies privileges and RLS.
 				 */
-				if (n->var == NULL && n->labels == NIL && n->pkeys == NIL && nn > 1)
+				if (n->var == NULL && n->labels == NIL && n->pkeys == NIL && nn > 1 && !whole)
 				{
 					RelPat	   *rl = i > 0 ? list_nth(p->rels, i - 1) : NULL;
 					RelPat	   *rr = i < nn - 1 ? list_nth(p->rels, i) : NULL;
@@ -2315,6 +2718,13 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 														quote_literal_cstr(lfirst(lc))));
 			add_prop_conds(cx, st, st->vars, v->props, n->pkeys, n->pvals);
 			ids[i] = v->id;
+			nvars[i] = v;
+		}
+
+		if (p->shortest != SP_NONE)
+		{
+			translate_shortest(cx, st, p, nvars);
+			continue;
 		}
 
 		/* relationships */
@@ -2358,6 +2768,7 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 				u->varlen = false;
 				u->expr = v->id;
 				reluses = lappend(reluses, u);
+				rparts[i] = psprintf("pg_catalog.jsonb_build_array(%s)", rel_json(v));
 			}
 			else
 			{
@@ -2378,21 +2789,41 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 				memset(&tmp, 0, sizeof(tmp));
 				add_prop_conds(cx, &tmp, st->vars, "e.props", r->pkeys, r->pvals);
 				initStringInfo(&q);
+				/*
+				 * For a named path the intermediate nodes are collected too,
+				 * as [id, label] pairs (label of the far end of each step).
+				 */
 				appendStringInfo(&q,
-								 "LATERAL (WITH RECURSIVE %s(endid, depth, eids, rels) AS ("
-								 "SELECT %s, 0, ARRAY[]::pg_catalog.text[], '[]'::pg_catalog.jsonb "
+								 "LATERAL (WITH RECURSIVE %s(endid, depth, eids, rels%s) AS ("
+								 "SELECT %s, 0, ARRAY[]::pg_catalog.text[], '[]'::pg_catalog.jsonb%s "
 								 "UNION ALL "
 								 "SELECT e.%s, p.depth + 1, p.eids || e.eid, "
 								 "p.rels || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object("
-								 "'id', e.eid, 'type', e.type, 'start', e.sid, 'end', e.did, 'properties', e.props)) "
-								 "FROM %s p JOIN %s e ON e.%s = p.endid "
+								 "'id', e.eid, 'type', e.type, 'start', e.sid, 'end', e.did, 'properties', e.props))",
+								 cte, whole ? ", nodes" : "", ids[i],
+								 whole ? ", '[]'::pg_catalog.jsonb" : "", nxt);
+				if (whole)
+					appendStringInfo(&q,
+									 ", p.nodes || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_array(e.%s, e.%sl))",
+									 nxt, nxt);
+				appendStringInfo(&q,
+								 " FROM %s p JOIN %s e ON e.%s = p.endid "
 								 "WHERE p.depth < %d AND NOT (e.eid = ANY (p.eids))",
-								 cte, ids[i], nxt, cte, edge_rel(cx, types, r->dir == DIR_BOTH),
+								 cte, edge_rel_ext(cx, types, r->dir == DIR_BOTH, whole),
 								 cur, maxh);
 				foreach(lc, tmp.where)
 					appendStringInfo(&q, " AND %s", (char *) lfirst(lc));
-				appendStringInfo(&q, ") SELECT endid, eids, rels FROM %s WHERE depth >= %d) %s",
-								 cte, r->minh, al);
+				appendStringInfo(&q, ") SELECT endid, eids, rels%s FROM %s WHERE depth >= %d) %s",
+								 whole ? ", nodes" : "", cte, r->minh, al);
+				rparts[i] = psprintf("%s.rels", al);
+				if (whole)
+					inner[i] = psprintf("(SELECT COALESCE(pg_catalog.jsonb_agg("
+										"(SELECT pg_catalog.jsonb_build_object('id', v.id, 'label', v.label, 'properties', v.props) "
+										"FROM %s v WHERE v.id = (x.n ->> 0)::pg_catalog.int8 AND v.label = (x.n ->> 1)) "
+										"ORDER BY x.o), '[]'::pg_catalog.jsonb) "
+										"FROM pg_catalog.jsonb_array_elements(%s.nodes) WITH ORDINALITY x(n, o) "
+										"WHERE x.o < pg_catalog.jsonb_array_length(%s.nodes))",
+										vertex_rel(cx, NIL), al, al);
 				st->from = lappend(st->from, q.data);
 				st->where = lappend(st->where, psprintf("%s.endid = %s", al, ids[i + 1]));
 				v = palloc0(sizeof(CVar));
@@ -2406,6 +2837,33 @@ translate_patterns(CyCtx *cx, Stage *st, List *patterns)
 			}
 			if (r->var)
 				st->vars = lappend(st->vars, v);
+		}
+
+		/* named path: {"nodes": [...], "relationships": [...]} */
+		if (p->pvar)
+		{
+			StringInfoData nb;
+			StringInfoData rb;
+			CVar	   *pv = palloc0(sizeof(CVar));
+
+			initStringInfo(&nb);
+			initStringInfo(&rb);
+			appendStringInfo(&nb, "pg_catalog.jsonb_build_array(%s)", node_json(nvars[0]));
+			for (i = 0; i < nn - 1; i++)
+			{
+				if (inner[i])
+					appendStringInfo(&nb, " || %s", inner[i]);
+				appendStringInfo(&nb, " || pg_catalog.jsonb_build_array(%s)", node_json(nvars[i + 1]));
+				appendStringInfo(&rb, "%s%s", i > 0 ? " || " : "", rparts[i]);
+			}
+			if (nn == 1)
+				appendStringInfoString(&rb, "'[]'::pg_catalog.jsonb");
+			pv->name = p->pvar;
+			pv->kind = VK_VALUE;
+			pv->ispath = true;
+			pv->expr = psprintf("pg_catalog.jsonb_build_object('nodes', %s, 'relationships', %s)",
+								nb.data, rb.data);
+			st->vars = lappend(st->vars, pv);
 		}
 
 		/* privilege / RLS probes for vertex joins elided above */
@@ -2498,6 +2956,7 @@ export_var(StringInfo b, CVar *v, const char *name, const char *prefix, const ch
 	{
 		appendStringInfo(b, "%s AS %s", v->expr, prefix);
 		o->expr = psprintf("%s.%s", rel, prefix);
+		o->ispath = v->ispath;
 		if (v->eids)
 		{
 			appendStringInfo(b, ", %s AS %s_eids", v->eids, prefix);
@@ -2667,6 +3126,7 @@ translate_projection(CyCtx *cx, Stage *st, Projection *pr, bool is_return, Stage
 				o->name = it->alias;
 				o->kind = VK_VALUE;
 				o->expr = psprintf("%s.%s", wal, col);
+				o->ispath = (src && src->ispath);
 				if (src && src->eids)
 				{
 					appendStringInfo(&sel, ", %s AS %s_eids", src->eids, col);
@@ -2677,6 +3137,7 @@ translate_projection(CyCtx *cx, Stage *st, Projection *pr, bool is_return, Stage
 			ov->name = it->alias;
 			ov->kind = VK_VALUE;
 			ov->expr = x;
+			ov->ispath = (src && src->ispath);
 			overlay = lappend(overlay, ov);
 			item_sql = lappend(item_sql, x);
 			item_col = lappend(item_col, psprintf("p.%s", col));
@@ -2798,13 +3259,16 @@ translate_projection(CyCtx *cx, Stage *st, Projection *pr, bool is_return, Stage
 	}
 }
 
+/*
+ * Translate read clauses into *st.  Returns the final SQL if the list ends
+ * with RETURN, otherwise NULL (st then describes the bindings in scope).
+ */
 static char *
-translate_single(CyCtx *cx, List *clauses)
+translate_clauses(CyCtx *cx, Stage *stp, List *clauses)
 {
-	Stage		st;
+	Stage		st = *stp;
 	ListCell   *lc;
 
-	memset(&st, 0, sizeof(st));
 	foreach(lc, clauses)
 	{
 		Clause	   *c = lfirst(lc);
@@ -2845,11 +3309,27 @@ translate_single(CyCtx *cx, List *clauses)
 					break;
 				}
 			case CK_RETURN:
+				*stp = st;
 				return translate_projection(cx, &st, c->proj, true, NULL);
+			default:
+				elog(ERROR, "unexpected Cypher write clause in read translation");
 		}
 	}
-	elog(ERROR, "Cypher query without RETURN");
+	*stp = st;
 	return NULL;
+}
+
+static char *
+translate_single(CyCtx *cx, List *clauses)
+{
+	Stage		st;
+	char	   *sql;
+
+	memset(&st, 0, sizeof(st));
+	sql = translate_clauses(cx, &st, clauses);
+	if (sql == NULL)
+		elog(ERROR, "Cypher query without RETURN");
+	return sql;
 }
 
 static char *
@@ -2966,7 +3446,7 @@ load_catalog(CyCtx *cx)
 	appendStringInfo(&q, "SELECT label, table_name::pg_catalog.text, src_column::pg_catalog.text, "
 					 "dst_column::pg_catalog.text, valid_from_column::pg_catalog.text, "
 					 "valid_to_column::pg_catalog.text, directed::pg_catalog.text, enforced::pg_catalog.text, "
-					 "src_label, dst_label "
+					 "src_label, dst_label, on_delete_cascade::pg_catalog.text "
 					 "FROM %s.pg_graph_edge_labels WHERE graph_name = $1 ORDER BY label",
 					 cx->schema);
 	ret = SPI_execute_with_args(q.data, 1, types, vals, NULL, true, 0);
@@ -2988,6 +3468,7 @@ load_catalog(CyCtx *cx)
 		e->enforced = strcmp(SPI_getvalue(tup, desc, 8), "true") == 0;
 		e->src_label = SPI_getvalue(tup, desc, 9);
 		e->dst_label = SPI_getvalue(tup, desc, 10);
+		e->cascade = strcmp(SPI_getvalue(tup, desc, 11), "true") == 0;
 		cx->elabels = lappend(cx->elabels, e);
 	}
 }
@@ -3011,6 +3492,2028 @@ init_ctx(CyCtx *cx, FunctionCallInfo fcinfo)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("params must be a jsonb object")));
+}
+
+/* ----------------------------------------------------------------
+ * Write execution (graph_cypher_exec)
+ *
+ * A query with write clauses runs as a pipeline over a binding table
+ * held in memory: each row is an array of jsonb values, one per variable
+ * in scope (nodes and relationships in the same JSON shape that RETURN
+ * produces).  Maximal runs of read clauses are translated to one SQL
+ * statement each, seeded from the current bindings (passed as jsonb[]
+ * parameters and unnested); write clauses are executed row by row, in
+ * order, as ordinary INSERT / UPDATE / DELETE statements on the label
+ * tables, run through SPI as the calling user so that privileges, RLS,
+ * constraints (pg_graph's NOT NULL + FOREIGN KEY edge enforcement and
+ * property rules) and triggers all apply.  Each statement sees the
+ * effects of the previous ones.
+ *
+ * Entities are identified by (label, key) for nodes and by the
+ * relationship id "TYPE:tableoid(ctid)" for relationships; entmap records
+ * the latest JSON of every entity changed by this query so that all
+ * bindings of the same entity see SET / DELETE results.
+ * ----------------------------------------------------------------
+ */
+
+/* parameters of per-row write statements */
+#define WP_A 3					/* int8: node key / src key */
+#define WP_B 4					/* int8: dst key */
+#define WP_MAP 5				/* jsonb: map value */
+#define WP_OID 6				/* text: relationship tableoid */
+#define WP_TID 7				/* text: relationship ctid */
+#define WP_NFIXED 7				/* binding variables follow as jsonb */
+
+typedef struct BVar
+{
+	char	   *name;
+	VarKind		kind;
+	bool		ispath;
+} BVar;
+
+typedef struct Bindings
+{
+	List	   *schema;			/* BVar* */
+	List	   *rows;			/* Jsonb ** (one per schema entry) */
+} Bindings;
+
+typedef struct EntKey
+{
+	int64		id;
+	uint32		relid;
+	uint32		blk;
+	int32		lbl;
+	uint16		off;
+	bool		isrel;
+} EntKey;
+
+typedef struct EntEntry
+{
+	EntKey		key;
+	Jsonb	   *json;
+	bool		deleted;
+} EntEntry;
+
+typedef struct PlanEnt
+{
+	const void *owner;
+	int			lbl;
+	int			variant;
+	SPIPlanPtr	plan;
+} PlanEnt;
+
+typedef struct WArgs
+{
+	int64		a;
+	int64		b;
+	bool		has_a;
+	bool		has_b;
+	Jsonb	   *map;
+	char	   *oid;
+	char	   *tid;
+} WArgs;
+
+#define ENT_NONE 0
+#define ENT_NODE 1
+#define ENT_REL 2
+#define ENT_PATH 3
+
+static JsonbValue *
+jb_get(Jsonb *j, const char *k)
+{
+	if (j == NULL || !JB_ROOT_IS_OBJECT(j))
+		return NULL;
+	return getKeyJsonValueFromContainer(&j->root, k, strlen(k), NULL);
+}
+
+static char *
+jb_str(Jsonb *j, const char *k)
+{
+	JsonbValue *v = jb_get(j, k);
+
+	if (v == NULL || v->type != jbvString)
+		return NULL;
+	return pnstrdup(v->val.string.val, v->val.string.len);
+}
+
+static bool
+jb_int8(Jsonb *j, const char *k, int64 *out)
+{
+	JsonbValue *v = jb_get(j, k);
+
+	if (v == NULL || v->type != jbvNumeric)
+		return false;
+	*out = DatumGetInt64(DirectFunctionCall1(numeric_int8, NumericGetDatum(v->val.numeric)));
+	return true;
+}
+
+static int
+ent_kind(Jsonb *j)
+{
+	if (j == NULL || !JB_ROOT_IS_OBJECT(j))
+		return ENT_NONE;
+	if (jb_get(j, "nodes") && jb_get(j, "relationships"))
+		return ENT_PATH;
+	if (jb_get(j, "id") && jb_get(j, "properties"))
+	{
+		if (jb_get(j, "label"))
+			return ENT_NODE;
+		if (jb_get(j, "type"))
+			return ENT_REL;
+	}
+	return ENT_NONE;
+}
+
+static int
+vlabel_index(CyCtx *cx, const char *label)
+{
+	ListCell   *lc;
+
+	if (label == NULL)
+		return -1;
+	foreach(lc, cx->vlabels)
+		if (strcmp(((VLabel *) lfirst(lc))->label, label) == 0)
+			return foreach_current_index(lc);
+	return -1;
+}
+
+static int
+elabel_index(CyCtx *cx, const char *label)
+{
+	ListCell   *lc;
+
+	if (label == NULL)
+		return -1;
+	foreach(lc, cx->elabels)
+		if (strcmp(((ELabel *) lfirst(lc))->label, label) == 0)
+			return foreach_current_index(lc);
+	return -1;
+}
+
+/* split a relationship id "TYPE:tableoid(blk,off)" */
+static bool
+parse_eid(const char *eid, char **oidstr, char **tidstr)
+{
+	const char *c;
+	const char *paren;
+
+	if (eid == NULL || (c = strrchr(eid, ':')) == NULL ||
+		(paren = strchr(c, '(')) == NULL || paren == c + 1)
+		return false;
+	*oidstr = pnstrdup(c + 1, paren - c - 1);
+	*tidstr = pstrdup(paren);
+	return true;
+}
+
+static bool
+ent_key(CyCtx *cx, Jsonb *j, EntKey *k)
+{
+	int			kind = ent_kind(j);
+
+	memset(k, 0, sizeof(*k));
+	if (kind == ENT_NODE)
+	{
+		k->lbl = vlabel_index(cx, jb_str(j, "label"));
+		return k->lbl >= 0 && jb_int8(j, "id", &k->id);
+	}
+	if (kind == ENT_REL)
+	{
+		char	   *o,
+				   *t;
+		unsigned int blk,
+					off;
+
+		if (!parse_eid(jb_str(j, "id"), &o, &t) ||
+			sscanf(t, "(%u,%u)", &blk, &off) != 2)
+			return false;
+		k->isrel = true;
+		k->lbl = elabel_index(cx, jb_str(j, "type"));
+		k->relid = (uint32) strtoul(o, NULL, 10);
+		k->blk = blk;
+		k->off = (uint16) off;
+		return k->lbl >= 0;
+	}
+	return false;
+}
+
+/* latest JSON of an entity (follows relationship re-identification) */
+static Jsonb *
+ent_resolve(CyCtx *cx, Jsonb *j)
+{
+	int			guard;
+
+	if (j == NULL || hash_get_num_entries(cx->entmap) == 0)
+		return j;
+	for (guard = 0; j != NULL && guard < 1000000; guard++)
+	{
+		EntKey		k;
+		EntEntry   *e;
+
+		if (!ent_key(cx, j, &k))
+			return j;
+		e = hash_search(cx->entmap, &k, HASH_FIND, NULL);
+		if (e == NULL || e->json == j)
+			return j;
+		if (!k.isrel)
+			return e->json;
+		j = e->json;
+	}
+	return j;
+}
+
+static void
+ent_set(CyCtx *cx, Jsonb *oldj, Jsonb *newj, bool deleted)
+{
+	EntKey		k;
+	EntEntry   *e;
+	bool		found;
+
+	if (!ent_key(cx, oldj, &k))
+		return;
+	e = hash_search(cx->entmap, &k, HASH_ENTER, &found);
+	if (!found)
+	{
+		e->json = oldj;
+		e->deleted = false;
+	}
+	if (newj)
+		e->json = newj;
+	if (deleted)
+		e->deleted = true;
+}
+
+static bool
+ent_deleted(CyCtx *cx, Jsonb *j)
+{
+	EntKey		k;
+	EntEntry   *e;
+
+	if (!ent_key(cx, j, &k))
+		return false;
+	e = hash_search(cx->entmap, &k, HASH_FIND, NULL);
+	return e != NULL && e->deleted;
+}
+
+/* ---------------- label table columns ---------------- */
+
+static List *
+load_cols(const char *tbl)
+{
+	Oid			types[1] = {TEXTOID};
+	Datum		vals[1];
+	List	   *res = NIL;
+	int			ret;
+	uint64		i;
+
+	vals[0] = CStringGetTextDatum(tbl);
+	ret = SPI_execute_with_args("SELECT a.attname::pg_catalog.text, "
+								"(a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '')::pg_catalog.text, "
+								"(a.attgenerated <> '' OR a.attidentity = 'a')::pg_catalog.text "
+								"FROM pg_catalog.pg_attribute a "
+								"WHERE a.attrelid = $1::pg_catalog.regclass AND a.attnum > 0 "
+								"AND NOT a.attisdropped ORDER BY a.attnum",
+								1, types, vals, NULL, true, 0);
+	if (ret != SPI_OK_SELECT)
+		elog(ERROR, "SPI_execute_with_args failed: %s", SPI_result_code_string(ret));
+	for (i = 0; i < SPI_processed; i++)
+	{
+		ColInfo    *c = palloc0(sizeof(ColInfo));
+		HeapTuple	tup = SPI_tuptable->vals[i];
+		TupleDesc	desc = SPI_tuptable->tupdesc;
+
+		c->name = SPI_getvalue(tup, desc, 1);
+		c->hasdef = strcmp(SPI_getvalue(tup, desc, 2), "true") == 0;
+		c->noassign = strcmp(SPI_getvalue(tup, desc, 3), "true") == 0;
+		res = lappend(res, c);
+	}
+	SPI_freetuptable(SPI_tuptable);
+	return res;
+}
+
+static List *
+vcols(VLabel *v)
+{
+	if (!v->cols_loaded)
+	{
+		v->cols = load_cols(v->tbl);
+		v->cols_loaded = true;
+	}
+	return v->cols;
+}
+
+static List *
+ecols(ELabel *e)
+{
+	if (!e->cols_loaded)
+	{
+		e->cols = load_cols(e->tbl);
+		e->cols_loaded = true;
+	}
+	return e->cols;
+}
+
+static ColInfo *
+find_col(List *cols, const char *name)
+{
+	ListCell   *lc;
+
+	foreach(lc, cols)
+		if (strcmp(((ColInfo *) lfirst(lc))->name, name) == 0)
+			return lfirst(lc);
+	return NULL;
+}
+
+static void
+check_prop(CyCtx *cx, int pos, List *cols, bool isrel, const char *label, const char *prop)
+{
+	if (find_col(cols, prop) == NULL)
+		cy_error(cx, ERRCODE_UNDEFINED_COLUMN, pos, "%s \"%s\" has no property \"%s\"",
+				 isrel ? "relationship type" : "label", label, prop);
+}
+
+/* ---------------- SQL fragments ---------------- */
+
+static char *
+node_ret(VLabel *v)
+{
+	return psprintf("pg_catalog.jsonb_build_object('id', t.%s::pg_catalog.int8, 'label', %s::pg_catalog.text, "
+					"'properties', pg_catalog.jsonb_strip_nulls(pg_catalog.to_jsonb(t)))",
+					quote_identifier(v->key), quote_literal_cstr(v->label));
+}
+
+static char *
+rel_ret(ELabel *e)
+{
+	return psprintf("pg_catalog.jsonb_build_object('id', %s || ':' || t.tableoid::pg_catalog.oid::pg_catalog.text || t.ctid::pg_catalog.text, "
+					"'type', %s::pg_catalog.text, 'start', t.%s::pg_catalog.int8, 'end', t.%s::pg_catalog.int8, "
+					"'properties', pg_catalog.jsonb_strip_nulls(pg_catalog.to_jsonb(t)))",
+					quote_literal_cstr(e->label), quote_literal_cstr(e->label),
+					quote_identifier(e->src), quote_identifier(e->dst));
+}
+
+/* a Cypher (jsonb) value converted to the type of column col of tbl */
+static char *
+coerce_col(const char *tbl, const char *col, const char *jexpr)
+{
+	return psprintf("(pg_catalog.jsonb_populate_record(NULL::%s, pg_catalog.jsonb_build_object(%s::pg_catalog.text, %s))).%s",
+					tbl, quote_literal_cstr(col), jexpr, quote_identifier(col));
+}
+
+#define REL_IDENT "t.tableoid = $6::pg_catalog.oid AND t.ctid = $7::pg_catalog.tid"
+
+/* ---------------- binding variables as SQL ---------------- */
+
+static CVar *
+bvar_cvar(BVar *bv, const char *base)
+{
+	CVar	   *v = palloc0(sizeof(CVar));
+
+	v->name = bv->name;
+	v->kind = bv->kind;
+	v->ispath = bv->ispath;
+	if (bv->kind == VK_NODE)
+	{
+		v->id = psprintf("(%s ->> 'id')::pg_catalog.int8", base);
+		v->label = psprintf("(%s ->> 'label')", base);
+		v->props = psprintf("(%s -> 'properties')", base);
+	}
+	else if (bv->kind == VK_REL)
+	{
+		v->id = psprintf("(%s ->> 'id')", base);
+		v->label = psprintf("(%s ->> 'type')", base);
+		v->start = psprintf("(%s ->> 'start')::pg_catalog.int8", base);
+		v->end = psprintf("(%s ->> 'end')::pg_catalog.int8", base);
+		v->props = psprintf("(%s -> 'properties')", base);
+	}
+	else
+		v->expr = pstrdup(base);
+	return v;
+}
+
+/* variables of the current row, as parameters $8, $9, ... */
+static List *
+row_cvars(List *schema)
+{
+	List	   *res = NIL;
+	ListCell   *lc;
+
+	foreach(lc, schema)
+		res = lappend(res, bvar_cvar(lfirst(lc),
+									 psprintf("$%d", WP_NFIXED + 1 + foreach_current_index(lc))));
+	return res;
+}
+
+static int
+schema_index(List *schema, const char *name)
+{
+	ListCell   *lc;
+
+	if (name == NULL)
+		return -1;
+	foreach(lc, schema)
+		if (strcmp(((BVar *) lfirst(lc))->name, name) == 0)
+			return foreach_current_index(lc);
+	return -1;
+}
+
+static BVar *
+mkbvar(char *name, VarKind kind)
+{
+	BVar	   *b = palloc0(sizeof(BVar));
+
+	b->name = name;
+	b->kind = kind;
+	return b;
+}
+
+/* copy of a row, widened to n entries */
+static Jsonb **
+row_widen(Jsonb **row, int oldn, int n)
+{
+	Jsonb	  **r = palloc0(sizeof(Jsonb *) * Max(n, 1));
+
+	if (oldn > 0)
+		memcpy(r, row, sizeof(Jsonb *) * oldn);
+	return r;
+}
+
+/* ---------------- statements ---------------- */
+
+static Oid *
+wtypes(int nvars)
+{
+	Oid		   *t = palloc(sizeof(Oid) * (WP_NFIXED + nvars));
+	int			i;
+
+	t[0] = JSONBOID;
+	t[1] = TIMESTAMPTZOID;
+	t[WP_A - 1] = INT8OID;
+	t[WP_B - 1] = INT8OID;
+	t[WP_MAP - 1] = JSONBOID;
+	t[WP_OID - 1] = TEXTOID;
+	t[WP_TID - 1] = TEXTOID;
+	for (i = 0; i < nvars; i++)
+		t[WP_NFIXED + i] = JSONBOID;
+	return t;
+}
+
+static SPIPlanPtr
+plan_get(CyCtx *cx, const void *owner, int lbl, int variant)
+{
+	ListCell   *lc;
+
+	foreach(lc, cx->plans)
+	{
+		PlanEnt    *p = lfirst(lc);
+
+		if (p->owner == owner && p->lbl == lbl && p->variant == variant)
+			return p->plan;
+	}
+	return NULL;
+}
+
+static SPIPlanPtr
+plan_put(CyCtx *cx, const void *owner, int lbl, int variant, const char *sql, int nvars)
+{
+	PlanEnt    *p = palloc0(sizeof(PlanEnt));
+
+	p->owner = owner;
+	p->lbl = lbl;
+	p->variant = variant;
+	p->plan = SPI_prepare(sql, WP_NFIXED + nvars, wtypes(nvars));
+	if (p->plan == NULL)
+		elog(ERROR, "SPI_prepare failed: %s", SPI_result_code_string(SPI_result));
+	cx->plans = lappend(cx->plans, p);
+	return p->plan;
+}
+
+/*
+ * Execute a per-row statement (prepared plan, or sql when plan is NULL)
+ * with the fixed parameters from wa and the row's variables.
+ */
+static void
+wrun(CyCtx *cx, SPIPlanPtr plan, const char *sql, int nvars, Jsonb **row, WArgs *wa)
+{
+	int			n = WP_NFIXED + nvars;
+	Datum	   *vals = palloc0(sizeof(Datum) * n);
+	char	   *nulls = palloc(n);
+	int			i;
+	int			ret;
+
+	memset(nulls, 'n', n);
+	vals[0] = JsonbPGetDatum(cx->params);
+	nulls[0] = ' ';
+	if (wa)
+	{
+		if (wa->has_a)
+		{
+			vals[WP_A - 1] = Int64GetDatum(wa->a);
+			nulls[WP_A - 1] = ' ';
+		}
+		if (wa->has_b)
+		{
+			vals[WP_B - 1] = Int64GetDatum(wa->b);
+			nulls[WP_B - 1] = ' ';
+		}
+		if (wa->map)
+		{
+			vals[WP_MAP - 1] = JsonbPGetDatum(wa->map);
+			nulls[WP_MAP - 1] = ' ';
+		}
+		if (wa->oid)
+		{
+			vals[WP_OID - 1] = CStringGetTextDatum(wa->oid);
+			nulls[WP_OID - 1] = ' ';
+		}
+		if (wa->tid)
+		{
+			vals[WP_TID - 1] = CStringGetTextDatum(wa->tid);
+			nulls[WP_TID - 1] = ' ';
+		}
+	}
+	for (i = 0; i < nvars; i++)
+	{
+		Jsonb	   *j = row ? ent_resolve(cx, row[i]) : NULL;
+
+		if (j)
+		{
+			vals[WP_NFIXED + i] = JsonbPGetDatum(j);
+			nulls[WP_NFIXED + i] = ' ';
+		}
+	}
+	if (plan)
+		ret = SPI_execute_plan(plan, vals, nulls, false, 0);
+	else
+		ret = SPI_execute_with_args(sql, n, wtypes(nvars), vals, nulls, false, 0);
+	if (ret < 0)
+		elog(ERROR, "SPI execution failed: %s", SPI_result_code_string(ret));
+}
+
+static Jsonb *
+spi_jsonb(uint64 row, int col)
+{
+	bool		isnull;
+	Datum		d = SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, col, &isnull);
+
+	return isnull ? NULL : DatumGetJsonbPCopy(d);
+}
+
+/* first column of each result row (copied), then the result is freed */
+static List *
+spi_jsonb_list(void)
+{
+	List	   *res = NIL;
+	uint64		i;
+
+	for (i = 0; i < SPI_processed; i++)
+		res = lappend(res, spi_jsonb(i, 1));
+	SPI_freetuptable(SPI_tuptable);
+	return res;
+}
+
+/* node key / relationship identity of entity j into wa */
+static void
+ident_args(CyCtx *cx, Jsonb *j, bool isrel, WArgs *wa, int pos)
+{
+	memset(wa, 0, sizeof(*wa));
+	if (!isrel)
+	{
+		if (!jb_int8(j, "id", &wa->a))
+			cy_error(cx, ERRCODE_DATA_EXCEPTION, pos, "malformed node value");
+		wa->has_a = true;
+	}
+	else if (!parse_eid(jb_str(j, "id"), &wa->oid, &wa->tid))
+		cy_error(cx, ERRCODE_DATA_EXCEPTION, pos, "malformed relationship value");
+}
+
+static VLabel *
+node_label(CyCtx *cx, Jsonb *j, int *idx, int pos)
+{
+	char	   *l = jb_str(j, "label");
+	int			i = vlabel_index(cx, l);
+
+	if (i < 0)
+		cy_error(cx, ERRCODE_UNDEFINED_OBJECT, pos, "vertex label \"%s\" does not exist in graph \"%s\"",
+				 l ? l : "?", cx->graph);
+	if (idx)
+		*idx = i;
+	return list_nth(cx->vlabels, i);
+}
+
+static ELabel *
+rel_label(CyCtx *cx, Jsonb *j, int *idx, int pos)
+{
+	char	   *l = jb_str(j, "type");
+	int			i = elabel_index(cx, l);
+
+	if (i < 0)
+		cy_error(cx, ERRCODE_UNDEFINED_OBJECT, pos, "relationship type \"%s\" does not exist in graph \"%s\"",
+				 l ? l : "?", cx->graph);
+	if (idx)
+		*idx = i;
+	return list_nth(cx->elabels, i);
+}
+
+/*
+ * INSERT of a node (e == NULL) or relationship ($3 -> $4) with the given
+ * property map, returning the new entity's JSON.
+ */
+static char *
+insert_sql(CyCtx *cx, List *scope, VLabel *v, ELabel *e, List *pkeys, List *pvals)
+{
+	const char *tbl = v ? v->tbl : e->tbl;
+	StringInfoData cols;
+	StringInfoData sel;
+	StringInfoData obj;
+	ListCell   *lc,
+			   *lc2;
+
+	initStringInfo(&cols);
+	initStringInfo(&sel);
+	initStringInfo(&obj);
+	if (e)
+	{
+		appendStringInfo(&cols, "%s, %s", quote_identifier(e->src), quote_identifier(e->dst));
+		appendStringInfoString(&sel, "$3, $4");
+	}
+	forboth(lc, pkeys, lc2, pvals)
+	{
+		const char *k = lfirst(lc);
+
+		appendStringInfo(&cols, "%s%s", cols.len ? ", " : "", quote_identifier(k));
+		appendStringInfo(&sel, "%sr.%s", sel.len ? ", " : "", quote_identifier(k));
+		appendStringInfo(&obj, "%s%s::pg_catalog.text, %s", obj.len ? ", " : "",
+						 quote_literal_cstr(k), compj(cx, scope, lfirst(lc2)));
+	}
+	if (cols.len == 0)
+		return psprintf("INSERT INTO %s AS t DEFAULT VALUES RETURNING %s", tbl, node_ret(v));
+	return psprintf("INSERT INTO %s AS t (%s) SELECT %s FROM pg_catalog.jsonb_populate_record(NULL::%s, "
+					"pg_catalog.jsonb_build_object(%s)) r RETURNING %s",
+					tbl, cols.data, sel.data, tbl, obj.data, v ? node_ret(v) : rel_ret(e));
+}
+
+/* validate the property map of a node / relationship to be created */
+static void
+check_create_props(CyCtx *cx, int pos, VLabel *v, ELabel *e, List *pkeys)
+{
+	List	   *cols = v ? vcols(v) : ecols(e);
+	ListCell   *lc;
+
+	foreach(lc, pkeys)
+	{
+		const char *k = lfirst(lc);
+
+		check_prop(cx, pos, cols, e != NULL, v ? v->label : e->label, k);
+		if (e && (strcmp(k, e->src) == 0 || strcmp(k, e->dst) == 0))
+			cy_error(cx, ERRCODE_INVALID_PARAMETER_VALUE, pos,
+					 "property \"%s\" of relationship type \"%s\" is an endpoint column and is set from the pattern",
+					 k, e->label);
+	}
+	if (v)
+	{
+		ColInfo    *kc = find_col(cols, v->key);
+
+		foreach(lc, pkeys)
+			if (strcmp(lfirst(lc), v->key) == 0)
+				return;
+		if (kc == NULL || !kc->hasdef)
+			ereport(ERROR,
+					(errcode(ERRCODE_NOT_NULL_VIOLATION),
+					 errmsg("Cypher error at position %d: cannot create a node with label \"%s\": key column \"%s\" of table %s has no default",
+							char_pos(cx, pos), v->label, v->key, v->tbl),
+					 errhint("Supply the key as property \"%s\", or give the column a default or identity.",
+							 v->key)));
+	}
+}
+
+/* endpoint labels of a relationship to be created; may swap for undirected labels */
+static void
+check_endpoints(CyCtx *cx, int pos, ELabel *e, Jsonb **a, Jsonb **b)
+{
+	char	   *la,
+			   *lb;
+
+	if (*a == NULL || *b == NULL)
+		cy_error(cx, ERRCODE_NULL_VALUE_NOT_ALLOWED, pos,
+				 "cannot create relationship of type \"%s\": an end node is null", e->label);
+	if (ent_deleted(cx, *a) || ent_deleted(cx, *b))
+		cy_error(cx, ERRCODE_INVALID_PARAMETER_VALUE, pos,
+				 "cannot create relationship of type \"%s\": an end node has been deleted", e->label);
+	la = jb_str(*a, "label");
+	lb = jb_str(*b, "label");
+	if (la && lb && strcmp(la, e->src_label) == 0 && strcmp(lb, e->dst_label) == 0)
+		return;
+	if (!e->directed && la && lb && strcmp(lb, e->src_label) == 0 && strcmp(la, e->dst_label) == 0)
+	{
+		Jsonb	   *t = *a;
+
+		*a = *b;
+		*b = t;
+		return;
+	}
+	cy_error(cx, ERRCODE_INVALID_PARAMETER_VALUE, pos,
+			 "relationship type \"%s\" connects \"%s\" to \"%s\", not \"%s\" to \"%s\"",
+			 e->label, e->src_label, e->dst_label, la ? la : "?", lb ? lb : "?");
+}
+
+/* ---------------- SET / REMOVE ---------------- */
+
+static void
+check_set_item(CyCtx *cx, List *schema, List *scope, SetItem *si)
+{
+	int			idx = schema_index(schema, si->var);
+
+	if (idx < 0)
+		cy_error(cx, ERRCODE_UNDEFINED_COLUMN, si->pos, "variable `%s` is not defined", si->var);
+	if (((BVar *) list_nth(schema, idx))->kind == VK_VALUE)
+		cy_error(cx, ERRCODE_DATATYPE_MISMATCH, si->pos,
+				 "%s requires a node or relationship variable, `%s` is a value",
+				 si->kind == SI_REMOVE ? "REMOVE" : "SET", si->var);
+	if (si->e)
+	{
+		cx->allow_agg = false;
+		(void) compj(cx, scope, si->e); /* report compile errors early */
+	}
+}
+
+static void
+apply_set(CyCtx *cx, List *schema, List *scope, Jsonb **row, SetItem *si)
+{
+	int			idx = schema_index(schema, si->var);
+	int			nv = list_length(schema);
+	bool		isrel = ((BVar *) list_nth(schema, idx))->kind == VK_REL;
+	Jsonb	   *j = ent_resolve(cx, row[idx]);
+	VLabel	   *v = NULL;
+	ELabel	   *e = NULL;
+	int			li;
+	List	   *cols;
+	const char *tbl;
+	const char *label;
+	WArgs		wa;
+	int64		nset = 1;
+
+#define SET_IDENT() (isrel ? REL_IDENT : psprintf("t.%s = $3", quote_identifier(v->key)))
+#define SET_RET() (isrel ? rel_ret(e) : node_ret(v))
+
+	if (j == NULL || ent_deleted(cx, j))
+		return;					/* SET on null is a no-op */
+	if (isrel)
+	{
+		e = rel_label(cx, j, &li, si->pos);
+		cols = ecols(e);
+		tbl = e->tbl;
+		label = e->label;
+	}
+	else
+	{
+		v = node_label(cx, j, &li, si->pos);
+		cols = vcols(v);
+		tbl = v->tbl;
+		label = v->label;
+	}
+	ident_args(cx, j, isrel, &wa, si->pos);
+
+	if (si->kind == SI_PROP || si->kind == SI_REMOVE)
+	{
+		SPIPlanPtr	plan;
+
+		check_prop(cx, si->pos, cols, isrel, label, si->prop);
+		plan = plan_get(cx, si, li, 0);
+		if (plan == NULL)
+		{
+			char	   *val;
+
+			cx->allow_agg = false;
+			val = si->kind == SI_REMOVE ? "NULL" :
+				coerce_col(tbl, si->prop, compj(cx, scope, si->e));
+			plan = plan_put(cx, si, li, 0,
+							psprintf("UPDATE %s AS t SET %s = %s WHERE %s RETURNING %s",
+									 tbl, quote_identifier(si->prop), val, SET_IDENT(), SET_RET()),
+							nv);
+		}
+		wrun(cx, plan, NULL, nv, row, &wa);
+	}
+	else
+	{
+		/* SET n += map / SET n = map: keys known only at run time */
+		SPIPlanPtr	plan = plan_get(cx, si, -1, 1);
+		Jsonb	   *m;
+		bool		from_entity = false;
+		List	   *keys = NIL;
+		StringInfoData sets;
+		ListCell   *lc;
+
+		if (plan == NULL)
+		{
+			cx->allow_agg = false;
+			plan = plan_put(cx, si, -1, 1, psprintf("SELECT %s", compj(cx, scope, si->e)), nv);
+		}
+		wrun(cx, plan, NULL, nv, row, NULL);
+		m = SPI_processed > 0 ? spi_jsonb(0, 1) : NULL;
+		SPI_freetuptable(SPI_tuptable);
+		if (m && (ent_kind(m) == ENT_NODE || ent_kind(m) == ENT_REL))
+		{
+			JsonbValue *pv = jb_get(m, "properties");
+
+			m = JsonbValueToJsonb(pv);
+			from_entity = true;
+		}
+		if (m != NULL && !JB_ROOT_IS_OBJECT(m))
+		{
+			if (JB_ROOT_IS_SCALAR(m))
+			{
+				JsonbValue	sv;
+
+				if (JsonbExtractScalar(&m->root, &sv) && sv.type == jbvNull)
+					m = NULL;
+			}
+			if (m != NULL)
+				cy_error(cx, ERRCODE_DATATYPE_MISMATCH, si->pos, "SET %s %s expects a map",
+						 si->var, si->kind == SI_MERGE ? "+=" : "=");
+		}
+		if (m)
+		{
+			JsonbIterator *it = JsonbIteratorInit(&m->root);
+			JsonbValue	jv;
+			JsonbIteratorToken tok;
+
+			while ((tok = JsonbIteratorNext(&it, &jv, true)) != WJB_DONE)
+			{
+				if (tok == WJB_KEY)
+				{
+					char	   *k = pnstrdup(jv.val.string.val, jv.val.string.len);
+
+					/* copying an entity's properties never copies its identity */
+					if (from_entity &&
+						(isrel ? (strcmp(k, e->src) == 0 || strcmp(k, e->dst) == 0)
+						 : strcmp(k, v->key) == 0))
+						continue;
+					check_prop(cx, si->pos, cols, isrel, label, k);
+					keys = lappend(keys, k);
+				}
+			}
+		}
+		else
+			m = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum("{}")));
+		initStringInfo(&sets);
+		foreach(lc, cols)
+		{
+			ColInfo    *c = lfirst(lc);
+			bool		inmap = false;
+			ListCell   *kc;
+
+			foreach(kc, keys)
+				if (strcmp(lfirst(kc), c->name) == 0)
+					inmap = true;
+			if (!inmap)
+			{
+				/* SET n = map clears every other property */
+				if (si->kind == SI_MERGE || c->noassign)
+					continue;
+				if (isrel ? (strcmp(c->name, e->src) == 0 || strcmp(c->name, e->dst) == 0)
+					: strcmp(c->name, v->key) == 0)
+					continue;
+			}
+			appendStringInfo(&sets, "%s%s = r.%s", sets.len ? ", " : "",
+							 quote_identifier(c->name), quote_identifier(c->name));
+		}
+		nset = list_length(keys);
+		if (sets.len == 0)
+			return;
+		wa.map = m;
+		wrun(cx, NULL,
+			 psprintf("UPDATE %s AS t SET %s FROM pg_catalog.jsonb_populate_record(NULL::%s, $5) r "
+					  "WHERE %s RETURNING %s", tbl, sets.data, tbl, SET_IDENT(), SET_RET()),
+			 nv, row, &wa);
+	}
+	if (SPI_processed > 0)
+	{
+		Jsonb	   *nj = spi_jsonb(0, 1);
+
+		ent_set(cx, j, nj, false);
+		row[idx] = nj;
+		cx->counters.props_set += nset;
+	}
+	SPI_freetuptable(SPI_tuptable);
+#undef SET_IDENT
+#undef SET_RET
+}
+
+static void
+exec_set(CyCtx *cx, Bindings *B, Clause *c)
+{
+	List	   *scope = row_cvars(B->schema);
+	ListCell   *lc,
+			   *ic;
+
+	foreach(ic, c->items)
+		check_set_item(cx, B->schema, scope, lfirst(ic));
+	foreach(lc, B->rows)
+	{
+		CHECK_FOR_INTERRUPTS();
+		foreach(ic, c->items)
+			apply_set(cx, B->schema, scope, lfirst(lc), lfirst(ic));
+	}
+}
+
+/* ---------------- CREATE ---------------- */
+
+typedef struct CElem
+{
+	bool		isrel;
+	NodePat    *n;
+	RelPat	   *r;
+	VLabel	   *vl;
+	ELabel	   *el;
+	int			slot;			/* schema index of a new named entity, or -1 */
+	int			bound;			/* schema index of an already bound node, or -1 */
+	int			left;			/* element indexes of the end nodes (rels) */
+	int			right;
+} CElem;
+
+static void
+exec_create(CyCtx *cx, Bindings *B, Clause *c)
+{
+	List	   *schema = list_copy(B->schema);
+	int			oldn = list_length(B->schema);
+	List	   *elems = NIL;
+	List	   *scope;
+	List	   *newrows = NIL;
+	ListCell   *plc,
+			   *lc;
+	int			ne;
+
+	/* compile */
+	foreach(plc, c->patterns)
+	{
+		PathPat    *p = lfirst(plc);
+		int			nn = list_length(p->nodes);
+		int		   *nidx = palloc(sizeof(int) * nn);
+		int			i;
+
+		for (i = 0; i < nn; i++)
+		{
+			NodePat    *n = list_nth(p->nodes, i);
+			CElem	   *el = palloc0(sizeof(CElem));
+			int			si = schema_index(schema, n->var);
+
+			el->n = n;
+			el->slot = el->bound = -1;
+			if (si >= 0)
+			{
+				if (((BVar *) list_nth(schema, si))->kind != VK_NODE)
+					cy_error(cx, ERRCODE_DATATYPE_MISMATCH, n->pos,
+							 "variable `%s` is already declared as a %s", n->var,
+							 kind_name(((BVar *) list_nth(schema, si))->kind));
+				if (n->labels != NIL || n->pkeys != NIL)
+					cy_error(cx, ERRCODE_DUPLICATE_ALIAS, n->pos,
+							 "cannot create node `%s` with labels or properties: the variable is already declared",
+							 n->var);
+				el->bound = si;
+			}
+			else
+			{
+				if (list_length(n->labels) != 1)
+					cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, n->pos,
+							 "CREATE requires exactly one label per new node (a label is a table)");
+				el->vl = find_vlabel(cx, linitial(n->labels));
+				if (el->vl == NULL)
+					cy_error(cx, ERRCODE_UNDEFINED_OBJECT, n->pos,
+							 "vertex label \"%s\" does not exist in graph \"%s\"",
+							 (char *) linitial(n->labels), cx->graph);
+				check_create_props(cx, n->pos, el->vl, NULL, n->pkeys);
+				if (n->var)
+				{
+					el->slot = list_length(schema);
+					schema = lappend(schema, mkbvar(n->var, VK_NODE));
+				}
+			}
+			nidx[i] = list_length(elems);
+			elems = lappend(elems, el);
+		}
+		for (i = 0; i < nn - 1; i++)
+		{
+			RelPat	   *r = list_nth(p->rels, i);
+			CElem	   *el = palloc0(sizeof(CElem));
+
+			el->isrel = true;
+			el->r = r;
+			el->slot = el->bound = -1;
+			if (r->var && schema_index(schema, r->var) >= 0)
+				cy_error(cx, ERRCODE_DUPLICATE_ALIAS, r->pos,
+						 "variable `%s` is already declared", r->var);
+			if (list_length(r->types) != 1)
+				cy_error(cx, ERRCODE_SYNTAX_ERROR, r->pos,
+						 "CREATE requires exactly one type per relationship");
+			if (r->varlen)
+				cy_error(cx, ERRCODE_SYNTAX_ERROR, r->pos,
+						 "variable-length relationships cannot be created");
+			if (r->dir == DIR_BOTH)
+				cy_error(cx, ERRCODE_SYNTAX_ERROR, r->pos,
+						 "relationships must be directed in CREATE (use -> or <-)");
+			el->el = find_elabel(cx, linitial(r->types));
+			if (el->el == NULL)
+				cy_error(cx, ERRCODE_UNDEFINED_OBJECT, r->pos,
+						 "relationship type \"%s\" does not exist in graph \"%s\"",
+						 (char *) linitial(r->types), cx->graph);
+			check_create_props(cx, r->pos, NULL, el->el, r->pkeys);
+			el->left = r->dir == DIR_OUT ? nidx[i] : nidx[i + 1];
+			el->right = r->dir == DIR_OUT ? nidx[i + 1] : nidx[i];
+			if (r->var)
+			{
+				el->slot = list_length(schema);
+				schema = lappend(schema, mkbvar(r->var, VK_REL));
+			}
+			elems = lappend(elems, el);
+		}
+	}
+	scope = row_cvars(schema);
+	ne = list_length(elems);
+	/* report expression errors even if no row reaches the CREATE */
+	foreach(lc, elems)
+	{
+		CElem	   *el = lfirst(lc);
+
+		if (el->bound < 0)
+			(void) insert_sql(cx, scope, el->vl, el->el,
+							  el->isrel ? el->r->pkeys : el->n->pkeys,
+							  el->isrel ? el->r->pvals : el->n->pvals);
+	}
+
+	/* execute */
+	foreach(lc, B->rows)
+	{
+		Jsonb	  **row = row_widen(lfirst(lc), oldn, list_length(schema));
+		Jsonb	  **ej = palloc0(sizeof(Jsonb *) * ne);
+		ListCell   *elc;
+
+		CHECK_FOR_INTERRUPTS();
+		foreach(elc, elems)
+		{
+			CElem	   *el = lfirst(elc);
+			int			k = foreach_current_index(elc);
+			SPIPlanPtr	plan;
+			WArgs		wa;
+			int			pos = el->isrel ? el->r->pos : el->n->pos;
+
+			memset(&wa, 0, sizeof(wa));
+			if (el->bound >= 0)
+			{
+				ej[k] = ent_resolve(cx, row[el->bound]);
+				continue;
+			}
+			if (el->isrel)
+			{
+				Jsonb	   *a = ej[el->left];
+				Jsonb	   *b = ej[el->right];
+
+				check_endpoints(cx, pos, el->el, &a, &b);
+				if (!jb_int8(a, "id", &wa.a) || !jb_int8(b, "id", &wa.b))
+					cy_error(cx, ERRCODE_DATA_EXCEPTION, pos, "malformed node value");
+				wa.has_a = wa.has_b = true;
+			}
+			plan = plan_get(cx, el, 0, 0);
+			if (plan == NULL)
+				plan = plan_put(cx, el, 0, 0,
+								insert_sql(cx, scope, el->vl, el->el,
+										   el->isrel ? el->r->pkeys : el->n->pkeys,
+										   el->isrel ? el->r->pvals : el->n->pvals),
+								list_length(schema));
+			wrun(cx, plan, NULL, list_length(schema), row, &wa);
+			if (SPI_processed != 1)
+				elog(ERROR, "INSERT did not return the new row");
+			ej[k] = spi_jsonb(0, 1);
+			SPI_freetuptable(SPI_tuptable);
+			if (el->isrel)
+			{
+				cx->counters.rels_created++;
+				cx->counters.props_set += list_length(el->r->pkeys);
+			}
+			else
+			{
+				cx->counters.nodes_created++;
+				cx->counters.props_set += list_length(el->n->pkeys);
+			}
+			if (el->slot >= 0)
+				row[el->slot] = ej[k];
+		}
+		newrows = lappend(newrows, row);
+	}
+	B->schema = schema;
+	B->rows = newrows;
+}
+
+/* ---------------- MERGE ---------------- */
+
+/* typed equality of column col with a Cypher value (null matches null) */
+static char *
+merge_conds(CyCtx *cx, List *scope, const char *tbl, List *pkeys, List *pvals)
+{
+	StringInfoData b;
+	ListCell   *lc,
+			   *lc2;
+
+	initStringInfo(&b);
+	appendStringInfoString(&b, "true");
+	forboth(lc, pkeys, lc2, pvals)
+	{
+		const char *k = lfirst(lc);
+		char	   *x = coerce_col(tbl, k, compj(cx, scope, lfirst(lc2)));
+		const char *qk = quote_identifier(k);
+
+		appendStringInfo(&b, " AND (t.%s = %s OR (t.%s IS NULL AND %s IS NULL))", qk, x, qk, x);
+	}
+	return b.data;
+}
+
+static void
+exec_merge(CyCtx *cx, Bindings *B, Clause *c)
+{
+	PathPat    *p = linitial(c->patterns);
+	List	   *schema = list_copy(B->schema);
+	int			oldn = list_length(B->schema);
+	List	   *scope;
+	List	   *newrows = NIL;
+	ListCell   *lc;
+	int			nv;
+	int			slot = -1;
+	int			ia = -1,
+				ib = -1;
+	NodePat    *n = linitial(p->nodes);
+	RelPat	   *r = NULL;
+	VLabel	   *vl = NULL;
+	ELabel	   *el = NULL;
+	char	   *match_sql;
+	char	   *create_sql;
+
+	if (list_length(p->nodes) == 1)
+	{
+		if (n->var && schema_index(schema, n->var) >= 0)
+			cy_error(cx, ERRCODE_DUPLICATE_ALIAS, n->pos,
+					 "variable `%s` is already declared", n->var);
+		if (list_length(n->labels) != 1)
+			cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, n->pos,
+					 "MERGE requires exactly one label on the node (a label is a table)");
+		vl = find_vlabel(cx, linitial(n->labels));
+		if (vl == NULL)
+			cy_error(cx, ERRCODE_UNDEFINED_OBJECT, n->pos,
+					 "vertex label \"%s\" does not exist in graph \"%s\"",
+					 (char *) linitial(n->labels), cx->graph);
+		{
+			ListCell   *kc;
+
+			foreach(kc, n->pkeys)
+				check_prop(cx, n->pos, vcols(vl), false, vl->label, lfirst(kc));
+		}
+		if (n->var)
+		{
+			slot = list_length(schema);
+			schema = lappend(schema, mkbvar(n->var, VK_NODE));
+		}
+	}
+	else
+	{
+		NodePat    *n2 = lsecond(p->nodes);
+
+		r = linitial(p->rels);
+		if (list_length(p->nodes) != 2 ||
+			(ia = schema_index(schema, n->var)) < 0 ||
+			(ib = schema_index(schema, n2->var)) < 0 ||
+			n->labels != NIL || n->pkeys != NIL || n2->labels != NIL || n2->pkeys != NIL)
+			cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, p->pos,
+					 "MERGE supports a single node pattern or one relationship between two bound nodes, e.g. MATCH (a), (b) MERGE (a)-[:T]->(b)");
+		if (((BVar *) list_nth(schema, ia))->kind != VK_NODE ||
+			((BVar *) list_nth(schema, ib))->kind != VK_NODE)
+			cy_error(cx, ERRCODE_DATATYPE_MISMATCH, p->pos, "MERGE end points must be nodes");
+		if (r->var && schema_index(schema, r->var) >= 0)
+			cy_error(cx, ERRCODE_DUPLICATE_ALIAS, r->pos, "variable `%s` is already declared", r->var);
+		if (list_length(r->types) != 1 || r->varlen)
+			cy_error(cx, ERRCODE_SYNTAX_ERROR, r->pos,
+					 "MERGE requires exactly one type and a single-hop relationship");
+		el = find_elabel(cx, linitial(r->types));
+		if (el == NULL)
+			cy_error(cx, ERRCODE_UNDEFINED_OBJECT, r->pos,
+					 "relationship type \"%s\" does not exist in graph \"%s\"",
+					 (char *) linitial(r->types), cx->graph);
+		check_create_props(cx, r->pos, NULL, el, r->pkeys);
+		if (r->var)
+		{
+			slot = list_length(schema);
+			schema = lappend(schema, mkbvar(r->var, VK_REL));
+		}
+	}
+	nv = list_length(schema);
+	scope = row_cvars(schema);
+	cx->allow_agg = false;
+	if (vl)
+	{
+		match_sql = psprintf("SELECT %s FROM %s t WHERE %s", node_ret(vl), vl->tbl,
+							 merge_conds(cx, scope, vl->tbl, n->pkeys, n->pvals));
+		create_sql = insert_sql(cx, scope, vl, NULL, n->pkeys, n->pvals);
+	}
+	else
+	{
+		bool		both = (r->dir == DIR_BOTH || !el->directed);
+
+		match_sql = psprintf("SELECT %s FROM %s t WHERE ((t.%s = $3 AND t.%s = $4)%s) AND %s",
+							 rel_ret(el), el->tbl, quote_identifier(el->src), quote_identifier(el->dst),
+							 both ? psprintf(" OR (t.%s = $4 AND t.%s = $3)", quote_identifier(el->src),
+											 quote_identifier(el->dst)) : "",
+							 merge_conds(cx, scope, el->tbl, r->pkeys, r->pvals));
+		create_sql = insert_sql(cx, scope, NULL, el, r->pkeys, r->pvals);
+	}
+	foreach(lc, c->on_create)
+		check_set_item(cx, schema, scope, lfirst(lc));
+	foreach(lc, c->on_match)
+		check_set_item(cx, schema, scope, lfirst(lc));
+
+	foreach(lc, B->rows)
+	{
+		Jsonb	  **row = row_widen(lfirst(lc), oldn, nv);
+		WArgs		wa;
+		SPIPlanPtr	plan;
+		List	   *found;
+		Jsonb	   *a = NULL,
+				   *b = NULL;
+
+		CHECK_FOR_INTERRUPTS();
+		memset(&wa, 0, sizeof(wa));
+		if (el)
+		{
+			a = ent_resolve(cx, row[ia]);
+			b = ent_resolve(cx, row[ib]);
+			if (r->dir == DIR_IN)
+			{
+				Jsonb	   *t = a;
+
+				a = b;
+				b = t;
+			}
+			check_endpoints(cx, r->pos, el, &a, &b);
+			if (!jb_int8(a, "id", &wa.a) || !jb_int8(b, "id", &wa.b))
+				cy_error(cx, ERRCODE_DATA_EXCEPTION, r->pos, "malformed node value");
+			wa.has_a = wa.has_b = true;
+		}
+		plan = plan_get(cx, c, 0, 0);
+		if (plan == NULL)
+			plan = plan_put(cx, c, 0, 0, match_sql, nv);
+		wrun(cx, plan, NULL, nv, row, &wa);
+		found = spi_jsonb_list();
+		if (found != NIL)
+		{
+			ListCell   *flc;
+
+			foreach(flc, found)
+			{
+				Jsonb	  **r2 = row_widen(row, nv, nv);
+				ListCell   *slc;
+
+				if (slot >= 0)
+					r2[slot] = lfirst(flc);
+				foreach(slc, c->on_match)
+					apply_set(cx, schema, scope, r2, lfirst(slc));
+				newrows = lappend(newrows, r2);
+			}
+		}
+		else
+		{
+			Jsonb	   *nj;
+			ListCell   *slc;
+
+			if (vl)
+				check_create_props(cx, n->pos, vl, NULL, n->pkeys);
+			plan = plan_get(cx, c, 0, 1);
+			if (plan == NULL)
+				plan = plan_put(cx, c, 0, 1, create_sql, nv);
+			wrun(cx, plan, NULL, nv, row, &wa);
+			if (SPI_processed != 1)
+				elog(ERROR, "INSERT did not return the new row");
+			nj = spi_jsonb(0, 1);
+			SPI_freetuptable(SPI_tuptable);
+			if (vl)
+			{
+				cx->counters.nodes_created++;
+				cx->counters.props_set += list_length(n->pkeys);
+			}
+			else
+			{
+				cx->counters.rels_created++;
+				cx->counters.props_set += list_length(r->pkeys);
+			}
+			if (slot >= 0)
+				row[slot] = nj;
+			foreach(slc, c->on_create)
+				apply_set(cx, schema, scope, row, lfirst(slc));
+			newrows = lappend(newrows, row);
+		}
+	}
+	B->schema = schema;
+	B->rows = newrows;
+}
+
+/* ---------------- DELETE ---------------- */
+
+static void
+collect_targets(CyCtx *cx, Jsonb *j, List **nodes, List **rels, int pos)
+{
+	int			kind;
+
+	if (j == NULL)
+		return;
+	kind = ent_kind(j);
+	if (kind == ENT_NODE)
+		*nodes = lappend(*nodes, j);
+	else if (kind == ENT_REL)
+		*rels = lappend(*rels, j);
+	else if (kind == ENT_PATH)
+	{
+		collect_targets(cx, JsonbValueToJsonb(jb_get(j, "relationships")), nodes, rels, pos);
+		collect_targets(cx, JsonbValueToJsonb(jb_get(j, "nodes")), nodes, rels, pos);
+	}
+	else if (JB_ROOT_IS_ARRAY(j) && !JB_ROOT_IS_SCALAR(j))
+	{
+		JsonbIterator *it = JsonbIteratorInit(&j->root);
+		JsonbValue	v;
+		JsonbIteratorToken tok;
+
+		while ((tok = JsonbIteratorNext(&it, &v, true)) != WJB_DONE)
+		{
+			if (tok != WJB_ELEM || v.type == jbvNull)
+				continue;
+			if (v.type != jbvBinary)
+				cy_error(cx, ERRCODE_DATATYPE_MISMATCH, pos,
+						 "DELETE expects nodes, relationships or paths");
+			collect_targets(cx, JsonbValueToJsonb(&v), nodes, rels, pos);
+		}
+	}
+	else
+	{
+		JsonbValue	sv;
+
+		if (JB_ROOT_IS_SCALAR(j) && JsonbExtractScalar(&j->root, &sv) && sv.type == jbvNull)
+			return;
+		cy_error(cx, ERRCODE_DATATYPE_MISMATCH, pos,
+				 "DELETE expects nodes, relationships or paths");
+	}
+}
+
+static bool
+elabel_touches(ELabel *e, VLabel *v)
+{
+	return strcmp(e->src_label, v->label) == 0 || strcmp(e->dst_label, v->label) == 0;
+}
+
+/* WHERE condition: edges of e incident to the vertex key $3 of label v */
+static char *
+incident_cond(ELabel *e, VLabel *v)
+{
+	bool		s = strcmp(e->src_label, v->label) == 0;
+	bool		d = strcmp(e->dst_label, v->label) == 0;
+
+	if (s && d)
+		return psprintf("(t.%s = $3 OR t.%s = $3)", quote_identifier(e->src), quote_identifier(e->dst));
+	return psprintf("t.%s = $3", quote_identifier(s ? e->src : e->dst));
+}
+
+static void
+exec_delete(CyCtx *cx, Bindings *B, Clause *c)
+{
+	List	   *scope = row_cvars(B->schema);
+	int			nv = list_length(B->schema);
+	List	   *nodes = NIL;
+	List	   *rels = NIL;
+	ListCell   *lc,
+			   *elc;
+
+	cx->allow_agg = false;
+	foreach(elc, c->exprs)
+		(void) compj(cx, scope, lfirst(elc));
+
+	/* evaluate all targets first */
+	foreach(lc, B->rows)
+	{
+		Jsonb	  **row = lfirst(lc);
+
+		CHECK_FOR_INTERRUPTS();
+		foreach(elc, c->exprs)
+		{
+			CyExpr	   *e = lfirst(elc);
+			int			idx = e->kind == EK_VAR ? schema_index(B->schema, e->str) : -1;
+			Jsonb	   *j;
+
+			if (idx >= 0)
+				j = ent_resolve(cx, row[idx]);
+			else
+			{
+				SPIPlanPtr	plan = plan_get(cx, e, 0, 0);
+
+				if (plan == NULL)
+					plan = plan_put(cx, e, 0, 0, psprintf("SELECT %s", compj(cx, scope, e)), nv);
+				wrun(cx, plan, NULL, nv, row, NULL);
+				j = SPI_processed > 0 ? spi_jsonb(0, 1) : NULL;
+				SPI_freetuptable(SPI_tuptable);
+			}
+			collect_targets(cx, j, &nodes, &rels, e->pos);
+		}
+	}
+
+	/* relationships before nodes, so that DELETE r, n works */
+	foreach(lc, rels)
+	{
+		Jsonb	   *j = ent_resolve(cx, lfirst(lc));
+		int			li;
+		ELabel	   *e;
+		WArgs		wa;
+		SPIPlanPtr	plan;
+
+		if (ent_deleted(cx, j))
+			continue;
+		e = rel_label(cx, j, &li, c->pos);
+		ident_args(cx, j, true, &wa, c->pos);
+		plan = plan_get(cx, e, 0, 10);
+		if (plan == NULL)
+			plan = plan_put(cx, e, 0, 10,
+							psprintf("DELETE FROM %s AS t WHERE " REL_IDENT, e->tbl), 0);
+		wrun(cx, plan, NULL, 0, NULL, &wa);
+		cx->counters.rels_deleted += SPI_processed;
+		if (SPI_processed > 0)
+			ent_set(cx, j, NULL, true);
+	}
+	foreach(lc, nodes)
+	{
+		Jsonb	   *j = ent_resolve(cx, lfirst(lc));
+		int			li;
+		VLabel	   *v;
+		WArgs		wa;
+		SPIPlanPtr	plan;
+
+		if (ent_deleted(cx, j))
+			continue;
+		v = node_label(cx, j, &li, c->pos);
+		ident_args(cx, j, false, &wa, c->pos);
+		if (c->detach)
+		{
+			foreach(elc, cx->elabels)
+			{
+				ELabel	   *e = lfirst(elc);
+				List	   *gone;
+				ListCell   *glc;
+
+				if (!elabel_touches(e, v))
+					continue;
+				plan = plan_get(cx, e, li, 11);
+				if (plan == NULL)
+					plan = plan_put(cx, e, li, 11,
+									psprintf("DELETE FROM %s AS t WHERE %s RETURNING %s",
+											 e->tbl, incident_cond(e, v), rel_ret(e)), 0);
+				wrun(cx, plan, NULL, 0, NULL, &wa);
+				cx->counters.rels_deleted += SPI_processed;
+				gone = spi_jsonb_list();
+				foreach(glc, gone)
+					ent_set(cx, lfirst(glc), NULL, true);
+			}
+		}
+		else
+		{
+			plan = plan_get(cx, v, 0, 12);
+			if (plan == NULL)
+			{
+				StringInfoData q;
+
+				initStringInfo(&q);
+				foreach(elc, cx->elabels)
+				{
+					ELabel	   *e = lfirst(elc);
+
+					/* ON DELETE CASCADE labels: the edges go with the node */
+					if (!elabel_touches(e, v) || e->cascade)
+						continue;
+					appendStringInfo(&q, "%sEXISTS (SELECT 1 FROM %s AS t WHERE %s)",
+									 q.len ? " OR " : "SELECT ", e->tbl, incident_cond(e, v));
+				}
+				if (q.len == 0)
+					appendStringInfoString(&q, "SELECT false");
+				plan = plan_put(cx, v, 0, 12, q.data, 0);
+			}
+			wrun(cx, plan, NULL, 0, NULL, &wa);
+			if (SPI_processed > 0)
+			{
+				bool		isnull;
+				bool		has = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+															 SPI_tuptable->tupdesc, 1, &isnull));
+
+				if (!isnull && has)
+					ereport(ERROR,
+							(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+							 errmsg("Cypher error at position %d: cannot delete node %lld with label \"%s\" because it still has relationships",
+									char_pos(cx, c->pos), (long long) wa.a, v->label),
+							 errhint("Use DETACH DELETE to delete the node together with its relationships.")));
+			}
+			SPI_freetuptable(SPI_tuptable);
+		}
+		plan = plan_get(cx, v, 0, 13);
+		if (plan == NULL)
+			plan = plan_put(cx, v, 0, 13,
+							psprintf("DELETE FROM %s AS t WHERE t.%s = $3", v->tbl,
+									 quote_identifier(v->key)), 0);
+		wrun(cx, plan, NULL, 0, NULL, &wa);
+		cx->counters.nodes_deleted += SPI_processed;
+		if (SPI_processed > 0)
+			ent_set(cx, j, NULL, true);
+	}
+}
+
+/* ---------------- read segments ---------------- */
+
+static void
+stream_query(const char *sql, int nargs, Oid *types, Datum *values, char *nulls,
+			 bool read_only, Tuplestorestate *tupstore, TupleDesc tupdesc)
+{
+	Portal		portal;
+
+	portal = SPI_cursor_open_with_args(NULL, sql, nargs, types, values, nulls, read_only, 0);
+	for (;;)
+	{
+		uint64		i;
+
+		SPI_cursor_fetch(portal, true, 1000);
+		if (SPI_processed == 0)
+			break;
+		for (i = 0; i < SPI_processed; i++)
+		{
+			bool		isnull;
+			Datum		d = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull);
+
+			tuplestore_putvalues(tupstore, tupdesc, &d, &isnull);
+		}
+		SPI_freetuptable(SPI_tuptable);
+		CHECK_FOR_INTERRUPTS();
+	}
+	SPI_cursor_close(portal);
+}
+
+/*
+ * Run a run of read clauses over the current bindings: either the final
+ * RETURN (rows go to the tuplestore, returns true) or a new binding table.
+ */
+static bool
+exec_read(CyCtx *cx, Bindings *B, List *clauses, Tuplestorestate *ts, TupleDesc td)
+{
+	int			nv = list_length(B->schema);
+	int			nrows = list_length(B->rows);
+	bool		unnest = !(nv == 0 && nrows == 1);
+	int			nargs = unnest ? 3 + nv : 2;
+	Oid		   *types = palloc(sizeof(Oid) * nargs);
+	Datum	   *vals = palloc0(sizeof(Datum) * nargs);
+	char	   *nulls = palloc(nargs);
+	Stage		st;
+	char	   *sql;
+	StringInfoData q;
+	List	   *schema = NIL;
+	List	   *rows = NIL;
+	ListCell   *lc;
+	uint64		i;
+	int			ret;
+
+	memset(&st, 0, sizeof(st));
+	memset(nulls, ' ', nargs);
+	types[0] = JSONBOID;
+	types[1] = TIMESTAMPTZOID;
+	vals[0] = JsonbPGetDatum(cx->params);
+	nulls[1] = 'n';
+	if (unnest)
+	{
+		char	   *al = next_alias(cx, "b");
+		Datum	   *ords = palloc(sizeof(Datum) * Max(nrows, 1));
+		int			k;
+
+		initStringInfo(&q);
+		appendStringInfoString(&q, "ROWS FROM (pg_catalog.unnest($3::pg_catalog.int8[])");
+		for (k = 0; k < nv; k++)
+			appendStringInfo(&q, ", pg_catalog.unnest($%d::pg_catalog.jsonb[])", 4 + k);
+		appendStringInfo(&q, ") AS %s(ord", al);
+		for (k = 0; k < nv; k++)
+			appendStringInfo(&q, ", v%d", k);
+		appendStringInfoChar(&q, ')');
+		st.from = list_make1(q.data);
+		foreach(lc, B->schema)
+			st.vars = lappend(st.vars, bvar_cvar(lfirst(lc),
+												 psprintf("%s.v%d", al, foreach_current_index(lc))));
+
+		types[2] = INT8ARRAYOID;
+		for (k = 0; k < nrows; k++)
+			ords[k] = Int64GetDatum(k + 1);
+		vals[2] = nrows > 0 ? PointerGetDatum(construct_array_builtin(ords, nrows, INT8OID))
+			: PointerGetDatum(construct_empty_array(INT8OID));
+		for (k = 0; k < nv; k++)
+		{
+			Datum	   *el = palloc0(sizeof(Datum) * Max(nrows, 1));
+			bool	   *en = palloc0(sizeof(bool) * Max(nrows, 1));
+			int			dims[1];
+			int			lbs[1];
+
+			foreach(lc, B->rows)
+			{
+				Jsonb	   *j = ent_resolve(cx, ((Jsonb **) lfirst(lc))[k]);
+				int			ri = foreach_current_index(lc);
+
+				if (j)
+					el[ri] = JsonbPGetDatum(j);
+				else
+					en[ri] = true;
+			}
+			types[3 + k] = JSONBARRAYOID;
+			dims[0] = nrows;
+			lbs[0] = 1;
+			vals[3 + k] = nrows > 0 ?
+				PointerGetDatum(construct_md_array(el, en, 1, dims, lbs, JSONBOID, -1, false, TYPALIGN_INT)) :
+				PointerGetDatum(construct_empty_array(JSONBOID));
+		}
+	}
+
+	sql = translate_clauses(cx, &st, clauses);
+	if (sql)
+	{
+		stream_query(sql, nargs, types, vals, nulls, false, ts, td);
+		return true;
+	}
+
+	/* export the variables in scope as the new binding table */
+	initStringInfo(&q);
+	appendStringInfoString(&q, "SELECT ");
+	foreach(lc, st.vars)
+	{
+		CVar	   *v = lfirst(lc);
+		BVar	   *bv;
+
+		if (v->name == NULL || schema_index(schema, v->name) >= 0)
+			continue;
+		bv = mkbvar(v->name, v->kind);
+		bv->ispath = v->ispath;
+		appendStringInfo(&q, "%s%s", schema ? ", " : "",
+						 v->kind == VK_NODE ? node_json(v) : v->kind == VK_REL ? rel_json(v) : v->expr);
+		schema = lappend(schema, bv);
+	}
+	if (schema == NIL)
+		appendStringInfoString(&q, "1");
+	append_from_where(&q, &st);
+	ret = SPI_execute_with_args(q.data, nargs, types, vals, nulls, false, 0);
+	if (ret != SPI_OK_SELECT)
+		elog(ERROR, "SPI_execute_with_args failed: %s", SPI_result_code_string(ret));
+	for (i = 0; i < SPI_processed; i++)
+	{
+		Jsonb	  **row = palloc0(sizeof(Jsonb *) * Max(list_length(schema), 1));
+		int			k;
+
+		for (k = 0; k < list_length(schema); k++)
+			row[k] = spi_jsonb(i, k + 1);
+		rows = lappend(rows, row);
+	}
+	SPI_freetuptable(SPI_tuptable);
+	B->schema = schema;
+	B->rows = rows;
+	return false;
+}
+
+static bool
+is_read_clause(Clause *c)
+{
+	return !is_write_clause(c);
+}
+
+/* Execute a single query containing write clauses. */
+static void
+run_exec(CyCtx *cx, List *clauses, Tuplestorestate *ts, TupleDesc td)
+{
+	Bindings	B;
+	HASHCTL		ctl;
+	int			n = list_length(clauses);
+	int			i = 0;
+	bool		returned = false;
+
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(EntKey);
+	ctl.entrysize = sizeof(EntEntry);
+	ctl.hcxt = CurrentMemoryContext;
+	cx->entmap = hash_create("pg_graph Cypher entities", 256, &ctl,
+							 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	B.schema = NIL;
+	B.rows = list_make1(palloc0(sizeof(Jsonb *)));
+	while (i < n)
+	{
+		Clause	   *c = list_nth(clauses, i);
+
+		if (is_read_clause(c))
+		{
+			int			j = i;
+
+			while (j < n && is_read_clause(list_nth(clauses, j)))
+				j++;
+			returned = exec_read(cx, &B, list_truncate(list_copy_tail(clauses, i), j - i), ts, td);
+			i = j;
+			continue;
+		}
+		switch (c->kind)
+		{
+			case CK_CREATE:
+				exec_create(cx, &B, c);
+				break;
+			case CK_MERGE:
+				exec_merge(cx, &B, c);
+				break;
+			case CK_SET:
+			case CK_REMOVE:
+				exec_set(cx, &B, c);
+				break;
+			case CK_DELETE:
+				exec_delete(cx, &B, c);
+				break;
+			default:
+				elog(ERROR, "unexpected Cypher clause kind %d", (int) c->kind);
+		}
+		i++;
+	}
+	if (!returned)
+	{
+		char	   *s = psprintf("{\"nodes_created\": " INT64_FORMAT ", \"nodes_deleted\": " INT64_FORMAT
+								 ", \"relationships_created\": " INT64_FORMAT
+								 ", \"relationships_deleted\": " INT64_FORMAT
+								 ", \"properties_set\": " INT64_FORMAT "}",
+								 cx->counters.nodes_created, cx->counters.nodes_deleted,
+								 cx->counters.rels_created, cx->counters.rels_deleted,
+								 cx->counters.props_set);
+		Datum		d = DirectFunctionCall1(jsonb_in, CStringGetDatum(s));
+		bool		isnull = false;
+
+		tuplestore_putvalues(ts, td, &d, &isnull);
+	}
+}
+
+/* ----------------------------------------------------------------
+ * shortestPath() / allShortestPaths() helper
+ * ----------------------------------------------------------------
+ */
+typedef struct BfsKey
+{
+	int64		id;
+	int32		lbl;
+	int32		pad;
+} BfsKey;
+
+typedef struct BfsNode
+{
+	BfsKey		key;
+	int			depth;
+	bool		visible;
+	Jsonb	   *json;
+	List	   *parents;		/* BfsParent* */
+} BfsNode;
+
+typedef struct BfsParent
+{
+	BfsNode    *from;
+	Jsonb	   *rel;
+} BfsParent;
+
+static void
+bfs_emit(Jsonb **nodes, Jsonb **rels, int len, Tuplestorestate *ts, TupleDesc td)
+{
+	StringInfoData b;
+	Datum		d;
+	bool		isnull = false;
+	int			i;
+
+	initStringInfo(&b);
+	appendStringInfoString(&b, "{\"nodes\": [");
+	for (i = 0; i <= len; i++)
+	{
+		if (i > 0)
+			appendStringInfoString(&b, ", ");
+		(void) JsonbToCString(&b, &nodes[i]->root, VARSIZE(nodes[i]));
+	}
+	appendStringInfoString(&b, "], \"relationships\": [");
+	for (i = 0; i < len; i++)
+	{
+		if (i > 0)
+			appendStringInfoString(&b, ", ");
+		(void) JsonbToCString(&b, &rels[i]->root, VARSIZE(rels[i]));
+	}
+	appendStringInfoString(&b, "]}");
+	d = DirectFunctionCall1(jsonb_in, CStringGetDatum(b.data));
+	tuplestore_putvalues(ts, td, &d, &isnull);
+}
+
+/* enumerate shortest paths back from node x (position pos in the path) */
+static void
+bfs_paths(BfsNode *x, int pos, Jsonb **nodes, Jsonb **rels, int len, bool all,
+		  Tuplestorestate *ts, TupleDesc td)
+{
+	ListCell   *lc;
+
+	CHECK_FOR_INTERRUPTS();
+	nodes[pos] = x->json;
+	if (pos == 0)
+	{
+		bfs_emit(nodes, rels, len, ts, td);
+		return;
+	}
+	foreach(lc, x->parents)
+	{
+		BfsParent  *p = lfirst(lc);
+
+		if (p->from->depth != pos - 1 || !p->from->visible)
+			continue;
+		rels[pos - 1] = p->rel;
+		bfs_paths(p->from, pos - 1, nodes, rels, len, all, ts, td);
+		if (!all)
+			return;
+	}
+}
+
+/* visibility (privileges / RLS) and JSON of newly reached vertices */
+static void
+bfs_fetch_nodes(CyCtx *cx, HTAB *h, List *pending)
+{
+	ListCell   *vlc;
+
+	foreach(vlc, cx->vlabels)
+	{
+		int			li = foreach_current_index(vlc);
+		Datum	   *ids = palloc(sizeof(Datum) * Max(list_length(pending), 1));
+		int			n = 0;
+		ListCell   *lc;
+		Oid			types[1] = {INT8ARRAYOID};
+		Datum		vals[1];
+		uint64		i;
+		int			ret;
+
+		foreach(lc, pending)
+		{
+			BfsNode    *bn = lfirst(lc);
+
+			if (bn->key.lbl == li)
+				ids[n++] = Int64GetDatum(bn->key.id);
+		}
+		if (n == 0)
+			continue;
+		vals[0] = PointerGetDatum(construct_array_builtin(ids, n, INT8OID));
+		ret = SPI_execute_with_args(psprintf("SELECT v.id, pg_catalog.jsonb_build_object('id', v.id, 'label', v.label, "
+											 "'properties', v.props) FROM %s v WHERE v.id = ANY ($1)",
+											 vertex_rel(cx, list_make1(makeString(((VLabel *) lfirst(vlc))->label)))),
+									1, types, vals, NULL, true, 0);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "SPI_execute_with_args failed: %s", SPI_result_code_string(ret));
+		for (i = 0; i < SPI_processed; i++)
+		{
+			bool		isnull;
+			BfsKey		k;
+			BfsNode    *bn;
+
+			memset(&k, 0, sizeof(k));
+			k.lbl = li;
+			k.id = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
+			bn = hash_search(h, &k, HASH_FIND, NULL);
+			if (bn)
+			{
+				bn->visible = true;
+				bn->json = spi_jsonb(i, 2);
+			}
+		}
+		SPI_freetuptable(SPI_tuptable);
+	}
+}
+
+static void
+cypher_shortest(CyCtx *cx, int64 src, int srcl, int64 dst, int dstl, List *types,
+				int dir, int minh, int maxh, bool all, Datum as_of, bool as_of_null,
+				Tuplestorestate *ts, TupleDesc td)
+{
+	HASHCTL		ctl;
+	HTAB	   *h;
+	BfsKey		k;
+	BfsNode    *s;
+	BfsNode    *target = NULL;
+	List	   *frontier;
+	const char *cur = dir == DIR_IN ? "d" : "s";
+	const char *nxt = dir == DIR_IN ? "s" : "d";
+	char	   *esql;
+	int			d;
+
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(BfsKey);
+	ctl.entrysize = sizeof(BfsNode);
+	ctl.hcxt = CurrentMemoryContext;
+	h = hash_create("pg_graph shortest path", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	memset(&k, 0, sizeof(k));
+	k.id = src;
+	k.lbl = srcl;
+	s = hash_search(h, &k, HASH_ENTER, NULL);
+	s->depth = 0;
+	s->visible = false;
+	s->json = NULL;
+	s->parents = NIL;
+	bfs_fetch_nodes(cx, h, list_make1(s));
+	if (!s->visible)
+		return;
+	if (src == dst && srcl == dstl)
+	{
+		if (minh == 0)
+		{
+			Jsonb	   *nodes[1];
+
+			nodes[0] = s->json;
+			bfs_emit(nodes, NULL, 0, ts, td);
+		}
+		return;					/* a node is not its own shortest path of length >= 1 */
+	}
+
+	esql = psprintf("SELECT e.%s, e.%sl, e.%s, e.%sl, pg_catalog.jsonb_build_object('id', e.eid, 'type', e.type, "
+					"'start', e.sid, 'end', e.did, 'properties', e.props) "
+					"FROM %s e WHERE e.%s = ANY ($3) ORDER BY 1, 3, e.eid",
+					cur, cur, nxt, nxt, edge_rel_ext(cx, types, dir == DIR_BOTH, true), cur);
+	frontier = list_make1(s);
+	for (d = 0; d < maxh && frontier != NIL && target == NULL; d++)
+	{
+		Datum	   *ids = palloc(sizeof(Datum) * list_length(frontier));
+		Oid			argt[3] = {JSONBOID, TIMESTAMPTZOID, INT8ARRAYOID};
+		Datum		vals[3];
+		char		nulls[3] = {'n', ' ', ' '};
+		List	   *pending = NIL;
+		ListCell   *lc;
+		uint64		i;
+		int			ret;
+
+		foreach(lc, frontier)
+			ids[foreach_current_index(lc)] = Int64GetDatum(((BfsNode *) lfirst(lc))->key.id);
+		vals[0] = (Datum) 0;
+		vals[1] = as_of;
+		if (as_of_null)
+			nulls[1] = 'n';
+		vals[2] = PointerGetDatum(construct_array_builtin(ids, list_length(frontier), INT8OID));
+		ret = SPI_execute_with_args(esql, 3, argt, vals, nulls, true, 0);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "SPI_execute_with_args failed: %s", SPI_result_code_string(ret));
+		for (i = 0; i < SPI_processed; i++)
+		{
+			HeapTuple	tup = SPI_tuptable->vals[i];
+			TupleDesc	desc = SPI_tuptable->tupdesc;
+			bool		isnull;
+			BfsKey		ck,
+						nk;
+			BfsNode    *cn,
+					   *nn;
+			bool		found;
+			BfsParent  *bp;
+
+			memset(&ck, 0, sizeof(ck));
+			memset(&nk, 0, sizeof(nk));
+			ck.id = DatumGetInt64(SPI_getbinval(tup, desc, 1, &isnull));
+			ck.lbl = vlabel_index(cx, SPI_getvalue(tup, desc, 2));
+			nk.id = DatumGetInt64(SPI_getbinval(tup, desc, 3, &isnull));
+			nk.lbl = vlabel_index(cx, SPI_getvalue(tup, desc, 4));
+			cn = hash_search(h, &ck, HASH_FIND, NULL);
+			if (cn == NULL || cn->depth != d || !cn->visible || nk.lbl < 0)
+				continue;
+			nn = hash_search(h, &nk, HASH_ENTER, &found);
+			if (!found)
+			{
+				nn->depth = d + 1;
+				nn->visible = false;
+				nn->json = NULL;
+				nn->parents = NIL;
+				pending = lappend(pending, nn);
+			}
+			else if (nn->depth != d + 1 || (!all && nn->parents != NIL))
+				continue;
+			bp = palloc(sizeof(BfsParent));
+			bp->from = cn;
+			bp->rel = spi_jsonb(i, 5);
+			nn->parents = lappend(nn->parents, bp);
+		}
+		SPI_freetuptable(SPI_tuptable);
+		bfs_fetch_nodes(cx, h, pending);
+		frontier = NIL;
+		foreach(lc, pending)
+		{
+			BfsNode    *bn = lfirst(lc);
+
+			if (!bn->visible)
+				continue;
+			frontier = lappend(frontier, bn);
+			if (bn->key.id == dst && bn->key.lbl == dstl && d + 1 >= minh)
+				target = bn;
+		}
+		CHECK_FOR_INTERRUPTS();
+	}
+	if (target)
+	{
+		Jsonb	  **nodes = palloc(sizeof(Jsonb *) * (target->depth + 1));
+		Jsonb	  **rels = palloc(sizeof(Jsonb *) * Max(target->depth, 1));
+
+		bfs_paths(target, target->depth, nodes, rels, target->depth, all, ts, td);
+	}
 }
 
 /* ----------------------------------------------------------------
@@ -3046,7 +5549,6 @@ graph_cypher(PG_FUNCTION_ARGS)
 	Oid			argtypes[2] = {JSONBOID, TIMESTAMPTZOID};
 	Datum		values[2];
 	char		nulls[2] = {' ', ' '};
-	Portal		portal;
 
 	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) ||
 		(rsinfo->allowedModes & SFRM_Materialize) == 0)
@@ -3075,29 +5577,164 @@ graph_cypher(PG_FUNCTION_ARGS)
 		nulls[1] = 'n';
 	}
 
-	portal = SPI_cursor_open_with_args(NULL, sql, 2, argtypes, values, nulls, true, 0);
-	for (;;)
-	{
-		uint64		i;
-
-		SPI_cursor_fetch(portal, true, 1000);
-		if (SPI_processed == 0)
-			break;
-		for (i = 0; i < SPI_processed; i++)
-		{
-			bool		isnull;
-			Datum		d = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull);
-
-			tuplestore_putvalues(tupstore, tupdesc, &d, &isnull);
-		}
-		SPI_freetuptable(SPI_tuptable);
-		CHECK_FOR_INTERRUPTS();
-	}
-	SPI_cursor_close(portal);
+	stream_query(sql, 2, argtypes, values, nulls, true, tupstore, tupdesc);
 	SPI_finish();
 
 	rsinfo->returnMode = SFRM_Materialize;
 	rsinfo->setResult = tupstore;
 	rsinfo->setDesc = tupdesc;
+	return (Datum) 0;
+}
+
+/*
+ * graph_cypher_exec(graph, query, params): like graph_cypher(), but also
+ * runs write clauses (CREATE, MERGE, SET, REMOVE, DELETE).  A query
+ * without RETURN yields one row of update counters.
+ */
+Datum
+graph_cypher_exec(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	CyCtx		cx;
+	TupleDesc	tupdesc;
+	Tuplestorestate *tupstore;
+	MemoryContext oldcxt;
+	List	   *clauses;
+
+	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) ||
+		(rsinfo->allowedModes & SFRM_Materialize) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("graph_cypher_exec must be called in a context that accepts a set")));
+
+	init_ctx(&cx, fcinfo);
+	cx.mode = CY_EXEC;
+
+	oldcxt = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+	tupdesc = CreateTemplateTupleDesc(1);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "graph_cypher_exec", JSONBOID, -1, 0);
+	tupstore = tuplestore_begin_heap(true, false, work_mem);
+	MemoryContextSwitchTo(oldcxt);
+
+	SPI_connect();
+	load_catalog(&cx);
+	lex(&cx);
+	clauses = parse_single_query(&cx);
+	if (has_write_clause(clauses))
+	{
+		Tok		   *t = peek(&cx);
+
+		if (tok_is_kw(t, "UNION"))
+			cy_error(&cx, ERRCODE_FEATURE_NOT_SUPPORTED, t->pos,
+					 "write clauses cannot be used in a query with UNION");
+		accept_op(&cx, ";");
+		if (peek(&cx)->type != TK_EOF)
+			syntax_error(&cx, "end of query");
+		PreventCommandIfReadOnly("graph_cypher_exec() with write clauses");
+		run_exec(&cx, clauses, tupstore, tupdesc);
+	}
+	else
+	{
+		/* read-only query: same translation as graph_cypher() */
+		Oid			argtypes[2] = {JSONBOID, TIMESTAMPTZOID};
+		Datum		values[2];
+		char		nulls[2] = {' ', 'n'};
+		char	   *sql;
+
+		cx.mode = CY_EXEC_UNION;
+		sql = translate_query(&cx);
+		values[0] = JsonbPGetDatum(cx.params);
+		values[1] = (Datum) 0;
+		stream_query(sql, 2, argtypes, values, nulls, false, tupstore, tupdesc);
+	}
+	SPI_finish();
+
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = tupstore;
+	rsinfo->setDesc = tupdesc;
+	return (Datum) 0;
+}
+
+/*
+ * _graph_cypher_shortest(graph, src, src_label, dst, dst_label, types,
+ *                        direction, min_hops, max_hops, all_paths, as_of)
+ * Internal helper behind shortestPath() / allShortestPaths().
+ */
+Datum
+graph_cypher_shortest(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	CyCtx		cx;
+	List	   *types = NIL;
+	int			i;
+	int			srcl,
+				dstl,
+				dir,
+				minh,
+				maxh;
+
+	TupleDesc	tupdesc;
+	Tuplestorestate *tupstore;
+	MemoryContext oldcxt;
+
+	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) ||
+		(rsinfo->allowedModes & SFRM_Materialize) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("_graph_cypher_shortest must be called in a context that accepts a set")));
+	oldcxt = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+	tupdesc = CreateTemplateTupleDesc(1);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "path", JSONBOID, -1, 0);
+	tupstore = tuplestore_begin_heap(true, false, work_mem);
+	MemoryContextSwitchTo(oldcxt);
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = tupstore;
+	rsinfo->setDesc = tupdesc;
+
+	for (i = 0; i <= 9; i++)
+		if (i != 5 && PG_ARGISNULL(i))
+			return (Datum) 0;	/* no path */
+	memset(&cx, 0, sizeof(cx));
+	cx.graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	cx.query = "";
+	dir = PG_GETARG_INT32(6);
+	minh = PG_GETARG_INT32(7);
+	maxh = PG_GETARG_INT32(8);
+	if (dir < DIR_OUT || dir > DIR_BOTH || minh < 0 || minh > 1 || maxh < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid shortest path arguments")));
+
+	SPI_connect();
+	load_catalog(&cx);
+	if (!PG_ARGISNULL(5))
+	{
+		Datum	   *elems;
+		bool	   *enulls;
+		int			n;
+
+		deconstruct_array_builtin(PG_GETARG_ARRAYTYPE_P(5), TEXTOID, &elems, &enulls, &n);
+		for (i = 0; i < n; i++)
+		{
+			char	   *t;
+
+			if (enulls[i])
+				continue;
+			t = TextDatumGetCString(elems[i]);
+			if (find_elabel(&cx, t) == NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_OBJECT),
+						 errmsg("relationship type \"%s\" does not exist in graph \"%s\"", t, cx.graph)));
+			types = lappend(types, makeString(t));
+		}
+	}
+	srcl = vlabel_index(&cx, text_to_cstring(PG_GETARG_TEXT_PP(2)));
+	dstl = vlabel_index(&cx, text_to_cstring(PG_GETARG_TEXT_PP(4)));
+	if (srcl >= 0 && dstl >= 0)
+		cypher_shortest(&cx, PG_GETARG_INT64(1), srcl, PG_GETARG_INT64(3), dstl, types,
+						dir, minh, maxh, PG_GETARG_BOOL(9),
+						PG_ARGISNULL(10) ? (Datum) 0 : PG_GETARG_DATUM(10), PG_ARGISNULL(10),
+						rsinfo->setResult, rsinfo->setDesc);
+	SPI_finish();
 	return (Datum) 0;
 }

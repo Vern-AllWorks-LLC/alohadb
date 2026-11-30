@@ -688,8 +688,13 @@ SELECT * FROM graph_cypher('cy', 'MATCH (a)-[r]->(b), (c)-[r]->(d) RETURN a');
 ERROR:  Cypher error at position 24: variable `r` is already declared; re-binding relationship variables is not supported
 SELECT * FROM graph_cypher('cy', 'MATCH (a)-[:KNOWS*3..1]->(b) RETURN a');
 ERROR:  Cypher error at position 18: upper hop bound 1 is smaller than lower bound 3
-SELECT * FROM graph_cypher('cy', 'MATCH p = (a)-->(b) RETURN p');
-ERROR:  Cypher error at position 7: named paths are not supported
+-- named paths are supported since 1.2 (see graph_cypher_write)
+SELECT * FROM graph_cypher('cy', 'MATCH p = (a)-->(b) RETURN length(p) AS l, size(nodes(p)) AS n, count(*) AS c');
+       graph_cypher        
+---------------------------
+ {"c": 10, "l": 1, "n": 2}
+(1 row)
+
 SELECT * FROM graph_cypher('cy', 'MATCH (a) RETURN ''unterminated');
 ERROR:  Cypher error at position 18: unterminated string literal
 SELECT * FROM graph_cypher('cy', 'MATCH (a) RETURN a UNION MATCH (b) RETURN b');

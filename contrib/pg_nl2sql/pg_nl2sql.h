@@ -27,22 +27,26 @@
 /*
  * Maximum size of the HTTP response buffer from the LLM API.
  */
-#define NL2SQL_MAX_RESPONSE_LEN			(64 * 1024)
+#define NL2SQL_MAX_RESPONSE_LEN			(4 * 1024 * 1024)
 
 /*
  * Maximum size of the request body sent to the LLM API.
  */
-#define NL2SQL_MAX_REQUEST_LEN			(128 * 1024)
+#define NL2SQL_MAX_REQUEST_LEN			(8 * 1024 * 1024)
 
-/*
- * HTTP timeout for LLM API calls, in seconds.
- */
-#define NL2SQL_HTTP_TIMEOUT_SECS		60
+/* pg_nl2sql.api_format values */
+#define NL2SQL_API_AUTO			0
+#define NL2SQL_API_ANTHROPIC	1
+#define NL2SQL_API_OPENAI		2
+#define NL2SQL_API_GENERIC		3
 
 /* GUC variables (defined in pg_nl2sql.c) */
 extern char *nl2sql_endpoint;
 extern char *nl2sql_api_key;
 extern char *nl2sql_model;
+extern int	nl2sql_api_format;
+extern int	nl2sql_timeout;		/* seconds */
+extern char *nl2sql_anthropic_version;
 
 /*
  * schema_context.c: build a concise text description of the current
@@ -56,6 +60,14 @@ extern char *nl2sql_build_schema_context(void);
  * on failure.
  */
 extern char *nl2sql_call_llm(const char *prompt);
+
+/*
+ * llm_client.c: one LLM call.  system, model, json_schema (a JSON Schema
+ * the reply must follow, as a JSON string) and effort may be NULL.
+ */
+extern char *llm_complete(const char *prompt, const char *system,
+						  int max_tokens, const char *model,
+						  const char *json_schema, const char *effort);
 
 /*
  * Utility: extract SQL from an LLM response string.  Handles common

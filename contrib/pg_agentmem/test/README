@@ -1,0 +1,12 @@
+Manual end-to-end test of agentmem_ingest() with the built-in LLM extractor
+(pg_nl2sql.pg_llm_complete) against a mock LLM endpoint; no network or API
+key needed.  Not part of installcheck (it needs pg_nl2sql, built with libcurl).
+
+  python3 mock_llm.py 18555 /tmp/mock.log &
+  psql -X -d postgres -f ingest_llm_mock.sql
+  diff /tmp/agentmem_up.txt /tmp/agentmem_fresh.txt   # 1.0->1.1 upgrade == fresh 1.1
+
+Expected: the update/link rows are applied, the injected delete is skipped,
+JSON wrapped in prose is accepted, a non-JSON reply and a refusal raise
+errors.  /tmp/mock.log shows the request sent (system prompt, JSON schema in
+output_config.format, effort "low", the model from extract_model).

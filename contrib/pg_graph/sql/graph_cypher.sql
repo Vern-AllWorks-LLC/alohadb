@@ -216,7 +216,8 @@ SELECT * FROM graph_cypher('cy', 'MATCH (p:Person) RETURN DISTINCT p.name AS n O
 SELECT * FROM graph_cypher('cy', 'MATCH (p:Person) RETURN nosuchfn(p) AS x');
 SELECT * FROM graph_cypher('cy', 'MATCH (a)-[r]->(b), (c)-[r]->(d) RETURN a');
 SELECT * FROM graph_cypher('cy', 'MATCH (a)-[:KNOWS*3..1]->(b) RETURN a');
-SELECT * FROM graph_cypher('cy', 'MATCH p = (a)-->(b) RETURN p');
+-- named paths are supported since 1.2 (see graph_cypher_write)
+SELECT * FROM graph_cypher('cy', 'MATCH p = (a)-->(b) RETURN length(p) AS l, size(nodes(p)) AS n, count(*) AS c');
 SELECT * FROM graph_cypher('cy', 'MATCH (a) RETURN ''unterminated');
 SELECT * FROM graph_cypher('cy', 'MATCH (a) RETURN a UNION MATCH (b) RETURN b');
 SELECT * FROM graph_cypher('cy', 'MATCH (a) WHERE (a)-->() RETURN a');

@@ -4,10 +4,11 @@ MODULE_big = pg_nl2sql
 OBJS = \
 	$(WIN32RES) \
 	pg_nl2sql.o \
-	schema_context.o
+	schema_context.o \
+	llm_client.o
 
 EXTENSION = pg_nl2sql
-DATA = pg_nl2sql--1.0.sql
+DATA = pg_nl2sql--1.0.sql pg_nl2sql--1.0--1.1.sql
 PGFILEDESC = "pg_nl2sql - natural language to SQL translation via LLM"
 
 PG_CPPFLAGS += $(LIBCURL_CPPFLAGS)

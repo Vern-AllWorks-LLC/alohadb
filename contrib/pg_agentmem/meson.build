@@ -3,6 +3,7 @@
 install_data(
   'pg_agentmem.control',
   'pg_agentmem--1.0.sql',
+  'pg_agentmem--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )
 
@@ -17,6 +18,7 @@ tests += {
       'agentmem_integration',
       'agentmem_tenancy',
       'agentmem_graph_walk',
+      'agentmem_ingest',
     ],
   },
 }

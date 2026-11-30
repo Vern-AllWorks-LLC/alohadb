@@ -8,7 +8,7 @@
 
 project('alohadb',
   ['c'],
-  version: '21.2',
+  version: '21.3',
   license: 'PostgreSQL',
 
   # We want < 0.56 for python 3.5 compatibility on old platforms. EPEL for
