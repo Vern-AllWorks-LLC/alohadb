@@ -1,0 +1,6 @@
+# pg_storage extension
+comment = 'Supabase-compatible storage schema (buckets, objects) for the pg_restapi Storage API'
+default_version = '1.0'
+schema = storage
+relocatable = false
+superuser = true

@@ -248,6 +248,9 @@ _PG_init(void)
 							0,
 							NULL, NULL, NULL);
 
+	/* Storage API settings (pg_restapi.storage_*, restapi_storage.c) */
+	restapi_storage_define_gucs();
+
 	if (!process_shared_preload_libraries_in_progress)
 		return;
 

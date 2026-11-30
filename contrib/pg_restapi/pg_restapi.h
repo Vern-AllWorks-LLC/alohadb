@@ -68,7 +68,6 @@ typedef struct RestApiRequest
 {
 	char		method[8];			/* GET, POST, PUT, DELETE */
 	char		path[256];			/* e.g., /api/users/42 */
-	char	   *query;				/* query string after '?', palloc'd, or NULL */
 	char	   *body;				/* request body, palloc'd and NUL-terminated
 									 * (binary bodies may contain NULs) */
 	int			body_len;			/* length of body */
@@ -79,6 +78,11 @@ typedef struct RestApiRequest
 	char		content_encoding[64];	/* Content-Encoding header */
 	char		authorization[8192];	/* Authorization header (JWTs can be long) */
 	char		apikey[8192];		/* apikey header (Supabase-style anon/service key) */
+	char	   *target;				/* full request target incl. query (palloc'd);
+									 * path[] may be truncated for /storage/v1/ */
+	char	   *query;				/* query string after '?' (palloc'd), or NULL */
+	char	   *headers;			/* raw header block, CRLF-separated (palloc'd) */
+	int			headers_len;
 } RestApiRequest;
 
 /* ----------------------------------------------------------------
@@ -91,6 +95,8 @@ typedef struct RestApiResponse
 	char	   *body;				/* response body, palloc'd */
 	int			body_len;			/* length of body */
 	const char *content_type;		/* static string; NULL = application/json */
+	const char *extra_headers;		/* optional extra header lines, each ending
+									 * in CRLF, emitted verbatim; or NULL */
 } RestApiResponse;
 
 /* ----------------------------------------------------------------
@@ -112,6 +118,8 @@ typedef struct RestApiConn
 	int				content_length;	/* declared body length */
 	bool			chunked;		/* Transfer-Encoding: chunked */
 	int				error_status;	/* early error (400/411/413/431), or 0 */
+	int				body_limit;		/* max body bytes for this request (set
+									 * once the headers are in) */
 	struct RestApiH2 *h2;			/* HTTP/2 (gRPC) state, NULL for HTTP/1.1 */
 } RestApiConn;
 
@@ -167,6 +175,7 @@ extern Datum pg_restapi_endpoints(PG_FUNCTION_ARGS);
 extern bool http_parse_request(const char *raw, int raw_len,
 							   RestApiRequest *req);
 extern char *http_format_response(RestApiResponse *resp, int *out_len);
+extern char *http_header_value(RestApiRequest *req, const char *name);
 
 /* ----------------------------------------------------------------
  * Handler layer (restapi_handler.c)
@@ -231,6 +240,30 @@ extern RestApiResponse *restapi_handle_functions(RestApiRequest *req, MemoryCont
 extern bool restapi_jwt_verify(const char *token, char **role, char **claims, const char **err);
 extern char *restapi_jwt_sign(const char *payload_json, const char *secret);
 extern RestApiResponse *restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt);
+
+/* ----------------------------------------------------------------
+ * Supabase-compatible Storage API at /storage/v1 (restapi_storage.c)
+ * ---------------------------------------------------------------- */
+
+#define RESTAPI_STORAGE_PREFIX	"/storage/v1/"
+
+extern char *restapi_storage_path;
+extern int	restapi_storage_backend;
+extern int	restapi_storage_max_file_size;	/* kB */
+
+#define RESTAPI_STORAGE_BACKEND_FILE		0
+#define RESTAPI_STORAGE_BACKEND_DATABASE	1
+
+extern void restapi_storage_define_gucs(void);
+extern int	restapi_storage_body_limit(void);
+extern RestApiResponse *restapi_storage_error(int status, const char *code,
+											  const char *message);
+extern RestApiResponse *restapi_handle_storage(RestApiRequest *req,
+											   MemoryContext resp_cxt);
+
+/* verify an HS256 token's signature only (restapi_jwt.c) */
+extern bool restapi_jwt_decode(const char *token, const char *secret,
+							   char **payload_json, const char **err);
 
 /* ----------------------------------------------------------------
  * OTLP/gRPC receiver: HTTP/2 connections (restapi_grpc.c)

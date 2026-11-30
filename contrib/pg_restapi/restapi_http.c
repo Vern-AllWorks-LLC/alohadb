@@ -93,6 +93,10 @@ http_status_reason(int status)
 			return "Created";
 		case 204:
 			return "No Content";
+		case 206:
+			return "Partial Content";
+		case 304:
+			return "Not Modified";
 		case 400:
 			return "Bad Request";
 		case 401:
@@ -103,12 +107,18 @@ http_status_reason(int status)
 			return "Not Found";
 		case 405:
 			return "Method Not Allowed";
+		case 409:
+			return "Conflict";
+		case 412:
+			return "Precondition Failed";
 		case 411:
 			return "Length Required";
 		case 413:
 			return "Content Too Large";
 		case 415:
 			return "Unsupported Media Type";
+		case 416:
+			return "Range Not Satisfiable";
 		case 431:
 			return "Request Header Fields Too Large";
 		case 500:
@@ -424,21 +434,29 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 		p++;
 	path_end = p;
 	path_len = path_end - path_start;
-	if (path_len <= 0 || path_len >= (int) sizeof(req->path))
+	if (path_len <= 0)
 		return false;
+	if (path_len >= (int) sizeof(req->path))
+	{
+		/* object names make storage paths long: they use req->target */
+		if (strncmp(path_start, RESTAPI_STORAGE_PREFIX, strlen(RESTAPI_STORAGE_PREFIX)) != 0)
+			return false;
+		path_len = sizeof(req->path) - 1;
+	}
 	memcpy(req->path, path_start, path_len);
 	req->path[path_len] = '\0';
 
-	/* Query string (after '?', up to the next space), or NULL */
-	req->query = NULL;
-	if (p < line_end && *p == '?')
+	/* full request target and query string */
+	while (p < line_end && *p != ' ')
+		p++;
+	req->target = pnstrdup(path_start, p - path_start);
 	{
-		const char *qs = ++p;
+		char	   *q = strchr(req->target, '?');
 
-		while (p < line_end && *p != ' ')
-			p++;
-		req->query = pnstrdup(qs, p - qs);
+		req->query = q ? pstrdup(q + 1) : NULL;
 	}
+	req->headers = pnstrdup(line_end + 2, headers_end - (line_end + 2));
+	req->headers_len = headers_end - (line_end + 2);
 
 	/* Framing (same rules as restapi_request_complete) */
 	{
@@ -506,6 +524,49 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 	return true;
 }
 
+/*
+ * http_header_value
+ *		Value of the first request header with this name (case-insensitive),
+ *		palloc'd, or NULL if absent.
+ */
+char *
+http_header_value(RestApiRequest *req, const char *name)
+{
+	const char *pos;
+	const char *end;
+	const char *hname;
+	const char *val;
+	int			name_len;
+	int			vlen;
+
+	if (req->headers == NULL)
+		return NULL;
+	pos = req->headers;
+	end = req->headers + req->headers_len;
+	while (pos < end)
+	{
+		const char *nl = memchr(pos, '\r', end - pos);
+		const char *line_end = nl ? nl : end;
+		const char *colon = memchr(pos, ':', line_end - pos);
+
+		if (colon && colon > pos)
+		{
+			hname = pos;
+			name_len = colon - pos;
+			val = colon + 1;
+			while (val < line_end && (*val == ' ' || *val == '\t'))
+				val++;
+			vlen = line_end - val;
+			while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t'))
+				vlen--;
+			if (HDR_IS(hname, name_len, name))
+				return pnstrdup(val, vlen);
+		}
+		pos = nl ? nl + 2 : end;
+	}
+	return NULL;
+}
+
 /* ----------------------------------------------------------------
  * http_format_response
  *
@@ -518,6 +579,7 @@ http_format_response(RestApiResponse *resp, int *out_len)
 	StringInfoData buf;
 	const char *reason;
 	int			body_len;
+	int			content_length;
 
 	Assert(resp != NULL);
 	Assert(out_len != NULL);
@@ -525,7 +587,16 @@ http_format_response(RestApiResponse *resp, int *out_len)
 	reason = http_status_reason(resp->status_code);
 	body_len = (resp->body != NULL) ? resp->body_len : 0;
 
+	/*
+	 * A response to HEAD may leave out the body but give its length:
+	 * body == NULL with body_len > 0.
+	 */
+	content_length = (resp->body == NULL && resp->body_len > 0) ? resp->body_len : body_len;
+
 	initStringInfo(&buf);
+	/* one allocation for large bodies (the result can be big downloads) */
+	enlargeStringInfo(&buf, body_len + 2048 +
+					  (resp->extra_headers ? strlen(resp->extra_headers) : 0));
 	appendStringInfo(&buf,
 					 "HTTP/1.1 %d %s\r\n"
 					 "Content-Type: %s\r\n"
@@ -536,9 +607,15 @@ http_format_response(RestApiResponse *resp, int *out_len)
 					 "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-PG-Role, apikey, Prefer, Range, x-client-info\r\n",
 					 resp->status_code, reason,
 					 resp->content_type ? resp->content_type : "application/json",
-					 body_len);
+					 content_length);
 	if (resp->status_code == 401)
 		appendStringInfoString(&buf, "WWW-Authenticate: Bearer\r\n");
+	/* request headers of the Storage API (storage-js, tus) */
+	appendStringInfoString(&buf, "Access-Control-Allow-Headers: x-upsert, cache-control, x-metadata, "
+						   "tus-resumable, upload-length, upload-offset, upload-metadata, upload-defer-length\r\n"
+						   "Access-Control-Allow-Methods: HEAD, PATCH\r\n");
+	if (resp->extra_headers)
+		appendStringInfoString(&buf, resp->extra_headers);
 	appendStringInfoString(&buf, "\r\n");
 
 	if (body_len > 0)
@@ -567,6 +644,7 @@ restapi_conn_init(RestApiConn *conn, pgsocket fd)
 	conn->content_length = 0;
 	conn->chunked = false;
 	conn->error_status = 0;
+	conn->body_limit = RESTAPI_MAX_BODY_BYTES();
 	conn->h2 = NULL;
 }
 
@@ -626,7 +704,7 @@ restapi_conn_read(RestApiConn *conn)
 	if (conn->read_len >= conn->read_cap - 1)
 	{
 		int64		newcap = (int64) conn->read_cap * 2;
-		int64		limit = (int64) RESTAPI_MAX_HEADER_SIZE + RESTAPI_MAX_BODY_BYTES() +
+		int64		limit = (int64) RESTAPI_MAX_HEADER_SIZE + conn->body_limit +
 			RESTAPI_CHUNK_OVERHEAD + 2;
 
 		/* with a known Content-Length allocate exactly what is needed */
@@ -711,14 +789,28 @@ restapi_conn_write(RestApiConn *conn)
  * error (conn->error_status) counts as complete: the error is sent back
  * without reading the rest of the body.
  */
+/* Does the request line target a path starting with prefix? */
+static bool
+request_targets_prefix(const char *buf, int len, const char *prefix)
+{
+	const char *sp = memchr(buf, ' ', Min(len, 16));
+	int			plen = strlen(prefix);
+
+	if (!sp)
+		return false;
+	sp++;
+	return (buf + len - sp) >= plen && strncmp(sp, prefix, plen) == 0;
+}
+
 static bool
 restapi_request_complete(RestApiConn *conn)
 {
-	int			max_body = RESTAPI_MAX_BODY_BYTES();
+	int			max_body;
 
 	if (conn->read_len <= 0)
 		return false;
 
+	max_body = conn->body_limit;
 	if (conn->header_len == 0)
 	{
 		int			hlen = find_header_end(conn->read_buf, conn->read_len);
@@ -740,6 +832,10 @@ restapi_request_complete(RestApiConn *conn)
 			return true;
 		}
 		conn->header_len = hlen;
+		/* uploads to the Storage API have their own, usually larger, limit */
+		if (request_targets_prefix(conn->read_buf, hlen, RESTAPI_STORAGE_PREFIX))
+			conn->body_limit = Max(RESTAPI_MAX_BODY_BYTES(), restapi_storage_body_limit());
+		max_body = conn->body_limit;
 		conn->error_status = http_parse_framing(conn->read_buf, hlen, &f);
 		if (conn->error_status != 0)
 			return true;
@@ -895,6 +991,7 @@ restapi_process_conn(RestApiConn *conn)
 	MemoryContext old_cxt;
 	RestApiRequest req;
 	RestApiResponse *resp;
+	bool		head = false;
 
 	conn->state = RESTAPI_CONN_PROCESSING;
 
@@ -943,6 +1040,13 @@ restapi_process_conn(RestApiConn *conn)
 			}
 			resp = restapi_otlp_error(conn->error_status, grpc, msg);
 		}
+		else if (request_targets_prefix(conn->read_buf, conn->header_len > 0 ?
+										conn->header_len : conn->read_len,
+										RESTAPI_STORAGE_PREFIX))
+			resp = restapi_storage_error(conn->error_status,
+										 conn->error_status == 413 ? "EntityTooLarge" : "InvalidRequest",
+										 conn->error_status == 413 ?
+										 "The object exceeded the maximum allowed size" : msg);
 		else
 			resp = restapi_error_response(conn->error_status, msg);
 	}
@@ -964,22 +1068,29 @@ restapi_process_conn(RestApiConn *conn)
 	else if (strcmp(req.path, RESTAPI_RPC_PATH) == 0 ||
 			 strncmp(req.path, RESTAPI_RPC_PATH "/", strlen(RESTAPI_RPC_PATH) + 1) == 0)
 		resp = restapi_handle_rpc(&req, work_cxt);
+	else if (strncmp(req.path, RESTAPI_STORAGE_PREFIX, strlen(RESTAPI_STORAGE_PREFIX)) == 0)
+		resp = restapi_handle_storage(&req, work_cxt);
 	else
 		resp = restapi_run_table_request(&req, work_cxt);
+	/* a HEAD response carries the headers of the GET response only */
+	if (conn->error_status == 0 && strcmp(req.method, "HEAD") == 0)
+		head = true;
 
 	/*
-	 * Format the HTTP response and queue it for writing.  Copy into
-	 * TopMemoryContext so it survives deletion of the work context.
+	 * Format the HTTP response and queue it for writing.  It is built in
+	 * TopMemoryContext so it survives deletion of the work context without
+	 * another copy of a possibly large body.
 	 */
-	MemoryContextSwitchTo(work_cxt);
+	MemoryContextSwitchTo(TopMemoryContext);
 	{
 		char	   *formatted;
 		int			formatted_len;
 
 		formatted = http_format_response(resp, &formatted_len);
+		if (head && resp->body && resp->body_len > 0)
+			formatted_len -= resp->body_len;
 
-		conn->write_buf = MemoryContextAlloc(TopMemoryContext, formatted_len);
-		memcpy(conn->write_buf, formatted, formatted_len);
+		conn->write_buf = formatted;
 		conn->write_len = formatted_len;
 		conn->write_pos = 0;
 	}

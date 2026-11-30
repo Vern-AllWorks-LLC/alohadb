@@ -79,6 +79,7 @@ if host_system != 'windows'
   subdir('pg_remote_config')
 endif
 subdir('pg_restapi')
+subdir('pg_storage')
 subdir('pg_scale')
 subdir('pg_schema_change')
 subdir('pg_ftsearch')

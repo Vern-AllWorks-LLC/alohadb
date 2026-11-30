@@ -385,3 +385,57 @@ pg_restapi_jwt_verify(PG_FUNCTION_ARGS)
 				 errmsg("%s", err)));
 	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(claims)));
 }
+
+/* ----------------------------------------------------------------
+ * restapi_jwt_decode
+ *
+ * Check only the structure and HS256 signature of a token against the
+ * given secret and return its payload as JSON text (validated as a JSON
+ * object).  Claims are not interpreted: the caller checks exp and its own
+ * claims.  Used for tokens that are not request credentials, such as the
+ * Storage API's signed URLs.  Never throws for bad input.
+ * ---------------------------------------------------------------- */
+bool
+restapi_jwt_decode(const char *token, const char *secret,
+				   char **payload_json, const char **err)
+{
+	const char *dot1 = strchr(token, '.');
+	const char *dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
+	uint8	   *hdr;
+	uint8	   *payload;
+	uint8	   *sig;
+	int			hdrlen,
+				paylen,
+				siglen;
+	uint8		expect[PG_SHA256_DIGEST_LENGTH];
+	Jsonb	   *h;
+	JsonbValue *v;
+
+	*err = "malformed token";
+	if (!dot1 || !dot2 || strchr(dot2 + 1, '.') || strlen(token) > 16384)
+		return false;
+	hdr = b64url_decode(token, dot1 - token, &hdrlen);
+	payload = b64url_decode(dot1 + 1, dot2 - dot1 - 1, &paylen);
+	sig = b64url_decode(dot2 + 1, strlen(dot2 + 1), &siglen);
+	if (!hdr || !payload || !sig || memchr(hdr, 0, hdrlen) || memchr(payload, 0, paylen))
+		return false;
+	h = parse_json_object((char *) hdr);
+	if (h == NULL)
+		return false;
+	v = jb_get(h, "alg");
+	if (v == NULL || v->type != jbvString || v->val.string.len != 5 ||
+		strncmp(v->val.string.val, "HS256", 5) != 0)
+		return false;
+	if (!hs256(secret, strlen(secret), token, dot2 - token, expect) ||
+		siglen != PG_SHA256_DIGEST_LENGTH ||
+		timingsafe_bcmp(expect, sig, PG_SHA256_DIGEST_LENGTH) != 0)
+	{
+		*err = "invalid signature";
+		return false;
+	}
+	if (parse_json_object((char *) payload) == NULL)
+		return false;
+	*payload_json = (char *) payload;
+	*err = NULL;
+	return true;
+}

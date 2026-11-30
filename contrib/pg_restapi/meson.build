@@ -11,6 +11,8 @@ pg_restapi_sources = files(
   'restapi_rpc.c',
   'restapi_jwt.c',
   'restapi_functions.c',
+  'restapi_storage.c',
+  'restapi_multipart.c',
 )
 
 if host_system == 'windows'

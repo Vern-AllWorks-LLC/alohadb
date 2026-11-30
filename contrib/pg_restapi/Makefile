@@ -12,7 +12,9 @@ OBJS = \
 	restapi_otlp_pb.o \
 	restapi_rpc.o \
 	restapi_jwt.o \
-	restapi_functions.o
+	restapi_functions.o \
+	restapi_storage.o \
+	restapi_multipart.o
 
 EXTENSION = pg_restapi
 DATA = pg_restapi--1.0.sql pg_restapi--1.0--1.1.sql pg_restapi--1.1--1.2.sql
