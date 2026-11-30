@@ -1746,6 +1746,18 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
+### 21.6.0 — November 2026
+
+**Third-party extensions.** New `pg_install` tool; see *Third-party extensions* above.
+
+- **Install packages:** `pg_install package.zip` installs an extension package. A package is a zip archive with a manifest, a SHA-256 for every file, and one library directory per platform. Before installing, `pg_install` checks the ABI, the CPU, file ownership and conflicts.
+- **Remove unused extensions:** `--list --unused` shows built-in and third-party extensions that nothing uses. `--remove` sets them aside (restorable with `--restore`), `--delete` deletes them permanently, and `--all-unused` acts on all of them. An extension counts as used when a database has created it, its library is preloaded (also per database or role), it is the `archive_library` or a replication slot uses it, or another extension requires it.
+- **Make packages:** `--build SRCDIR` builds with PGXS against AlohaDB, or against a stock PostgreSQL 18 with `--pg-config`. `--pack DIR` packages files that are already built.
+- **PostgreSQL 18 libraries:** the new setting `extension_abi_compat = 'pg18'` (default `none`) lets the server load extension libraries built for stock PostgreSQL 18. Rebuilding against AlohaDB remains the safer choice.
+- **Conflicting extensions:** pgvector (which conflicts with the core `vector` type), pgsql-http (with `pg_http`) and Hydra or Citus columnar (with `pg_columnar`) are refused by `pg_install`, `CREATE EXTENSION` and the library loader until the built-in is removed. pgvector cannot be used at all, because its conflict is with the core server.
+- **Fix:** assert-enabled builds no longer abort on `CREATE EXTENSION pg_restapi`. Release builds were not affected.
+- **Upgrading:** a binary swap from 21.5, with no catalog or extension changes.
+
 ### 21.5.0 — November 2026
 
 **A Supabase-compatible backend.** The official `@supabase/supabase-js` and `supabase-py` clients work against AlohaDB unchanged. Every piece is a clean-room implementation written from public documentation and the requests the clients send; see *Supabase-compatible backend* above.
