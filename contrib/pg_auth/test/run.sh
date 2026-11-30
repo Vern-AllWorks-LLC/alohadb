@@ -10,11 +10,15 @@
 # and PGHOST/PGPORT/PGDATABASE must reach <db> as a superuser.  The test
 # recreates the pg_auth extension (all auth data in <db> is lost) and starts
 # an SMTP sink and a fake OpenID Connect provider on free loopback ports.
-# Nothing leaves the machine.
+# e2e_mfa.mjs (SMS providers, phone and WebAuthn MFA) starts a fake SMS
+# gateway (on SMS_FAKE_PORT, default a free port) and a software WebAuthn
+# authenticator.  Set PG_LOG to the server log file to also check that no
+# provider secret was logged.  Nothing leaves the machine.
 #
 # Set PYTHON to a Python with supabase-py installed to also run e2e_py.py.
 set -e
 cd "$(dirname "$0")"
 [ -d node_modules ] || npm install --no-audit --no-fund
+node --test --test-concurrency=1 e2e_mfa.mjs
 node --test --test-concurrency=1 e2e.mjs
 if [ -n "$PYTHON" ]; then "$PYTHON" e2e_py.py; fi

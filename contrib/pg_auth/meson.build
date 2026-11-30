@@ -2,6 +2,8 @@
 
 pg_auth_sources = files(
   'pg_auth.c',
+  'auth_cbor.c',
+  'auth_webauthn.c',
 )
 
 if host_system == 'windows'
@@ -14,6 +16,10 @@ endif
 pg_auth_deps = []
 if libcurl.found()
   pg_auth_deps += [libcurl, declare_dependency(compile_args: ['-DUSE_PG_AUTH_CURL'])]
+endif
+# OpenSSL (optional): WebAuthn verification
+if ssl.found()
+  pg_auth_deps += ssl
 endif
 
 pg_auth = shared_module('pg_auth',
@@ -38,6 +44,7 @@ tests += {
   'regress': {
     'sql': [
       'pg_auth',
+      'pg_auth_webauthn',
     ],
   },
 }

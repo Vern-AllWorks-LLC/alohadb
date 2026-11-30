@@ -154,9 +154,10 @@ CREATE TABLE auth.mfa_factors (
   id                 uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
   user_id            uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
   friendly_name      text,
-  factor_type        text NOT NULL CHECK (factor_type IN ('totp')),
+  factor_type        text NOT NULL CHECK (factor_type IN ('totp', 'phone', 'webauthn')),
   status             text NOT NULL DEFAULT 'unverified' CHECK (status IN ('unverified', 'verified')),
-  secret             text NOT NULL,            -- base32 TOTP secret
+  secret             text CHECK (factor_type <> 'totp' OR secret IS NOT NULL),  -- base32 TOTP secret
+  phone              text CHECK (factor_type <> 'phone' OR phone IS NOT NULL),  -- phone factors (E.164, no +)
   last_used_step     bigint,                   -- TOTP replay protection
   last_challenged_at timestamptz,
   created_at         timestamptz NOT NULL DEFAULT pg_catalog.now(),
@@ -172,9 +173,30 @@ CREATE TABLE auth.mfa_challenges (
   created_at  timestamptz NOT NULL DEFAULT pg_catalog.now(),
   verified_at timestamptz,
   ip_address  inet,
-  attempts    int NOT NULL DEFAULT 0
+  attempts    int NOT NULL DEFAULT 0,
+  otp_code    text,                         -- phone factors: SHA-256 of the texted code
+  web_authn_session_data jsonb              -- WebAuthn factors: challenge, rp id, origins
 );
 CREATE INDEX mfa_challenges_factor_id_idx ON auth.mfa_challenges (factor_id);
+
+-- The public key credential of a verified WebAuthn factor.  Credential IDs
+-- are unique across all users (WebAuthn section 7.1 step 22).
+CREATE TABLE auth.mfa_webauthn_credentials (
+  factor_id          uuid PRIMARY KEY REFERENCES auth.mfa_factors ON DELETE CASCADE,
+  credential_id      bytea NOT NULL UNIQUE,
+  public_key         bytea NOT NULL,           -- DER SubjectPublicKeyInfo
+  alg                int NOT NULL,             -- COSE algorithm: -7 ES256, -8 EdDSA, -257 RS256
+  sign_count         bigint NOT NULL DEFAULT 0,
+  aaguid             uuid,
+  attestation_format text NOT NULL,
+  attestation_type   text NOT NULL,            -- none, self or basic (never trust-anchored)
+  transports         text[],
+  backup_eligible    boolean NOT NULL DEFAULT false,
+  backed_up          boolean NOT NULL DEFAULT false,
+  user_verified      boolean NOT NULL DEFAULT false,
+  created_at         timestamptz NOT NULL DEFAULT pg_catalog.now(),
+  last_used_at       timestamptz
+);
 
 -- One-time tokens: a long link token (in e-mailed links, "token_hash" in
 -- the API) and a short numeric OTP; only SHA-256 hashes are stored.
@@ -298,6 +320,7 @@ SELECT pg_catalog.pg_extension_config_dump('auth.refresh_tokens', '');
 SELECT pg_catalog.pg_extension_config_dump('auth.refresh_tokens_id_seq', '');
 SELECT pg_catalog.pg_extension_config_dump('auth.mfa_factors', '');
 SELECT pg_catalog.pg_extension_config_dump('auth.mfa_challenges', '');
+SELECT pg_catalog.pg_extension_config_dump('auth.mfa_webauthn_credentials', '');
 SELECT pg_catalog.pg_extension_config_dump('auth.one_time_tokens', '');
 SELECT pg_catalog.pg_extension_config_dump('auth.flow_state', '');
 SELECT pg_catalog.pg_extension_config_dump('auth.audit_log_entries', '');
@@ -371,6 +394,22 @@ SELECT '{
   "sms_otp_length": "6",
   "sms_hook": "",
   "sms_template": "Your code is {{ .Code }}",
+  "sms_provider": "",
+  "sms_provider_url": "",
+  "sms_twilio_account_sid": "",
+  "sms_twilio_auth_token": "",
+  "sms_twilio_message_service_sid": "",
+  "sms_twilio_verify_service_sid": "",
+  "sms_messagebird_access_key": "",
+  "sms_messagebird_originator": "",
+  "sms_vonage_api_key": "",
+  "sms_vonage_api_secret": "",
+  "sms_vonage_from": "",
+  "sms_textlocal_api_key": "",
+  "sms_textlocal_sender": "",
+  "sms_webhook_url": "",
+  "sms_webhook_secret": "",
+  "rate_limit_sms_sent": "30",
   "smtp_url": "",
   "smtp_user": "",
   "smtp_pass": "",
@@ -387,6 +426,16 @@ SELECT '{
   "mfa_max_enrolled_factors": "10",
   "mfa_totp_issuer": "",
   "mfa_challenge_expiry": "300",
+  "mfa_phone_enroll_enabled": "false",
+  "mfa_phone_verify_enabled": "false",
+  "mfa_phone_template": "Your code is {{ .Code }}",
+  "mfa_webauthn_enroll_enabled": "false",
+  "mfa_webauthn_verify_enabled": "false",
+  "mfa_webauthn_rp_id": "",
+  "mfa_webauthn_rp_display_name": "",
+  "mfa_webauthn_rp_origins": "",
+  "mfa_webauthn_user_verification": "preferred",
+  "mfa_webauthn_attestation": "none",
   "otp_max_attempts": "5",
   "flow_state_expiry": "600",
   "rate_limit_sign_in": "30",
@@ -413,6 +462,45 @@ LANGUAGE sql STABLE AS $$ SELECT COALESCE(auth._cfg(p_key), 'false')::boolean $$
 
 CREATE FUNCTION auth._cfg_int(p_key text) RETURNS int
 LANGUAGE sql STABLE AS $$ SELECT COALESCE(NULLIF(auth._cfg(p_key), ''), '0')::int $$;
+
+-- Secrets: shown masked by auth.settings()
+CREATE FUNCTION auth._is_secret_setting(p_key text) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT p_key IN ('smtp_pass', 'sms_twilio_auth_token', 'sms_messagebird_access_key', 'sms_vonage_api_secret',
+                   'sms_textlocal_api_key', 'sms_webhook_secret')
+$$;
+
+-- Value checks of the SMS provider and MFA settings (raises on bad values)
+CREATE FUNCTION auth._check_mfa_sms_setting(p_key text, p_value text) RETURNS void
+LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF p_key = 'sms_provider' AND p_value NOT IN ('', 'hook', 'twilio', 'twilio_verify', 'messagebird', 'vonage',
+                                                'textlocal', 'webhook') THEN
+    RAISE EXCEPTION 'sms_provider must be one of hook, twilio, twilio_verify, messagebird, vonage, textlocal, webhook';
+  END IF;
+  IF p_key IN ('sms_provider_url', 'sms_webhook_url') AND p_value <> ''
+     AND p_value !~ '^https?://[^/?#\s@\\]+(/[^\s\\#]*)?$' THEN
+    RAISE EXCEPTION 'setting "%" must be an http(s) URL', p_key;
+  END IF;
+  IF p_key = 'sms_webhook_secret' AND p_value <> '' AND p_value !~ '^(v1,)?(whsec_)?[A-Za-z0-9+/]+=*$' THEN
+    RAISE EXCEPTION 'sms_webhook_secret must be a base64 key, optionally prefixed with v1,whsec_';
+  END IF;
+  IF p_key = 'mfa_webauthn_user_verification' AND p_value NOT IN ('required', 'preferred', 'discouraged') THEN
+    RAISE EXCEPTION 'mfa_webauthn_user_verification must be required, preferred or discouraged';
+  END IF;
+  IF p_key = 'mfa_webauthn_attestation' AND p_value NOT IN ('none', 'indirect', 'direct') THEN
+    RAISE EXCEPTION 'mfa_webauthn_attestation must be none, indirect or direct';
+  END IF;
+  IF p_key = 'mfa_webauthn_rp_id' AND p_value <> ''
+     AND p_value !~ '^[a-z0-9]([a-z0-9-]{0,62})(\.[a-z0-9]([a-z0-9-]{0,62}))*$' THEN
+    RAISE EXCEPTION 'mfa_webauthn_rp_id must be a lower-case domain name (no scheme or port)';
+  END IF;
+  IF p_key = 'mfa_webauthn_rp_origins' AND p_value <> '' AND EXISTS (
+       SELECT 1 FROM pg_catalog.regexp_split_to_table(p_value, '\s*,\s*') o
+       WHERE o !~ '^https?://[a-z0-9.-]+(:[0-9]{1,5})?$') THEN
+    RAISE EXCEPTION 'mfa_webauthn_rp_origins must be a comma-separated list of origins (scheme://host[:port])';
+  END IF;
+END $$;
 
 -- configure(key, value): set a setting (NULL value: back to the default)
 CREATE FUNCTION auth.configure(p_key text, p_value text) RETURNS void
@@ -450,6 +538,7 @@ BEGIN
   IF p_key = 'sms_hook' AND p_value <> '' AND pg_catalog.to_regprocedure(p_value || '(text,text,text)') IS NULL THEN
     RAISE EXCEPTION 'sms_hook must name a function (phone text, otp text, kind text)';
   END IF;
+  PERFORM auth._check_mfa_sms_setting(p_key, p_value);
   INSERT INTO auth.config (key, value) VALUES (p_key, p_value)
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = pg_catalog.now();
 END $$;
@@ -461,7 +550,7 @@ CREATE FUNCTION auth.settings(OUT key text, OUT value text, OUT is_default boole
 RETURNS SETOF record
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
   SELECT d.key,
-         CASE WHEN d.key = 'smtp_pass' AND COALESCE(c.value, '') <> '' THEN '********' ELSE COALESCE(c.value, d.value) END,
+         CASE WHEN auth._is_secret_setting(d.key) AND COALESCE(c.value, '') <> '' THEN '********' ELSE COALESCE(c.value, d.value) END,
          c.key IS NULL
   FROM pg_catalog.jsonb_each_text(auth._config_defaults()) d
   LEFT JOIN auth.config c ON c.key = d.key
@@ -820,6 +909,9 @@ LANGUAGE sql STABLE AS $$
   SELECT pg_catalog.jsonb_build_object(
     'id', f.id, 'friendly_name', COALESCE(f.friendly_name, ''), 'factor_type', f.factor_type,
     'status', f.status, 'created_at', f.created_at, 'updated_at', f.updated_at)
+    || CASE WHEN f.phone IS NOT NULL THEN pg_catalog.jsonb_build_object('phone', '+' || f.phone) ELSE '{}' END
+    || CASE WHEN f.last_challenged_at IS NOT NULL
+            THEN pg_catalog.jsonb_build_object('last_challenged_at', f.last_challenged_at) ELSE '{}' END
 $$;
 
 CREATE FUNCTION auth._user_json(u auth.users) RETURNS jsonb
@@ -1226,6 +1318,9 @@ BEGIN
             ORDER BY created_at DESC FOR UPDATE LOOP
     IF found_id IS NULL AND auth._secure_eq(t.otp_hash, auth._sha256(p_relates_to || ':' || pg_catalog.btrim(p_otp))) THEN
       found_id := t.id;
+    ELSIF found_id IS NULL AND t.otp_hash IS NULL AND t.token_type IN ('sms', 'phone_change', 'reauthentication')
+          AND auth._sms_verify_check(p_relates_to, pg_catalog.btrim(p_otp)) THEN
+      found_id := t.id;           -- texted by Twilio Verify, which checked the code
     END IF;
   END LOOP;
   IF found_id IS NOT NULL THEN
@@ -1372,23 +1467,238 @@ BEGIN
   RETURN tok;
 END $$;
 
--- Text an OTP through the configured sms_hook; returns the hook's message id.
-CREATE FUNCTION auth._send_sms(p_user auth.users, p_kind text, p_phone text) RETURNS text
+-- Text an OTP through the SMS provider (see auth._sms_deliver); returns its message id.
+CREATE FUNCTION auth._send_sms(p_user auth.users, p_kind text, p_phone text, p_channel text DEFAULT 'sms') RETURNS text
 LANGUAGE plpgsql VOLATILE AS $$
 DECLARE
-  hook text := auth._cfg('sms_hook');
   tok jsonb;
-  msgid text;
 BEGIN
-  IF hook = '' OR pg_catalog.to_regprocedure(hook || '(text,text,text)') IS NULL THEN
-    PERFORM auth._raise(400, 'sms_send_failed', 'Unsupported phone provider: configure the sms_hook setting');
-  END IF;
+  PERFORM auth._sms_check_provider(p_channel);
   tok := auth._new_ott(p_user.id, p_kind, p_phone, NULL, NULL,
                        auth._cfg_int('sms_otp_exp'), auth._cfg_int('sms_otp_length'));
-  EXECUTE pg_catalog.format('SELECT %s($1, $2, $3)::text', pg_catalog.to_regprocedure(hook || '(text,text,text)')::regproc)
-    INTO msgid
-    USING '+' || p_phone, pg_catalog.replace(auth._cfg('sms_template'), '{{ .Code }}', tok ->> 'otp'), p_kind;
-  RETURN COALESCE(msgid, '');
+  IF auth._sms_provider() = 'twilio_verify' THEN
+    -- Twilio Verify makes and checks the code itself (see auth._take_otp)
+    UPDATE auth.one_time_tokens SET otp_hash = NULL WHERE user_id = p_user.id AND token_type = p_kind;
+  END IF;
+  RETURN auth._sms_deliver(p_phone, pg_catalog.replace(auth._cfg('sms_template'), '{{ .Code }}', tok ->> 'otp'),
+                           tok ->> 'otp', p_kind, p_channel, p_user.id);
+END $$;
+
+-- ----------------------------------------------------------------
+-- SMS providers: an SQL hook function (sms_hook), an HTTP webhook, or
+-- the Twilio (Messages and Verify), MessageBird, Vonage and Textlocal
+-- APIs over libcurl (auth._http_fetch).  Messages are sent while the
+-- request waits, so the provider's message id can be returned.
+-- ----------------------------------------------------------------
+
+-- The provider in use: sms_provider, or 'hook' when only sms_hook is set.
+CREATE FUNCTION auth._sms_provider() RETURNS text
+LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN auth._cfg('sms_provider') <> '' THEN auth._cfg('sms_provider')
+              WHEN auth._cfg('sms_hook') <> '' THEN 'hook' ELSE '' END
+$$;
+
+-- Refuse early when no provider is configured or it cannot use the channel.
+CREATE FUNCTION auth._sms_check_provider(p_channel text) RETURNS void
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  prov text := auth._sms_provider();
+BEGIN
+  IF p_channel NOT IN ('sms', 'whatsapp') THEN
+    PERFORM auth._raise(400, 'validation_failed', 'channel must be sms or whatsapp');
+  END IF;
+  IF prov = '' OR (prov = 'hook' AND pg_catalog.to_regprocedure(auth._cfg('sms_hook') || '(text,text,text)') IS NULL)
+     OR (prov = 'webhook' AND auth._cfg('sms_webhook_url') = '') THEN
+    PERFORM auth._raise(400, 'sms_send_failed', 'Unsupported phone provider: configure the sms_provider setting');
+  END IF;
+  IF prov NOT IN ('hook', 'webhook') AND NOT auth._have_curl() THEN
+    PERFORM auth._raise(400, 'sms_send_failed', 'Unsupported phone provider: pg_auth was built without libcurl');
+  END IF;
+  IF p_channel = 'whatsapp' AND prov NOT IN ('twilio', 'twilio_verify', 'hook', 'webhook') THEN
+    PERFORM auth._raise(400, 'sms_send_failed', 'The WhatsApp channel needs the twilio, twilio_verify, hook or webhook SMS provider');
+  END IF;
+END $$;
+
+-- One POST to the provider: {"status": int, "body": jsonb or null}.
+-- Transport failures raise sms_send_failed (422, so that clients see the
+-- error code) and are logged without the URL.
+CREATE FUNCTION auth._sms_http(p_url text, p_headers text[], p_body text) RETURNS jsonb
+LANGUAGE plpgsql VOLATILE AS $$
+DECLARE
+  st int;
+  txt text;
+  j jsonb;
+BEGIN
+  BEGIN
+    SELECT r.status, r.body INTO st, txt
+      FROM auth._http_fetch('POST', p_url, p_headers, p_body, auth._cfg_int('http_timeout_ms')) r;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'pg_auth: SMS provider request failed: %',
+      pg_catalog.regexp_replace(SQLERRM, 'https?://\S+', '<provider>', 'g');
+    PERFORM auth._raise(422, 'sms_send_failed', 'Error sending SMS: the provider could not be reached');
+  END;
+  BEGIN
+    j := txt::jsonb;
+  EXCEPTION WHEN OTHERS THEN
+    j := NULL;
+  END;
+  RETURN pg_catalog.jsonb_build_object('status', st, 'body', j);
+END $$;
+
+CREATE FUNCTION auth._sms_fail(p_provider text, p_detail text) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM auth._raise(422, 'sms_send_failed',
+    'Error sending SMS through ' || p_provider || ': ' || pg_catalog.left(COALESCE(NULLIF(p_detail, ''), 'unknown error'), 200));
+END $$;
+
+CREATE FUNCTION auth._basic_auth(p_user text, p_pass text) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT 'Authorization: Basic ' || pg_catalog.translate(pg_catalog.encode(pg_catalog.convert_to(p_user || ':' || p_pass, 'UTF8'), 'base64'), E'\n', '')
+$$;
+
+CREATE FUNCTION auth._sms_url(p_default text) RETURNS text
+LANGUAGE sql STABLE AS $$ SELECT COALESCE(NULLIF(pg_catalog.rtrim(auth._cfg('sms_provider_url'), '/'), ''), p_default) $$;
+
+-- Send p_message (containing p_otp) to +p_phone (E.164 without +);
+-- returns the provider's message id.  Counts against rate_limit_sms_sent
+-- (messages per hour, all users).  p_kind: sms, phone_change,
+-- reauthentication or mfa.
+CREATE FUNCTION auth._sms_deliver(p_phone text, p_message text, p_otp text, p_kind text, p_channel text,
+                                  p_user_id uuid) RETURNS text
+LANGUAGE plpgsql VOLATILE AS $$
+DECLARE
+  prov text := auth._sms_provider();
+  form constant text := 'Content-Type: application/x-www-form-urlencoded';
+  wa boolean := p_channel = 'whatsapp';
+  r jsonb;
+  b jsonb;
+  sid text;
+  sender text;
+  msgid text;
+  payload text;
+  wid text;
+  ts text;
+  key bytea;
+  hdrs text[];
+BEGIN
+  PERFORM auth._sms_check_provider(p_channel);
+  IF NOT auth._rate_hit('sms_sent', 'all', auth._cfg_int('rate_limit_sms_sent'), 3600) THEN
+    PERFORM auth._raise(429, 'over_sms_send_rate_limit', 'SMS rate limit exceeded');
+  END IF;
+
+  IF prov = 'hook' THEN
+    EXECUTE pg_catalog.format('SELECT %s($1, $2, $3)::text',
+                              pg_catalog.to_regprocedure(auth._cfg('sms_hook') || '(text,text,text)')::regproc)
+      INTO msgid
+      USING CASE WHEN wa THEN 'whatsapp:+' ELSE '+' END || p_phone, p_message, p_kind;
+    RETURN COALESCE(msgid, '');
+
+  ELSIF prov = 'twilio' THEN
+    -- Messages API; sms_twilio_message_service_sid is a Messaging Service SID (MG...) or a sender number
+    sid := auth._cfg('sms_twilio_account_sid');
+    sender := auth._cfg('sms_twilio_message_service_sid');
+    r := auth._sms_http(auth._sms_url('https://api.twilio.com') || '/2010-04-01/Accounts/' || auth._urlencode(sid) || '/Messages.json',
+                        ARRAY[auth._basic_auth(sid, auth._cfg('sms_twilio_auth_token')), form],
+                        auth._form(pg_catalog.jsonb_build_object(
+                          'To', CASE WHEN wa THEN 'whatsapp:+' ELSE '+' END || p_phone,
+                          'Body', p_message)
+                          || CASE WHEN sender ~ '^MG' AND NOT wa THEN pg_catalog.jsonb_build_object('MessagingServiceSid', sender)
+                                  ELSE pg_catalog.jsonb_build_object('From', CASE WHEN wa THEN 'whatsapp:' ELSE '' END || sender) END));
+    b := r -> 'body';
+    IF (r ->> 'status')::int NOT BETWEEN 200 AND 299 OR b ->> 'sid' IS NULL THEN
+      PERFORM auth._sms_fail('Twilio', b ->> 'message');
+    END IF;
+    IF b ->> 'error_code' IS NOT NULL AND b ->> 'error_code' <> '' THEN
+      PERFORM auth._sms_fail('Twilio', b ->> 'error_message');
+    END IF;
+    RETURN b ->> 'sid';
+
+  ELSIF prov = 'twilio_verify' THEN
+    -- Verify API: Twilio makes the code (p_message and p_otp are unused)
+    r := auth._sms_http(auth._sms_url('https://verify.twilio.com') || '/v2/Services/'
+                          || auth._urlencode(auth._cfg('sms_twilio_verify_service_sid')) || '/Verifications',
+                        ARRAY[auth._basic_auth(auth._cfg('sms_twilio_account_sid'), auth._cfg('sms_twilio_auth_token')), form],
+                        auth._form(pg_catalog.jsonb_build_object('To', '+' || p_phone, 'Channel', p_channel)));
+    b := r -> 'body';
+    IF (r ->> 'status')::int NOT BETWEEN 200 AND 299 OR b ->> 'sid' IS NULL THEN
+      PERFORM auth._sms_fail('Twilio Verify', b ->> 'message');
+    END IF;
+    RETURN b ->> 'sid';
+
+  ELSIF prov = 'messagebird' THEN
+    r := auth._sms_http(auth._sms_url('https://rest.messagebird.com') || '/messages',
+                        ARRAY['Authorization: AccessKey ' || auth._cfg('sms_messagebird_access_key'), form],
+                        auth._form(pg_catalog.jsonb_build_object('recipients', p_phone,
+                          'originator', auth._cfg('sms_messagebird_originator'), 'body', p_message)));
+    b := r -> 'body';
+    IF (r ->> 'status')::int NOT BETWEEN 200 AND 299 OR b ->> 'id' IS NULL THEN
+      PERFORM auth._sms_fail('MessageBird', b #>> '{errors,0,description}');
+    END IF;
+    RETURN b ->> 'id';
+
+  ELSIF prov = 'vonage' THEN
+    r := auth._sms_http(auth._sms_url('https://rest.nexmo.com') || '/sms/json', ARRAY[form],
+                        auth._form(pg_catalog.jsonb_build_object('api_key', auth._cfg('sms_vonage_api_key'),
+                          'api_secret', auth._cfg('sms_vonage_api_secret'), 'from', auth._cfg('sms_vonage_from'),
+                          'to', p_phone, 'text', p_message)));
+    b := r -> 'body';
+    IF (r ->> 'status')::int NOT BETWEEN 200 AND 299 OR b #>> '{messages,0,status}' IS DISTINCT FROM '0' THEN
+      PERFORM auth._sms_fail('Vonage', b #>> '{messages,0,error-text}');
+    END IF;
+    RETURN b #>> '{messages,0,message-id}';
+
+  ELSIF prov = 'textlocal' THEN
+    r := auth._sms_http(auth._sms_url('https://api.txtlocal.com') || '/send/', ARRAY[form],
+                        auth._form(pg_catalog.jsonb_build_object('apikey', auth._cfg('sms_textlocal_api_key'),
+                          'numbers', p_phone, 'sender', auth._cfg('sms_textlocal_sender'), 'message', p_message)));
+    b := r -> 'body';
+    IF (r ->> 'status')::int NOT BETWEEN 200 AND 299 OR b ->> 'status' IS DISTINCT FROM 'success' THEN
+      PERFORM auth._sms_fail('Textlocal', b #>> '{errors,0,message}');
+    END IF;
+    RETURN COALESCE(b #>> '{messages,0,id}', b ->> 'batch_id', '');
+
+  ELSIF prov = 'webhook' THEN
+    -- JSON POST, signed like Standard Webhooks when sms_webhook_secret is set
+    payload := pg_catalog.jsonb_build_object(
+      'user', pg_catalog.jsonb_build_object('id', p_user_id, 'phone', p_phone),
+      'sms', pg_catalog.jsonb_build_object('otp', p_otp, 'message', p_message, 'phone', '+' || p_phone,
+                                           'kind', p_kind, 'channel', p_channel))::text;
+    wid := 'msg_' || pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', '');
+    ts := auth._epoch(pg_catalog.now())::text;
+    hdrs := ARRAY['Content-Type: application/json', 'webhook-id: ' || wid, 'webhook-timestamp: ' || ts];
+    IF auth._cfg('sms_webhook_secret') <> '' THEN
+      key := pg_catalog.decode(pg_catalog.regexp_replace(auth._cfg('sms_webhook_secret'), '^(v1,)?(whsec_)?', ''), 'base64');
+      hdrs := hdrs || ('webhook-signature: v1,' || pg_catalog.translate(pg_catalog.encode(
+                @extschema:pgcrypto@.hmac(pg_catalog.convert_to(wid || '.' || ts || '.' || payload, 'UTF8'), key, 'sha256'),
+                'base64'), E'\n', ''));
+    END IF;
+    r := auth._sms_http(auth._cfg('sms_webhook_url'), hdrs, payload);
+    IF (r ->> 'status')::int NOT BETWEEN 200 AND 299 THEN
+      PERFORM auth._sms_fail('the SMS webhook', COALESCE(r #>> '{body,error,message}', r #>> '{body,message}',
+                                                       'HTTP ' || (r ->> 'status')));
+    END IF;
+    RETURN COALESCE(r #>> '{body,message_id}', wid);
+  END IF;
+  PERFORM auth._raise(400, 'sms_send_failed', 'Unsupported phone provider');
+  RETURN NULL;
+END $$;
+
+-- Twilio Verify: is p_code the code Twilio texted to +p_phone?
+CREATE FUNCTION auth._sms_verify_check(p_phone text, p_code text) RETURNS boolean
+LANGUAGE plpgsql VOLATILE AS $$
+DECLARE
+  r jsonb;
+BEGIN
+  IF auth._sms_provider() <> 'twilio_verify' OR p_code !~ '^[0-9]{4,10}$' THEN
+    RETURN false;
+  END IF;
+  r := auth._sms_http(auth._sms_url('https://verify.twilio.com') || '/v2/Services/'
+                        || auth._urlencode(auth._cfg('sms_twilio_verify_service_sid')) || '/VerificationCheck',
+                      ARRAY[auth._basic_auth(auth._cfg('sms_twilio_account_sid'), auth._cfg('sms_twilio_auth_token')),
+                            'Content-Type: application/x-www-form-urlencoded'],
+                      auth._form(pg_catalog.jsonb_build_object('To', '+' || p_phone, 'Code', p_code)));
+  RETURN (r ->> 'status')::int BETWEEN 200 AND 299 AND r #>> '{body,status}' = 'approved';
 END $$;
 
 -- Deliver pending outbox mail over SMTP; returns the number sent.
@@ -1492,7 +1802,7 @@ LANGUAGE sql STABLE AS $$
     'disable_signup', auth._cfg_bool('disable_signup'),
     'mailer_autoconfirm', auth._cfg_bool('mailer_autoconfirm'),
     'phone_autoconfirm', auth._cfg_bool('phone_autoconfirm'),
-    'sms_provider', CASE WHEN auth._cfg('sms_hook') <> '' THEN 'hook' ELSE '' END,
+    'sms_provider', auth._sms_provider(),
     'saml_enabled', false))
 $$;
 
@@ -1941,7 +2251,7 @@ BEGIN
       PERFORM auth._audit('user_signedup', u, req, '{"provider": "phone"}');
     END IF;
     PERFORM auth._check_frequency(u.id, 'sms');
-    msgid := auth._send_sms(u, 'sms', v_phone);
+    msgid := auth._send_sms(u, 'sms', v_phone, COALESCE(NULLIF(b ->> 'channel', ''), 'sms'));
     RETURN auth._ok(pg_catalog.jsonb_build_object('message_id', msgid));
   END IF;
   PERFORM auth._raise(400, 'validation_failed', 'An email address or phone number is required');
@@ -2534,7 +2844,7 @@ BEGIN
 END $$;
 
 -- ----------------------------------------------------------------
--- MFA (TOTP, RFC 6238)
+-- MFA (TOTP, RFC 6238; phone and WebAuthn factors further below)
 -- ----------------------------------------------------------------
 
 -- POST /factors
@@ -2551,10 +2861,13 @@ DECLARE
   fid uuid;
   uri text;
 BEGIN
-  IF ftype = 'phone' THEN
-    PERFORM auth._raise(422, 'mfa_phone_enroll_not_enabled', 'MFA enroll is disabled for Phone');
-  ELSIF ftype <> 'totp' THEN
-    PERFORM auth._raise(400, 'validation_failed', 'factor_type needs to be totp');
+  IF ftype NOT IN ('totp', 'phone', 'webauthn') THEN
+    PERFORM auth._raise(400, 'validation_failed', 'factor_type needs to be totp, phone or webauthn');
+  END IF;
+  PERFORM auth._mfa_check_enabled(ftype, 'enroll');
+  -- with a verified factor, only an aal2 session may add another one
+  IF s.aal <> 'aal2' AND EXISTS (SELECT 1 FROM auth.mfa_factors WHERE user_id = u.id AND status = 'verified') THEN
+    PERFORM auth._raise(422, 'insufficient_aal', 'AAL2 required to enroll a new factor');
   END IF;
   IF (SELECT count(*) FROM auth.mfa_factors WHERE user_id = u.id AND status = 'verified')
      >= auth._cfg_int('mfa_max_enrolled_factors') THEN
@@ -2569,6 +2882,9 @@ BEGIN
   END IF;
   IF (SELECT count(*) FROM auth.mfa_factors WHERE user_id = u.id AND status = 'unverified') >= 10 THEN
     PERFORM auth._raise(422, 'too_many_enrolled_mfa_factors', 'Too many unverified factors, verify or unenroll one first');
+  END IF;
+  IF ftype <> 'totp' THEN
+    RETURN auth._mfa_enroll_other(req, u, ftype, fname);
   END IF;
   issuer := COALESCE(NULLIF(b ->> 'issuer', ''), NULLIF(auth._cfg('mfa_totp_issuer'), ''),
                      substring(auth._cfg('site_url') FROM '^[a-zA-Z]+://([^/:?#]+)'), 'pg_auth');
@@ -2593,6 +2909,10 @@ BEGIN
   SELECT * INTO f FROM auth.mfa_factors WHERE id = p_factor AND user_id = s.user_id;
   IF NOT FOUND THEN
     PERFORM auth._raise(404, 'mfa_factor_not_found', 'Factor not found');
+  END IF;
+  PERFORM auth._mfa_check_new_factor_aal(s, f);
+  IF f.factor_type <> 'totp' THEN
+    RETURN auth._mfa_challenge_other(req, s, f);
   END IF;
   INSERT INTO auth.mfa_challenges (factor_id, ip_address) VALUES (f.id, auth._inet(req ->> 'ip')) RETURNING * INTO c;
   UPDATE auth.mfa_factors SET last_challenged_at = pg_catalog.now() WHERE id = f.id;
@@ -2619,6 +2939,7 @@ BEGIN
   IF NOT FOUND THEN
     PERFORM auth._raise(404, 'mfa_factor_not_found', 'Factor not found');
   END IF;
+  PERFORM auth._mfa_check_new_factor_aal(s, f);
   IF COALESCE(b ->> 'challenge_id', '') !~ '^[0-9a-fA-F-]{36}$' THEN
     PERFORM auth._raise(400, 'validation_failed', 'challenge_id is required');
   END IF;
@@ -2631,6 +2952,9 @@ BEGIN
     DELETE FROM auth.mfa_challenges WHERE id = c.id;
     RETURN auth._err(422, 'mfa_challenge_expired',
       pg_catalog.format('MFA challenge %s has expired, verify against another challenge or create a new challenge.', c.id));
+  END IF;
+  IF f.factor_type <> 'totp' THEN
+    RETURN auth._mfa_verify_other(req, s, u, f, c);
   END IF;
   k := auth._base32_decode(f.secret);
   FOR d IN -1 .. 1 LOOP
@@ -2675,11 +2999,441 @@ END $$;
 CREATE FUNCTION auth._delete_factor(f auth.mfa_factors) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
-  DELETE FROM auth.mfa_amr_claims WHERE authentication_method = 'totp'
+  DELETE FROM auth.mfa_amr_claims WHERE authentication_method = auth._mfa_amr(f.factor_type)
      AND session_id IN (SELECT id FROM auth.sessions WHERE factor_id = f.id);
   UPDATE auth.sessions SET aal = 'aal1', factor_id = NULL WHERE factor_id = f.id;
   DELETE FROM auth.mfa_factors WHERE id = f.id;
 END $$;
+
+-- ----------------------------------------------------------------
+-- MFA: phone factors (codes by SMS or WhatsApp) and WebAuthn factors
+-- (security keys, platform authenticators).  The handlers above call
+-- these for factor types other than totp.
+-- ----------------------------------------------------------------
+
+CREATE FUNCTION auth._mfa_amr(p_type text) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE p_type WHEN 'phone' THEN 'mfa/phone' WHEN 'webauthn' THEN 'mfa/webauthn' ELSE 'totp' END
+$$;
+
+-- Completing a new (unverified) factor needs aal2 once the user has a
+-- verified one; otherwise a password alone could add a second factor.
+CREATE FUNCTION auth._mfa_check_new_factor_aal(s auth.sessions, f auth.mfa_factors) RETURNS void
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  IF f.status = 'unverified' AND s.aal <> 'aal2'
+     AND EXISTS (SELECT 1 FROM auth.mfa_factors WHERE user_id = f.user_id AND status = 'verified' AND id <> f.id) THEN
+    PERFORM auth._raise(422, 'insufficient_aal', 'AAL2 required to verify a new factor');
+  END IF;
+END $$;
+
+-- p_what: enroll (and verifying a new factor) or verify (a verified factor)
+CREATE FUNCTION auth._mfa_check_enabled(p_type text, p_what text) RETURNS void
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  IF p_type IN ('phone', 'webauthn') AND NOT auth._cfg_bool('mfa_' || p_type || '_' || p_what || '_enabled') THEN
+    PERFORM auth._raise(422, 'mfa_' || p_type || '_' || p_what || '_not_enabled',
+      'MFA ' || p_what || ' is disabled for ' || CASE p_type WHEN 'phone' THEN 'Phone' ELSE 'WebAuthn' END);
+  END IF;
+  IF p_type = 'webauthn' AND NOT auth._have_webauthn() THEN
+    PERFORM auth._raise(422, 'mfa_webauthn_' || p_what || '_not_enabled', 'WebAuthn needs pg_auth built with OpenSSL');
+  END IF;
+END $$;
+
+-- A verified challenge: the factor is verified and the session reaches aal2.
+CREATE FUNCTION auth._mfa_complete(req jsonb, s auth.sessions, u auth.users, f auth.mfa_factors, c auth.mfa_challenges)
+RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE auth.mfa_challenges SET verified_at = pg_catalog.now() WHERE id = c.id;
+  UPDATE auth.mfa_factors SET status = 'verified', updated_at = pg_catalog.now() WHERE id = f.id;
+  UPDATE auth.sessions SET aal = 'aal2', factor_id = f.id, updated_at = pg_catalog.now() WHERE id = s.id;
+  INSERT INTO auth.mfa_amr_claims (session_id, authentication_method) VALUES (s.id, auth._mfa_amr(f.factor_type))
+  ON CONFLICT (session_id, authentication_method) DO UPDATE SET created_at = pg_catalog.now(), updated_at = pg_catalog.now();
+  PERFORM auth._audit('verification_attempted', u, req, pg_catalog.jsonb_build_object('factor_id', f.id, 'result', 'verified'));
+  RETURN auth._ok(auth._session_json(u.id, s.id));
+END $$;
+
+-- POST /factors with factor_type phone or webauthn (after the common checks)
+CREATE FUNCTION auth._mfa_enroll_other(req jsonb, u auth.users, p_type text, p_name text) RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_phone text;
+  fid uuid;
+BEGIN
+  IF p_type = 'phone' THEN
+    v_phone := auth._norm_phone(req -> 'body' ->> 'phone');
+    IF v_phone IS NULL THEN
+      PERFORM auth._raise(400, 'validation_failed', 'A phone number is required to enroll a phone factor');
+    END IF;
+    -- an abandoned enrollment of the same number is replaced
+    DELETE FROM auth.mfa_factors WHERE user_id = u.id AND factor_type = 'phone' AND phone = v_phone AND status = 'unverified';
+    IF EXISTS (SELECT 1 FROM auth.mfa_factors WHERE user_id = u.id AND factor_type = 'phone' AND phone = v_phone) THEN
+      PERFORM auth._raise(422, 'phone_exists', 'A phone factor with this number already exists for this user');
+    END IF;
+    PERFORM auth._sms_check_provider('sms');
+  END IF;
+  INSERT INTO auth.mfa_factors (user_id, friendly_name, factor_type, phone)
+  VALUES (u.id, p_name, p_type, v_phone) RETURNING id INTO fid;
+  PERFORM auth._audit('factor_enrolled', u, req, pg_catalog.jsonb_build_object('factor_id', fid));
+  RETURN auth._ok(pg_catalog.jsonb_build_object('id', fid, 'type', p_type, 'friendly_name', COALESCE(p_name, ''))
+                  || CASE WHEN v_phone IS NOT NULL THEN pg_catalog.jsonb_build_object('phone', '+' || v_phone) ELSE '{}' END);
+END $$;
+
+-- WebAuthn relying party: {"rp_id", "rp_name", "origins": [...]} from
+-- mfa_webauthn_rp_id / _rp_display_name / _rp_origins, defaulting to the
+-- host and origin of site_url.
+CREATE FUNCTION auth._webauthn_rp() RETURNS jsonb
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  site text := auth._cfg('site_url');
+  rp_id text := COALESCE(NULLIF(auth._cfg('mfa_webauthn_rp_id'), ''),
+                         pg_catalog.lower(substring(site FROM '^[a-zA-Z]+://([^/:?#]+)')));
+  origins text[] := CASE WHEN auth._cfg('mfa_webauthn_rp_origins') <> ''
+                         THEN pg_catalog.regexp_split_to_array(pg_catalog.btrim(auth._cfg('mfa_webauthn_rp_origins')), '\s*,\s*')
+                         ELSE ARRAY[auth._url_origin(site)] END;
+BEGIN
+  RETURN pg_catalog.jsonb_build_object(
+    'rp_id', rp_id,
+    'rp_name', COALESCE(NULLIF(auth._cfg('mfa_webauthn_rp_display_name'), ''), NULLIF(auth._cfg('mfa_totp_issuer'), ''), rp_id),
+    -- an origin must be the RP ID's host or one of its subdomains
+    'origins', (SELECT COALESCE(pg_catalog.jsonb_agg(DISTINCT o), '[]') FROM pg_catalog.unnest(origins) o
+                 WHERE pg_catalog.lower(substring(o FROM '^https?://([^/:]+)(:[0-9]+)?$')) = rp_id
+                    OR pg_catalog.right(pg_catalog.lower(substring(o FROM '^https?://([^/:]+)(:[0-9]+)?$')),
+                                        pg_catalog.length(rp_id) + 1) = '.' || rp_id));
+END $$;
+
+-- The rp id and origins of a new challenge: the configured ones, narrowed
+-- to the client's webauthn.rpOrigins when it sends them.  webauthn.rpId
+-- must be the configured RP ID.
+CREATE FUNCTION auth._webauthn_rp_for(p jsonb) RETURNS jsonb
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  rp jsonb := auth._webauthn_rp();
+  origins jsonb := rp -> 'origins';
+BEGIN
+  IF p IS NOT NULL AND pg_catalog.jsonb_typeof(p) NOT IN ('object', 'null') THEN
+    PERFORM auth._raise(400, 'validation_failed', 'webauthn must be an object');
+  END IF;
+  IF rp ->> 'rp_id' IS NULL OR rp ->> 'rp_id' = '' THEN
+    PERFORM auth._raise(500, 'unexpected_failure', 'WebAuthn relying party ID is not configured (mfa_webauthn_rp_id)');
+  END IF;
+  IF COALESCE(p ->> 'rpId', '') <> '' AND p ->> 'rpId' <> rp ->> 'rp_id' THEN
+    PERFORM auth._raise(400, 'validation_failed',
+      pg_catalog.format('webauthn.rpId must be the configured relying party ID "%s"', rp ->> 'rp_id'));
+  END IF;
+  IF pg_catalog.jsonb_typeof(p -> 'rpOrigins') = 'array' AND pg_catalog.jsonb_array_length(p -> 'rpOrigins') > 0 THEN
+    IF pg_catalog.jsonb_array_length(p -> 'rpOrigins') > 20 OR NOT ((p -> 'rpOrigins') <@ origins) THEN
+      PERFORM auth._raise(400, 'validation_failed', 'webauthn.rpOrigins contains an origin that is not allowed (mfa_webauthn_rp_origins)');
+    END IF;
+    origins := (SELECT pg_catalog.jsonb_agg(DISTINCT o) FROM pg_catalog.jsonb_array_elements(p -> 'rpOrigins') o);
+  END IF;
+  IF pg_catalog.jsonb_array_length(origins) = 0 THEN
+    PERFORM auth._raise(500, 'unexpected_failure', 'No allowed WebAuthn origin: set mfa_webauthn_rp_origins');
+  END IF;
+  RETURN rp || pg_catalog.jsonb_build_object('origins', origins);
+END $$;
+
+-- WebAuthn verification failure (caught by auth._mfa_verify_other)
+CREATE FUNCTION auth._wa_fail(p_msg text) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION USING ERRCODE = 'invalid_authorization_specification', MESSAGE = p_msg;
+END $$;
+
+-- base64url field of a credential response, at most p_max characters
+CREATE FUNCTION auth._wa_b64(p text, p_what text, p_max int) RETURNS bytea
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF p IS NULL OR p = '' THEN
+    PERFORM auth._wa_fail('webauthn: ' || p_what || ' is missing');
+  END IF;
+  IF pg_catalog.length(p) > p_max THEN
+    PERFORM auth._wa_fail('webauthn: ' || p_what || ' is too large');
+  END IF;
+  IF p !~ '^[A-Za-z0-9_-]+={0,2}$' OR pg_catalog.length(pg_catalog.rtrim(p, '=')) % 4 = 1 THEN
+    PERFORM auth._wa_fail('webauthn: ' || p_what || ' is not base64url');
+  END IF;
+  RETURN auth._b64url_decode(pg_catalog.rtrim(p, '='));
+END $$;
+
+-- Verify a WebAuthn credential response (webauthn.credential_response of
+-- POST /factors/{id}/verify) against the challenge's session data sd.
+-- Returns what to store; raises invalid_authorization_specification with
+-- the reason when the response is not acceptable.
+CREATE FUNCTION auth._webauthn_check(f auth.mfa_factors, u auth.users, sd jsonb, w jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  cr jsonb;
+  resp jsonb;
+  cdj bytea;
+  cd jsonb;
+  cdh bytea;
+  origins jsonb := sd -> 'origins';
+  require_uv boolean := sd ->> 'user_verification' = 'required';
+  raw_id bytea;
+  a record;
+  v record;
+  cred auth.mfa_webauthn_credentials;
+  uh bytea;
+BEGIN
+  IF pg_catalog.jsonb_typeof(w) IS DISTINCT FROM 'object' THEN
+    PERFORM auth._wa_fail('webauthn: the webauthn object with a credential_response is required');
+  END IF;
+  IF w ->> 'type' IS DISTINCT FROM sd ->> 'type' THEN
+    PERFORM auth._wa_fail(pg_catalog.format('webauthn: webauthn.type must be "%s" for this challenge', sd ->> 'type'));
+  END IF;
+  IF COALESCE(w ->> 'rpId', '') <> '' AND w ->> 'rpId' <> sd ->> 'rp_id' THEN
+    PERFORM auth._wa_fail('webauthn: webauthn.rpId differs from the challenge''s relying party');
+  END IF;
+  IF pg_catalog.jsonb_typeof(w -> 'rpOrigins') = 'array' AND pg_catalog.jsonb_array_length(w -> 'rpOrigins') > 0 THEN
+    -- the client may narrow the origins further, never widen them
+    origins := (SELECT COALESCE(pg_catalog.jsonb_agg(o), '[]') FROM pg_catalog.jsonb_array_elements(w -> 'rpOrigins') o
+                 WHERE origins @> pg_catalog.jsonb_build_array(o));
+  END IF;
+  cr := w -> 'credential_response';
+  resp := cr -> 'response';
+  IF pg_catalog.jsonb_typeof(cr) IS DISTINCT FROM 'object' OR pg_catalog.jsonb_typeof(resp) IS DISTINCT FROM 'object' THEN
+    PERFORM auth._wa_fail('webauthn: credential_response.response is required');
+  END IF;
+  IF COALESCE(cr ->> 'type', 'public-key') <> 'public-key' THEN
+    PERFORM auth._wa_fail('webauthn: credential_response.type must be public-key');
+  END IF;
+
+  -- client data (WebAuthn 7.1 steps 5-10, 7.2 steps 10-14)
+  cdj := auth._wa_b64(resp ->> 'clientDataJSON', 'clientDataJSON', 8192);
+  cd := pg_catalog.convert_from(cdj, 'UTF8')::jsonb;
+  IF pg_catalog.jsonb_typeof(cd) <> 'object' THEN
+    PERFORM auth._wa_fail('webauthn: clientDataJSON is not an object');
+  END IF;
+  IF cd ->> 'type' IS DISTINCT FROM (CASE sd ->> 'type' WHEN 'create' THEN 'webauthn.create' ELSE 'webauthn.get' END) THEN
+    PERFORM auth._wa_fail('webauthn: clientDataJSON.type is wrong for this ceremony');
+  END IF;
+  IF NOT auth._secure_eq(cd ->> 'challenge', sd ->> 'challenge') THEN
+    PERFORM auth._wa_fail('webauthn: clientDataJSON.challenge does not match the challenge');
+  END IF;
+  IF pg_catalog.jsonb_typeof(cd -> 'origin') IS DISTINCT FROM 'string'
+     OR NOT origins @> pg_catalog.jsonb_build_array(cd -> 'origin') THEN
+    PERFORM auth._wa_fail(pg_catalog.format('webauthn: origin %s is not allowed', pg_catalog.left(cd ->> 'origin', 200)));
+  END IF;
+  IF cd -> 'crossOrigin' = 'true'::jsonb OR cd ? 'topOrigin' THEN
+    PERFORM auth._wa_fail('webauthn: cross-origin ceremonies are not allowed');
+  END IF;
+  cdh := pg_catalog.sha256(cdj);
+
+  IF sd ->> 'type' = 'create' THEN
+    SELECT * INTO a FROM auth._webauthn_attestation(
+      auth._wa_b64(resp ->> 'attestationObject', 'attestationObject', 90000), cdh, sd ->> 'rp_id', require_uv);
+    raw_id := auth._wa_b64(COALESCE(cr ->> 'rawId', cr ->> 'id'), 'credential id', 1400);
+    IF raw_id <> a.credential_id THEN
+      PERFORM auth._wa_fail('webauthn: the credential id differs from the attested credential');
+    END IF;
+    IF EXISTS (SELECT 1 FROM auth.mfa_webauthn_credentials WHERE credential_id = a.credential_id) THEN
+      PERFORM auth._wa_fail('webauthn: this credential is already registered');
+    END IF;
+    RETURN pg_catalog.jsonb_build_object(
+      'credential_id', pg_catalog.encode(a.credential_id, 'base64'), 'public_key', pg_catalog.encode(a.public_key, 'base64'),
+      'alg', a.alg, 'sign_count', a.sign_count, 'aaguid', a.aaguid, 'fmt', a.fmt,
+      'attestation_type', a.attestation_type, 'flags', a.flags,
+      'transports', CASE WHEN pg_catalog.jsonb_typeof(resp -> 'transports') = 'array'
+                         THEN (SELECT pg_catalog.jsonb_agg(t) FROM (
+                                 SELECT t FROM pg_catalog.jsonb_array_elements_text(resp -> 'transports') t
+                                 WHERE t ~ '^[a-z-]{1,20}$' LIMIT 8) x) END);
+  END IF;
+
+  SELECT * INTO cred FROM auth.mfa_webauthn_credentials WHERE factor_id = f.id FOR UPDATE;
+  IF NOT FOUND THEN
+    PERFORM auth._wa_fail('webauthn: the factor has no credential');
+  END IF;
+  raw_id := auth._wa_b64(COALESCE(cr ->> 'rawId', cr ->> 'id'), 'credential id', 1400);
+  IF raw_id <> cred.credential_id THEN
+    PERFORM auth._wa_fail('webauthn: the credential is not the one registered for this factor');
+  END IF;
+  IF COALESCE(resp ->> 'userHandle', '') <> '' THEN
+    uh := auth._wa_b64(resp ->> 'userHandle', 'userHandle', 100);
+    IF uh <> pg_catalog.uuid_send(u.id) THEN
+      PERFORM auth._wa_fail('webauthn: userHandle does not belong to this user');
+    END IF;
+  END IF;
+  SELECT * INTO v FROM auth._webauthn_assertion(
+    auth._wa_b64(resp ->> 'authenticatorData', 'authenticatorData', 22000), cdh,
+    auth._wa_b64(resp ->> 'signature', 'signature', 1400), sd ->> 'rp_id', require_uv, cred.public_key, cred.alg);
+  -- signature counter (7.2 step 22): when either side is non-zero it must grow
+  IF (v.sign_count <> 0 OR cred.sign_count <> 0) AND v.sign_count <= cred.sign_count THEN
+    PERFORM auth._wa_fail('webauthn: the signature counter did not increase (the authenticator may be cloned)');
+  END IF;
+  RETURN pg_catalog.jsonb_build_object('sign_count', v.sign_count, 'flags', v.flags);
+END $$;
+
+-- POST /factors/{id}/challenge for phone and WebAuthn factors
+CREATE FUNCTION auth._mfa_challenge_other(req jsonb, s auth.sessions, f auth.mfa_factors) RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  b jsonb := req -> 'body';
+  u auth.users := auth._get_user(s.user_id);
+  expiry int := auth._cfg_int('mfa_challenge_expiry');
+  cid uuid := pg_catalog.gen_random_uuid();
+  freq int := auth._cfg_int('smtp_max_frequency');
+  channel text := COALESCE(NULLIF(b ->> 'channel', ''), 'sms');
+  otp text;
+  rp jsonb;
+  chal text;
+  uv text := auth._cfg('mfa_webauthn_user_verification');
+  uname text;
+  opts jsonb;
+  wtype text;
+  cred auth.mfa_webauthn_credentials;
+BEGIN
+  PERFORM auth._mfa_check_enabled(f.factor_type, CASE WHEN f.status = 'verified' THEN 'verify' ELSE 'enroll' END);
+  DELETE FROM auth.mfa_challenges WHERE factor_id = f.id AND verified_at IS NULL
+     AND created_at < pg_catalog.now() - pg_catalog.make_interval(secs => expiry);
+  IF (SELECT count(*) FROM auth.mfa_challenges WHERE factor_id = f.id AND verified_at IS NULL) >= 20 THEN
+    PERFORM auth._raise(429, 'too_many_requests', 'Too many open challenges for this factor, retry later');
+  END IF;
+
+  IF f.factor_type = 'phone' THEN
+    IF freq > 0 AND f.last_challenged_at IS NOT NULL
+       AND f.last_challenged_at > pg_catalog.now() - pg_catalog.make_interval(secs => freq) THEN
+      PERFORM auth._raise(429, 'over_sms_send_rate_limit',
+        pg_catalog.format('For security purposes, you can only request this after %s seconds.',
+                          GREATEST(1, pg_catalog.ceil(freq - EXTRACT(epoch FROM pg_catalog.now() - f.last_challenged_at)))::int));
+    END IF;
+    PERFORM auth._sms_check_provider(channel);
+    otp := auth._random_digits(GREATEST(LEAST(auth._cfg_int('sms_otp_length'), 10), 6));
+    INSERT INTO auth.mfa_challenges (id, factor_id, ip_address, otp_code)
+    VALUES (cid, f.id, auth._inet(req ->> 'ip'),
+            CASE WHEN auth._sms_provider() <> 'twilio_verify' THEN auth._sha256(cid::text || ':' || otp) END);
+    UPDATE auth.mfa_factors SET last_challenged_at = pg_catalog.now() WHERE id = f.id;
+    PERFORM auth._sms_deliver(f.phone, pg_catalog.replace(auth._cfg('mfa_phone_template'), '{{ .Code }}', otp),
+                              otp, 'mfa', channel, u.id);
+    RETURN auth._ok(pg_catalog.jsonb_build_object(
+      'id', cid, 'type', 'phone',
+      'expires_at', auth._epoch(pg_catalog.now()) + LEAST(expiry, auth._cfg_int('sms_otp_exp'))));
+  END IF;
+
+  -- WebAuthn: credential creation options for a new factor, request
+  -- options for a verified one (W3C WebAuthn, JSON encoding of Level 3)
+  rp := auth._webauthn_rp_for(b -> 'webauthn');
+  chal := auth._b64url(@extschema:pgcrypto@.gen_random_bytes(32));
+  IF f.status = 'unverified' THEN
+    wtype := 'create';
+    uname := COALESCE(u.email, '+' || u.phone, u.id::text);
+    opts := pg_catalog.jsonb_build_object(
+      'challenge', chal,
+      'rp', pg_catalog.jsonb_build_object('id', rp ->> 'rp_id', 'name', rp ->> 'rp_name'),
+      'user', pg_catalog.jsonb_build_object('id', auth._b64url(pg_catalog.uuid_send(u.id)), 'name', uname,
+                                            'displayName', COALESCE(NULLIF(f.friendly_name, ''), uname)),
+      'pubKeyCredParams', '[{"type": "public-key", "alg": -7}, {"type": "public-key", "alg": -8},
+                            {"type": "public-key", "alg": -257}]'::jsonb,
+      'timeout', expiry * 1000,
+      'excludeCredentials', (SELECT COALESCE(pg_catalog.jsonb_agg(auth._strip_nulls(pg_catalog.jsonb_build_object(
+                                 'type', 'public-key', 'id', auth._b64url(c.credential_id), 'transports', c.transports))), '[]')
+                               FROM auth.mfa_webauthn_credentials c JOIN auth.mfa_factors mf ON mf.id = c.factor_id
+                              WHERE mf.user_id = u.id),
+      'authenticatorSelection', pg_catalog.jsonb_build_object('userVerification', uv, 'residentKey', 'discouraged',
+                                                              'requireResidentKey', false),
+      'attestation', auth._cfg('mfa_webauthn_attestation'));
+  ELSE
+    wtype := 'request';
+    SELECT * INTO cred FROM auth.mfa_webauthn_credentials WHERE factor_id = f.id;
+    IF NOT FOUND THEN
+      PERFORM auth._raise(422, 'mfa_factor_not_found', 'The WebAuthn factor has no credential');
+    END IF;
+    opts := pg_catalog.jsonb_build_object(
+      'challenge', chal, 'rpId', rp ->> 'rp_id', 'timeout', expiry * 1000, 'userVerification', uv,
+      'allowCredentials', pg_catalog.jsonb_build_array(auth._strip_nulls(pg_catalog.jsonb_build_object(
+        'type', 'public-key', 'id', auth._b64url(cred.credential_id), 'transports', cred.transports))));
+  END IF;
+  INSERT INTO auth.mfa_challenges (id, factor_id, ip_address, web_authn_session_data)
+  VALUES (cid, f.id, auth._inet(req ->> 'ip'), pg_catalog.jsonb_build_object(
+            'type', wtype, 'challenge', chal, 'rp_id', rp ->> 'rp_id', 'origins', rp -> 'origins', 'user_verification', uv));
+  UPDATE auth.mfa_factors SET last_challenged_at = pg_catalog.now() WHERE id = f.id;
+  RETURN auth._ok(pg_catalog.jsonb_build_object(
+    'id', cid, 'type', 'webauthn', 'expires_at', auth._epoch(pg_catalog.now()) + expiry,
+    'webauthn', pg_catalog.jsonb_build_object('type', wtype, 'credential_options',
+                                              pg_catalog.jsonb_build_object('publicKey', opts))));
+END $$;
+
+-- POST /factors/{id}/verify for phone and WebAuthn factors; c is an
+-- unexpired, locked challenge of f.
+CREATE FUNCTION auth._mfa_verify_other(req jsonb, s auth.sessions, u auth.users, f auth.mfa_factors, c auth.mfa_challenges)
+RETURNS auth.http_response
+LANGUAGE plpgsql AS $$
+DECLARE
+  b jsonb := req -> 'body';
+  code text := pg_catalog.btrim(COALESCE(b ->> 'code', ''));
+  ok boolean;
+  r jsonb;
+  msg text;
+BEGIN
+  PERFORM auth._mfa_check_enabled(f.factor_type, CASE WHEN f.status = 'verified' THEN 'verify' ELSE 'enroll' END);
+
+  IF f.factor_type = 'phone' THEN
+    IF c.created_at < pg_catalog.now() - pg_catalog.make_interval(secs => auth._cfg_int('sms_otp_exp')) THEN
+      DELETE FROM auth.mfa_challenges WHERE id = c.id;
+      RETURN auth._err(422, 'mfa_challenge_expired',
+        pg_catalog.format('MFA challenge %s has expired, verify against another challenge or create a new challenge.', c.id));
+    END IF;
+    ok := CASE WHEN code !~ '^[0-9]{4,10}$' THEN false
+               WHEN c.otp_code IS NULL THEN auth._sms_verify_check(f.phone, code)
+               ELSE auth._secure_eq(c.otp_code, auth._sha256(c.id::text || ':' || code)) END;
+    IF NOT ok THEN
+      UPDATE auth.mfa_challenges SET attempts = attempts + 1 WHERE id = c.id;
+      PERFORM auth._audit('verification_attempted', u, req, pg_catalog.jsonb_build_object('factor_id', f.id, 'result', 'failed'));
+      RETURN auth._err(422, 'mfa_verification_failed', 'Invalid MFA Phone code entered');
+    END IF;
+    RETURN auth._mfa_complete(req, s, u, f, c);
+  END IF;
+
+  -- WebAuthn: the challenge is single-use, whatever the outcome
+  DELETE FROM auth.mfa_challenges WHERE id = c.id;
+  BEGIN
+    r := auth._webauthn_check(f, u, c.web_authn_session_data, b -> 'webauthn');
+  EXCEPTION WHEN invalid_authorization_specification OR data_exception THEN
+    GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
+    PERFORM auth._audit('verification_attempted', u, req, pg_catalog.jsonb_build_object('factor_id', f.id, 'result', 'failed'));
+    RETURN auth._err(422, 'mfa_verification_failed',
+                     CASE WHEN msg LIKE 'webauthn: %' THEN 'WebAuthn verification failed: ' || pg_catalog.substr(msg, 11)
+                          ELSE 'WebAuthn verification failed: malformed credential response' END);
+  END;
+  IF c.web_authn_session_data ->> 'type' = 'create' THEN
+    INSERT INTO auth.mfa_webauthn_credentials (factor_id, credential_id, public_key, alg, sign_count, aaguid,
+                                               attestation_format, attestation_type, transports,
+                                               backup_eligible, backed_up, user_verified)
+    VALUES (f.id, pg_catalog.decode(r ->> 'credential_id', 'base64'), pg_catalog.decode(r ->> 'public_key', 'base64'),
+            (r ->> 'alg')::int, (r ->> 'sign_count')::bigint, (r ->> 'aaguid')::uuid, r ->> 'fmt', r ->> 'attestation_type',
+            CASE WHEN pg_catalog.jsonb_typeof(r -> 'transports') = 'array'
+                 THEN ARRAY(SELECT pg_catalog.jsonb_array_elements_text(r -> 'transports')) END,
+            ((r ->> 'flags')::int & 8) <> 0, ((r ->> 'flags')::int & 16) <> 0, ((r ->> 'flags')::int & 4) <> 0);
+  ELSE
+    UPDATE auth.mfa_webauthn_credentials
+       SET sign_count = (r ->> 'sign_count')::bigint, last_used_at = pg_catalog.now(),
+           backed_up = ((r ->> 'flags')::int & 16) <> 0
+     WHERE factor_id = f.id;
+  END IF;
+  RETURN auth._mfa_complete(req, s, u, f, c);
+END $$;
+
+CREATE FUNCTION auth._have_webauthn() RETURNS boolean
+AS 'MODULE_PATHNAME', 'pg_auth_have_webauthn'
+LANGUAGE C IMMUTABLE;
+
+CREATE FUNCTION auth._cbor_diag(cbor bytea) RETURNS text
+AS 'MODULE_PATHNAME', 'pg_auth_cbor_diag'
+LANGUAGE C IMMUTABLE STRICT;
+
+CREATE FUNCTION auth._webauthn_attestation(attestation_object bytea, client_data_hash bytea, rp_id text, require_uv boolean,
+                                           OUT credential_id bytea, OUT public_key bytea, OUT alg int,
+                                           OUT sign_count bigint, OUT aaguid uuid, OUT fmt text,
+                                           OUT attestation_type text, OUT flags int)
+AS 'MODULE_PATHNAME', 'pg_auth_webauthn_attestation'
+LANGUAGE C IMMUTABLE;
+
+CREATE FUNCTION auth._webauthn_assertion(authenticator_data bytea, client_data_hash bytea, signature bytea, rp_id text,
+                                         require_uv boolean, public_key bytea, alg int,
+                                         OUT sign_count bigint, OUT flags int)
+AS 'MODULE_PATHNAME', 'pg_auth_webauthn_assertion'
+LANGUAGE C IMMUTABLE;
 
 -- ----------------------------------------------------------------
 -- Admin API (callers whose JWT role is in admin_roles, i.e. service_role)
