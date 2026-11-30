@@ -376,12 +376,12 @@ rt_channel_system(RtChannel *ch, const char *extension, const char *status,
 
 /*
  * Send one message to the channels of a topic.  The text is formatted at
- * most once per protocol version.  accept(ch) decides per channel.
+ * most once per protocol version.  accept_fn(ch) decides per channel.
  */
 typedef bool (*RtAccept) (RtChannel *target, RtChannel *sender);
 
 static void
-rt_topic_fanout(RtTopic *t, RtChannel *sender, RtAccept accept,
+rt_topic_fanout(RtTopic *t, RtChannel *sender, RtAccept accept_fn,
 				const char *event, const char *payload)
 {
 	StringInfoData v[2];
@@ -395,7 +395,7 @@ rt_topic_fanout(RtTopic *t, RtChannel *sender, RtAccept accept,
 		RtChannel  *ch = dlist_container(RtChannel, topic_node, it.cur);
 		int			k = ch->client->vsn >= 2 ? 1 : 0;
 
-		if (accept && !accept(ch, sender))
+		if (accept_fn && !accept_fn(ch, sender))
 			continue;
 		if (!restapi_ws_alive(ch->client->ws))
 			continue;

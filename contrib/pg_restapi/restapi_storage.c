@@ -56,6 +56,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "access/xact.h"
 #include "catalog/pg_type.h"

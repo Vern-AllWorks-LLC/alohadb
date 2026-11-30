@@ -482,7 +482,7 @@ cert_from_der(const CborItem *item)
 static const char *
 packed_cert_problem(X509 *cert, const uint8 *aaguid)
 {
-	X509_NAME  *subj = X509_get_subject_name(cert);
+	const X509_NAME *subj = X509_get_subject_name(cert);
 	int			idx;
 	ASN1_OBJECT *oid;
 	const char *problem = NULL;
@@ -495,7 +495,7 @@ packed_cert_problem(X509 *cert, const uint8 *aaguid)
 	if (idx < 0)
 		return "attestation certificate subject has no OU";
 	{
-		ASN1_STRING *ou = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subj, idx));
+		const ASN1_STRING *ou = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subj, idx));
 		const char *want = "Authenticator Attestation";
 
 		if (ou == NULL || ASN1_STRING_length(ou) != (int) strlen(want) ||
@@ -518,8 +518,9 @@ packed_cert_problem(X509 *cert, const uint8 *aaguid)
 	ASN1_OBJECT_free(oid);
 	if (idx >= 0)
 	{
-		X509_EXTENSION *ext = X509_get_ext(cert, idx);
-		ASN1_OCTET_STRING *v = X509_EXTENSION_get_data(ext);
+		/* const in OpenSSL 4 (some 3.x functions still take non-const) */
+		const X509_EXTENSION *ext = X509_get_ext(cert, idx);
+		const ASN1_OCTET_STRING *v = X509_EXTENSION_get_data((X509_EXTENSION *) ext);
 		const unsigned char *d = v ? ASN1_STRING_get0_data(v) : NULL;
 
 		if (X509_EXTENSION_get_critical(ext))
