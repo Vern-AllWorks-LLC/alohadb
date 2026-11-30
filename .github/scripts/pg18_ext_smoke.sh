@@ -45,7 +45,7 @@ check "semver (types and btree opclass)" \
 # hypothetical indexes live in the session: create and use one in the same psql run
 out=$("$B/psql" -X -At -q -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM hypopg_create_index('CREATE INDEX ON hp (id)')" \
   -c "EXPLAIN SELECT * FROM hp WHERE id = 5" 2>&1) || { echo "FAIL hypopg: $out"; tail -20 "$W/server.log"; exit 1; }
-grep -q "Index.*Scan using <[0-9]*>btree_hp_id" <<<"$out" ||
+grep -q 'Index.*Scan using "\?<[0-9]*>btree_hp_id'  <<<"$out" ||
   { echo "FAIL hypopg: the planner did not use the hypothetical index"; echo "$out"; exit 1; }
 echo "ok - hypopg's hypothetical index is used by the planner"
 echo "PostgreSQL 18 extensions: ok"

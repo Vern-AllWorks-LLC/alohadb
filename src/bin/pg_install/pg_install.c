@@ -494,9 +494,21 @@ confirm(const char *question)
 {
 	char		answer[16];
 
+	bool		interactive;
+
 	if (assume_yes)
 		return true;
-	if (!isatty(fileno(stdin)))
+#ifdef WIN32
+	{
+		/* isatty() is also true for NUL: ask whether stdin is a console */
+		DWORD		mode;
+
+		interactive = GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+	}
+#else
+	interactive = isatty(fileno(stdin));
+#endif
+	if (!interactive)
 		pg_fatal("%s: use --yes to confirm when not running interactively", question);
 	printf("%s [y/N] ", question);
 	fflush(stdout);
