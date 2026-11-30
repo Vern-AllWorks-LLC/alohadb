@@ -58,6 +58,7 @@ cleanup() {
     PI --delete -y "$p" >/dev/null 2>&1
   done
   PI --restore pg_http >/dev/null 2>&1
+  PI --restore pg_trgm >/dev/null 2>&1
   "$B/pg_ctl" -D "$W/data" -m fast stop >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -76,7 +77,7 @@ expect_ok "reinstall with --force" PI -f "$W/pkgs/pi_sql.zip"
 
 # --- dependencies and in-use checks
 expect_ok "pack and install an extension that requires pi_sql" \
-  bash -c "\"$B/pg_install\" --pack \"$HERE/pi_req\" -o \"$W/pkgs/pi_req.zip\" && \"$B/pg_install\" \"$W/pkgs/pi_req.zip\""
+  "$BASH" -c "\"$B/pg_install\" --pack \"$HERE/pi_req\" -o \"$W/pkgs/pi_req.zip\" && \"$B/pg_install\" \"$W/pkgs/pi_req.zip\""
 expect_fail "an extension in use cannot be removed" "is in use" PI --remove pi_sql
 sql "DROP EXTENSION pi_sql" >/dev/null
 expect_fail "an extension another one requires cannot be removed" "requires" PI --remove pi_sql
@@ -89,7 +90,7 @@ grep -q "^pi_sql .*removed" <<<"$out" && ok "--list shows removed extensions" ||
 expect_ok "restore" PI --restore pi_sql pi_req
 expect_eq "a restored extension works" "$(sql 'CREATE EXTENSION pi_req CASCADE; SELECT pi_req_answer()')" 43
 out=$(PI --list --unused 2>&1)
-! grep -q "^pi_sql " <<<"$out" && grep -q "^pg_http " <<<"$out" &&
+! grep -q "^pi_sql " <<<"$out" && grep -q "^pg_trgm " <<<"$out" &&
   ok "--list --unused lists only unused extensions" || { bad "--list --unused lists only unused extensions"; show "$out"; }
 sql "DROP EXTENSION pi_req, pi_sql" >/dev/null
 expect_fail "--delete asks for confirmation" "use --yes" PI --delete pi_req </dev/null
@@ -97,7 +98,7 @@ expect_ok "delete permanently" PI --delete -y pi_req pi_sql
 [ ! -e "$SHARE/extension/pi_sql.control" ] && [ ! -e "$SHARE/pg_install/packages/pi_sql.receipt" ] &&
   ok "deleted files are gone" || bad "deleted files are gone"
 out=$(PI --remove --all-unused -n 2>&1)
-grep -q "pg_http" <<<"$out" && ! grep -q "plpgsql" <<<"$out" &&
+grep -q "pg_trgm" <<<"$out" && ! grep -q "plpgsql" <<<"$out" &&
   ok "--all-unused picks unused extensions only" || { bad "--all-unused picks unused extensions only"; show "$out"; }
 
 sql "ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'" >/dev/null && restart
@@ -107,9 +108,9 @@ sql "ALTER ROLE CURRENT_USER SET session_preload_libraries = 'pg_stat_statements
 expect_fail "a library preloaded for a role keeps its extension" "preloaded" PI --remove pg_stat_statements
 sql "ALTER ROLE CURRENT_USER RESET session_preload_libraries" >/dev/null
 sql "CREATE DATABASE closed" >/dev/null && sql "ALTER DATABASE closed WITH ALLOW_CONNECTIONS false" >/dev/null
-expect_fail "databases that cannot be checked block removal" "do not allow connections" PI --remove pg_http
-expect_ok "--force skips them" PI --remove --force pg_http
-expect_ok "and restore" PI --restore pg_http
+expect_fail "databases that cannot be checked block removal" "do not allow connections" PI --remove pg_trgm
+expect_ok "--force skips them" PI --remove --force pg_trgm
+expect_ok "and restore" PI --restore pg_trgm
 sql "DROP DATABASE closed" >/dev/null
 
 # --- built-ins that share a library are one unit
@@ -130,11 +131,11 @@ expect_ok "restoring brings the whole group back" PI --restore pi_grp_a
 rm -f "$SHARE/extension/pi_grp_"* "$LIB/pi_grp_lib$DLSUFFIX"
 
 # --- a removed built-in that an upgrade brought back can be removed again
-expect_ok "remove pg_http" PI --remove pg_http
-cp "$SHARE/pg_install/removed/pg_http/files/share/extension/"* "$SHARE/extension/"
-cp "$SHARE/pg_install/removed/pg_http/files/lib/"* "$LIB/"
-expect_ok "removing it again replaces the older removed copy" PI --remove pg_http
-expect_ok "restore it" PI --restore pg_http
+expect_ok "remove pg_trgm" PI --remove pg_trgm
+cp "$SHARE/pg_install/removed/pg_trgm/files/share/extension/"* "$SHARE/extension/"
+cp "$SHARE/pg_install/removed/pg_trgm/files/lib/"* "$LIB/"
+expect_ok "removing it again replaces the older removed copy" PI --remove pg_trgm
+expect_ok "restore it" PI --restore pg_trgm
 
 # --- upgrades
 mkdir -p "$W/multi1/extension" "$W/multi2/extension"
@@ -151,18 +152,23 @@ expect_ok "once unused it can" PI "$W/pkgs/multi2.zip"
   ok "the upgrade dropped the old extension's files" || bad "the upgrade dropped the old extension's files"
 expect_ok "delete the package" PI --delete -y pi_multi
 
-# --- conflict list
+# --- conflict list (pg_http is not built on every platform)
+HAVE_PG_HTTP=0
+[ -e "$SHARE/extension/pg_http.control" ] && HAVE_PG_HTTP=1
+if [ $HAVE_PG_HTTP = 1 ]; then
 expect_ok "pack a stand-in for pgsql-http" PI --pack "$HERE/fake_http" -o "$W/pkgs/http.zip"
 expect_fail "a package conflicting with a built-in is refused" "conflicts with the built-in extension \"pg_http\"" PI "$W/pkgs/http.zip"
 cp "$HERE/fake_http/extension/"* "$SHARE/extension/"
 expect_fail "the server refuses CREATE EXTENSION of a conflicting extension" \
   "conflicts with the built-in extension \"pg_http\"" sql "CREATE EXTENSION http"
 rm -f "$SHARE/extension/http.control" "$SHARE/extension/http--1.6.sql"
+fi
 expect_ok "pack a stand-in for pgvector" PI --pack "$HERE/fake_vector" -o "$W/pkgs/vector.zip"
 expect_fail "a package conflicting with the core server is refused" "conflicts with the AlohaDB core server" PI "$W/pkgs/vector.zip"
 cp "$HERE/fake_vector/extension/"* "$SHARE/extension/"
 expect_fail "the server refuses CREATE EXTENSION vector" "conflicts with the AlohaDB core server" sql "CREATE EXTENSION vector"
 rm -f "$SHARE/extension/vector.control" "$SHARE/extension/vector--0.8.1.sql"
+if [ $HAVE_PG_HTTP = 1 ]; then
 expect_ok "remove the built-in pg_http" PI --remove pg_http
 expect_ok "then the conflicting package installs" PI "$W/pkgs/http.zip"
 expect_eq "and works" "$(sql 'CREATE EXTENSION http; SELECT http_version()')" "fake http"
@@ -171,6 +177,9 @@ sql "DROP EXTENSION http" >/dev/null
 expect_ok "delete the package" PI --delete -y http
 expect_ok "restore the built-in" PI --restore pg_http
 expect_eq "the built-in works again" "$(sql 'CREATE EXTENSION pg_http; SELECT count(*) > 0 FROM pg_proc WHERE proname = '"'"'http_get'"'"'; DROP EXTENSION pg_http')" t
+else
+  echo "# pg_http is not built here: skipping the tests that need a removable conflicting built-in"
+fi
 
 # --- bad packages
 PY3=$(command -v python3 || command -v python || true)
@@ -213,6 +222,7 @@ if [ "${SKIP_BUILD:-}" != 1 ]; then
     "hello, world (built for 21)|pair|5|9"
   expect_fail "a library in use keeps its extension" "is in use" PI --remove pi_hello
   # a conflicting library in shared_preload_libraries must not stop the server
+  if [ $HAVE_PG_HTTP = 1 ]; then
   cp "$LIB/pi_hello$DLSUFFIX" "$LIB/http$DLSUFFIX"
   sql "ALTER SYSTEM SET shared_preload_libraries = 'http'" >/dev/null
   if restart; then ok "a conflicting preload library does not stop the server"; else bad "a conflicting preload library does not stop the server"; fi
@@ -220,6 +230,7 @@ if [ "${SKIP_BUILD:-}" != 1 ]; then
     ok "it is reported in the log" || bad "it is reported in the log"
   sql "ALTER SYSTEM RESET shared_preload_libraries" >/dev/null && restart
   rm -f "$LIB/http$DLSUFFIX"
+  fi
   sql "DROP EXTENSION pi_hello" >/dev/null
   expect_ok "remove the C extension" PI --remove pi_hello
   [ ! -e "$LIB/pi_hello$DLSUFFIX" ] && ok "its library was set aside" || bad "its library was set aside"

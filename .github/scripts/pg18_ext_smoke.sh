@@ -28,7 +28,7 @@ pack() {  # pack NAME LIBNAME
 }
 check() {  # check DESCRIPTION SQL EXPECTED
   local got
-  got=$("$B/psql" -X -At -v ON_ERROR_STOP=1 -c "$2" 2>&1) || { echo "FAIL $1: $got"; tail -20 "$W/server.log"; exit 1; }
+  got=$("$B/psql" -X -At -q -v ON_ERROR_STOP=1 -c "$2" 2>&1) || { echo "FAIL $1: $got"; tail -20 "$W/server.log"; exit 1; }
   [ "$got" = "$3" ] || { echo "FAIL $1: expected [$3], got [$got]"; exit 1; }
   echo "ok - $1"
 }
@@ -40,10 +40,10 @@ check "ip4r (types and GiST opclass)" \
   "CREATE EXTENSION ip4r; CREATE TABLE ips (r ip4r); INSERT INTO ips SELECT ('10.0.' || g || '.0/24')::ip4r FROM generate_series(0, 200) g; CREATE INDEX ON ips USING gist (r); SET enable_seqscan = off; SELECT count(*) FROM ips WHERE r >>= '10.0.7.9'" 1
 check "semver (types and btree opclass)" \
   "CREATE EXTENSION semver; SELECT max(v)::text FROM (VALUES ('1.2.3'::semver), ('1.10.0'), ('1.9.9-beta')) t(v)" 1.10.0
-"$B/psql" -X -At -v ON_ERROR_STOP=1 -c "CREATE EXTENSION hypopg" \
+"$B/psql" -X -At -q -v ON_ERROR_STOP=1 -c "CREATE EXTENSION hypopg" \
   -c "CREATE TABLE hp AS SELECT g AS id FROM generate_series(1, 100000) g" -c "ANALYZE hp" >/dev/null
 # hypothetical indexes live in the session: create and use one in the same psql run
-out=$("$B/psql" -X -At -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM hypopg_create_index('CREATE INDEX ON hp (id)')" \
+out=$("$B/psql" -X -At -q -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM hypopg_create_index('CREATE INDEX ON hp (id)')" \
   -c "EXPLAIN SELECT * FROM hp WHERE id = 5" 2>&1) || { echo "FAIL hypopg: $out"; tail -20 "$W/server.log"; exit 1; }
 grep -q "Index.*Scan using <[0-9]*>btree_hp_id" <<<"$out" ||
   { echo "FAIL hypopg: the planner did not use the hypothetical index"; echo "$out"; exit 1; }
