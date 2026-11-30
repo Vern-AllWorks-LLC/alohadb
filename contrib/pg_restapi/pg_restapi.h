@@ -247,6 +247,10 @@ extern bool restapi_jwt_verify(const char *token, char **role, char **claims, co
 extern char *restapi_jwt_sign(const char *payload_json, const char *secret);
 extern RestApiResponse *restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt);
 
+/* Supabase-compatible /auth/v1, served by pg_auth (restapi_auth.c) */
+extern RestApiResponse *restapi_handle_auth(RestApiRequest *req, RestApiConn *conn,
+											MemoryContext resp_cxt);
+
 /* ----------------------------------------------------------------
  * Supabase-compatible Storage API at /storage/v1 (restapi_storage.c)
  * ---------------------------------------------------------------- */

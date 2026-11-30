@@ -16,7 +16,8 @@ OBJS = \
 	restapi_storage.o \
 	restapi_multipart.o \
 	restapi_postgrest.o \
-	restapi_pgrst_parse.o
+	restapi_pgrst_parse.o \
+	restapi_auth.o
 
 EXTENSION = pg_restapi
 DATA = pg_restapi--1.0.sql pg_restapi--1.0--1.1.sql pg_restapi--1.1--1.2.sql

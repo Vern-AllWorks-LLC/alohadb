@@ -95,6 +95,10 @@ http_status_reason(int status)
 			return "No Content";
 		case 206:
 			return "Partial Content";
+		case 302:
+			return "Found";
+		case 303:
+			return "See Other";
 		case 304:
 			return "Not Modified";
 		case 300:
@@ -123,6 +127,10 @@ http_status_reason(int status)
 			return "Unsupported Media Type";
 		case 416:
 			return "Range Not Satisfiable";
+		case 422:
+			return "Unprocessable Content";
+		case 429:
+			return "Too Many Requests";
 		case 431:
 			return "Request Header Fields Too Large";
 		case 500:
@@ -1120,6 +1128,8 @@ restapi_process_conn(RestApiConn *conn)
 		resp = restapi_handle_rpc(&req, work_cxt);
 	else if (strncmp(req.path, RESTAPI_STORAGE_PREFIX, strlen(RESTAPI_STORAGE_PREFIX)) == 0)
 		resp = restapi_handle_storage(&req, work_cxt);
+	else if (strncmp(req.path, "/auth/v1", 8) == 0)
+		resp = restapi_handle_auth(&req, conn, work_cxt);
 	else
 		resp = restapi_run_table_request(&req, work_cxt);
 	/* a HEAD response carries the headers of the GET response only */

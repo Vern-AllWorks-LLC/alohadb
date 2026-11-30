@@ -48,6 +48,7 @@ subdir('pg_approx')
 if host_system != 'windows'
   subdir('pg_branch')
 endif
+subdir('pg_auth')
 subdir('pg_cache')
 subdir('pg_kv')
 subdir('pg_agenttrace')
