@@ -281,7 +281,7 @@ Values follow Cypher semantics: comparing values of different types yields `null
 - `SET n.p = expr`, `SET n += {map}`, `SET n = {map}`, and `REMOVE n.p` (sets the column to NULL). These work on relationships too.
 - `DELETE` and `DETACH DELETE` of nodes, relationships, paths and lists of them. Deleting a node that still has relationships is an error; DETACH removes them first, across every edge label that references the vertex label.
 - Named paths `p = (a)-[*]->(b)` return `{"nodes": [...], "relationships": [...]}`, with `length(p)`, `nodes(p)` and `relationships(p)`. List comprehensions `[x IN list WHERE pred | expr]` are supported.
-- `shortestPath((a)-[:T*..6]->(b))` and `allShortestPaths(...)`: an unweighted breadth-first search that honours direction, types, `as_of` and row-level security (hidden vertices are skipped). The hop limit is the pattern's upper bound, else `pg_graph.cypher_max_hops`. Use `graph_dijkstra()` for weighted paths.
+- `shortestPath((a)-[:T*..6]->(b))` and `allShortestPaths(...)`: an unweighted breadth-first search that honours direction, types, `as_of` and row-level security (hidden vertices are skipped). The hop limit is the pattern's upper bound, else `pg_graph.cypher_max_hops`. Use `graph_shortest_path()` for weighted paths.
 
 ```sql
 SELECT * FROM graph_cypher_exec('social', 'CREATE (:person {name: $n})', '{"n": "Ada"}');
