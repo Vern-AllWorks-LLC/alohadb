@@ -68,7 +68,7 @@ S3_COUNT_CMD="$VENV/bin/python $DIR/s3_fake.py count $EP $BUCKET $PREFIX" \
 s3conf || exit 1      # test_storage_http.sh resets the backend
 
 # ---- S3-specific
-export SB_URL=http://127.0.0.1:$HTTP
+export SB_URL=${RESTAPI_URL:-http://127.0.0.1:$HTTP}   # https: also set NODE_EXTRA_CA_CERTS and CURL_CA_BUNDLE
 export SB_SERVICE=$(q "SELECT pg_restapi_jwt_sign(jsonb_build_object('role', 'service_role', 'exp', extract(epoch FROM now())::bigint + 3600))")
 NODE_PATH=$NODE_MODULES node "$DIR/test_storage_s3.js" main || fail=1
 key=$(q "SELECT '$PREFIX' || substr(id::text, 1, 2) || '/' || id || '/' || version FROM storage.objects WHERE bucket_id = 's3only' AND name = 'mp.bin'")
