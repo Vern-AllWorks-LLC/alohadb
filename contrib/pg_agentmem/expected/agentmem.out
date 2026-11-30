@@ -199,7 +199,7 @@ SELECT (SELECT string_agg(content, ', ') FROM agentmem_recall(tenant_id => 'acme
 SELECT agentmem_update(:v1, 'The launch is cancelled');
 ERROR:  memory 10 is not current (it was superseded by memory 12)
 HINT:  Supersede the current version (see agentmem_history()).
-CONTEXT:  PL/pgSQL function agentmem_remember(text,text,text,text,text,text,jsonb,jsonb,vector,real,bigint,jsonb,timestamp with time zone) line 28 at RAISE
+CONTEXT:  PL/pgSQL function agentmem__remember_impl(text,text,text,text,text,text,jsonb,jsonb,vector,real,bigint,jsonb,timestamp with time zone) line 28 at RAISE
 PL/pgSQL function agentmem_update(bigint,text,jsonb,vector,real,text,jsonb,jsonb) line 10 at RETURN
 -- ---------------- forget ----------------
 SELECT agentmem_forget(:v3) AS forgotten;

@@ -1,0 +1,424 @@
+--
+-- pg_agentmem 1.2: tenant-bound roles (RLS), ingest queue, traces -> memory
+--
+SET timezone = 'UTC';
+-- deterministic extractor: the JSON after "EXTRACT:" in the input
+CREATE OR REPLACE FUNCTION api_extractor(input text, ctx jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF input LIKE '%FAIL%' THEN
+        RAISE EXCEPTION 'extractor failure for test';
+    END IF;
+    RETURN COALESCE(substring(input FROM 'EXTRACT: ([^\n]*)')::jsonb, '{"memories": [], "relations": []}');
+END $$;
+-- run a statement, report its error with digits masked
+CREATE OR REPLACE FUNCTION api_try(sql text) RETURNS text
+LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+    EXECUTE sql INTO r;
+    RETURN 'ok: ' || COALESCE(r, 'null');
+EXCEPTION WHEN OTHERS THEN
+    RETURN 'error ' || SQLSTATE || ': ' || regexp_replace(SQLERRM, '\d+', 'N', 'g');
+END $$;
+GRANT EXECUTE ON FUNCTION api_extractor(text, jsonb) TO PUBLIC;
+SELECT agentmem_configure(extractor => 'api_extractor') ->> 'extractor' AS extractor;
+      extractor       
+----------------------
+ public.api_extractor
+(1 row)
+
+-- ---------------- tenant-bound roles ----------------
+CREATE ROLE am_acme;
+CREATE ROLE am_globex;
+CREATE ROLE am_reader;
+SELECT agentmem_grant('am_acme', 'apiacme');
+ agentmem_grant 
+----------------
+ 
+(1 row)
+
+SELECT agentmem_grant('am_globex', 'apiglobex');
+ agentmem_grant 
+----------------
+ 
+(1 row)
+
+SELECT agentmem_grant('am_reader', 'apiacme', read_only => true);
+ agentmem_grant 
+----------------
+ 
+(1 row)
+
+SELECT role, tenant_id FROM agentmem_role_tenants WHERE role::text LIKE 'am_%' ORDER BY role;
+   role    | tenant_id 
+-----------+-----------
+ am_acme   | apiacme
+ am_globex | apiglobex
+ am_reader | apiacme
+(3 rows)
+
+-- world knowledge (global) written by the owner
+SELECT agentmem_remember(content => 'Paris is the capital of France', kind => 'fact') AS world \gset
+SET ROLE am_acme;
+-- tenant_id defaults to the bound tenant
+SELECT agentmem_remember(user_id => 'ann', content => 'Ann prefers rooibos', entities => '["Ann"]') AS acme_m \gset
+SELECT tenant_id, user_id, content FROM agentmem_memories WHERE tenant_id IS NOT NULL OR id = :world ORDER BY id;
+ tenant_id | user_id |            content             
+-----------+---------+--------------------------------
+           |         | Paris is the capital of France
+ apiacme   | ann     | Ann prefers rooibos
+(2 rows)
+
+-- another tenant is refused
+SELECT agentmem_remember(tenant_id => 'apiglobex', content => 'sneaky');
+ERROR:  role "am_acme" is bound to tenant "apiacme"
+CONTEXT:  PL/pgSQL function agentmem__tenant(text) line 8 at RAISE
+SELECT agentmem_link('Ann', 'likes', 'Tea') IS NOT NULL AS linked;
+ linked 
+--------
+ t
+(1 row)
+
+SELECT name FROM agentmem_entities WHERE tenant_id IS NOT NULL ORDER BY name;
+ name 
+------
+ Ann
+ Tea
+(2 rows)
+
+-- global rows are readable but not writable
+SELECT api_try(format('SELECT agentmem_update(%s, %L)', :world, 'Paris is a city'));
+               api_try                
+--------------------------------------
+ error P0001: memory N does not exist
+(1 row)
+
+SELECT agentmem_forget(:world);
+ agentmem_forget 
+-----------------
+ f
+(1 row)
+
+UPDATE agentmem_memories SET importance = 1 WHERE id = :world;
+SELECT content, importance FROM agentmem_memories WHERE id = :world;
+            content             | importance 
+--------------------------------+------------
+ Paris is the capital of France |        0.5
+(1 row)
+
+-- sees only its own binding
+SELECT count(*) AS bindings_visible FROM agentmem_role_tenants;
+ bindings_visible 
+------------------
+                1
+(1 row)
+
+RESET ROLE;
+SET ROLE am_globex;
+SELECT agentmem_remember(user_id => 'gus', content => 'Gus likes coffee') AS globex_m \gset
+SELECT tenant_id, content FROM agentmem_memories WHERE tenant_id IS NOT NULL OR id = :world ORDER BY id;
+ tenant_id |            content             
+-----------+--------------------------------
+           | Paris is the capital of France
+ apiglobex | Gus likes coffee
+(2 rows)
+
+-- acme's memory is invisible: recall, history, update and forget see nothing
+SELECT count(*) FROM agentmem_recall(query => 'Ann rooibos');
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM agentmem_history(:acme_m);
+ count 
+-------
+     0
+(1 row)
+
+SELECT api_try(format('SELECT agentmem_update(%s, %L)', :acme_m, 'Ann prefers coffee'));
+               api_try                
+--------------------------------------
+ error P0001: memory N does not exist
+(1 row)
+
+SELECT agentmem_forget(:acme_m);
+ agentmem_forget 
+-----------------
+ f
+(1 row)
+
+SELECT count(*) AS acme_links_visible FROM agentmem_memory_entities WHERE memory_id = :acme_m;
+ acme_links_visible 
+--------------------
+                  0
+(1 row)
+
+SELECT count(*) AS tenant_relations_visible FROM agentmem_entity_relations r
+  JOIN agentmem_entities e ON e.id = r.src_id WHERE e.tenant_id IS NOT NULL;
+ tenant_relations_visible 
+--------------------------
+                        0
+(1 row)
+
+RESET ROLE;
+SET ROLE am_reader;
+SELECT content FROM agentmem_recall(query => 'rooibos', read_only => true);
+       content       
+---------------------
+ Ann prefers rooibos
+(1 row)
+
+SELECT agentmem_remember(content => 'readers cannot write');
+ERROR:  permission denied for table agentmem_memories
+CONTEXT:  SQL statement "SELECT *        FROM public.agentmem_memories x
+     WHERE x.content_hash = h AND x.valid_to IS NULL
+       AND x.tenant_id IS NOT DISTINCT FROM t AND x.user_id IS NOT DISTINCT FROM u
+       AND x.agent_id IS NOT DISTINCT FROM a AND x.session_id IS NOT DISTINCT FROM s
+     FOR UPDATE"
+PL/pgSQL function agentmem__remember_impl(text,text,text,text,text,text,jsonb,jsonb,vector,real,bigint,jsonb,timestamp with time zone) line 42 at SQL statement
+RESET ROLE;
+-- the owner (unbound) still sees everything
+SELECT tenant_id, content FROM agentmem_memories WHERE id IN (:world, :acme_m, :globex_m) ORDER BY id;
+ tenant_id |            content             
+-----------+--------------------------------
+           | Paris is the capital of France
+ apiacme   | Ann prefers rooibos
+ apiglobex | Gus likes coffee
+(3 rows)
+
+-- ---------------- queue ----------------
+SET ROLE am_acme;
+SELECT agentmem_enqueue('Ann: I moved to Rome. EXTRACT: {"memories": [{"action": "add", "id": 0, "content": "Ann lives in Rome", "kind": "fact", "importance": 0.6, "entities": [{"name": "Ann", "kind": "person"}], "reason": "moved"}], "relations": [{"action": "add", "id": 0, "source": "Ann", "relation": "lives_in", "target": "Rome"}]}',
+                        user_id => 'ann', source => '{"conversation": "q1"}') AS q1 \gset
+SELECT agentmem_enqueue('this one will FAIL', user_id => 'ann') AS q2 \gset
+SELECT agentmem_enqueue(messages => '[{"role": "user", "content": "EXTRACT: {\"memories\": [], \"relations\": []}"}]', user_id => 'ann',
+                        not_before => now() + interval '1 hour') AS q3 \gset
+SELECT agentmem_enqueue(tenant_id => 'apiglobex', input => 'x');
+ERROR:  role "am_acme" is bound to tenant "apiacme"
+CONTEXT:  PL/pgSQL function agentmem__tenant(text) line 8 at RAISE
+SQL statement "INSERT INTO public.agentmem_ingest_queue AS q
+           (tenant_id, user_id, agent_id, session_id, input, messages, source, observed_at, instructions, not_before)
+    VALUES (public.agentmem__tenant(tenant_id), user_id, agent_id, session_id, input, messages,
+            COALESCE(source, '{}'), observed_at, instructions, COALESCE(not_before, pg_catalog.now()))
+    RETURNING q.id"
+PL/pgSQL function agentmem_enqueue(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,timestamp with time zone) line 15 at SQL statement
+SELECT agentmem_enqueue(input => '  ');
+ERROR:  nothing to enqueue: input and messages are both empty
+CONTEXT:  PL/pgSQL function agentmem_enqueue(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,timestamp with time zone) line 7 at RAISE
+RESET ROLE;
+SET ROLE am_globex;
+SELECT count(*) AS globex_sees_queue FROM agentmem_ingest_queue;
+ globex_sees_queue 
+-------------------
+                 0
+(1 row)
+
+RESET ROLE;
+SELECT status, items FROM agentmem_queue_stats();
+ status  | items 
+---------+-------
+ pending |     3
+(1 row)
+
+-- processed by the owner (as a pg_cronjobs job would)
+SELECT queue_id = :q1 AS is_q1, status, actions, error FROM agentmem_process_queue(10) ORDER BY queue_id;
+ is_q1 | status  | actions |           error            
+-------+---------+---------+----------------------------
+ t     | done    |       2 | 
+ f     | pending |       0 | extractor failure for test
+(2 rows)
+
+SELECT id = :q1 AS is_q1, status, attempts, last_error IS NOT NULL AS has_error,
+       not_before > now() AS backed_off, jsonb_array_length(result) AS actions
+  FROM agentmem_ingest_queue WHERE id IN (:q1, :q2, :q3) ORDER BY id;
+ is_q1 | status  | attempts | has_error | backed_off | actions 
+-------+---------+----------+-----------+------------+---------
+ t     | done    |        1 | f         | f          |       2
+ f     | pending |        1 | t         | t          |        
+ f     | pending |        0 | f         | t          |        
+(3 rows)
+
+SELECT content, source - 'queue_id' AS source, source ? 'queue_id' AS has_queue_id
+  FROM agentmem_memories WHERE content = 'Ann lives in Rome';
+      content      |                      source                      | has_queue_id 
+-------------------+--------------------------------------------------+--------------
+ Ann lives in Rome | {"via": "agentmem_ingest", "conversation": "q1"} | t
+(1 row)
+
+-- the failing item is retried until max_attempts, then marked failed
+UPDATE agentmem_ingest_queue SET not_before = now() WHERE id = :q2;
+SELECT status FROM agentmem_process_queue(10, max_attempts => 2);
+ status 
+--------
+ failed
+(1 row)
+
+SELECT status, attempts FROM agentmem_ingest_queue WHERE id = :q2;
+ status | attempts 
+--------+----------
+ failed |        2
+(1 row)
+
+-- not yet due
+SELECT count(*) AS processed FROM agentmem_process_queue(10);
+ processed 
+-----------
+         0
+(1 row)
+
+SELECT agentmem_purge_queue('0 seconds') AS purged_done;
+ purged_done 
+-------------
+           1
+(1 row)
+
+SELECT agentmem_purge_queue('0 seconds', include_failed => true) AS purged_failed;
+ purged_failed 
+---------------
+             1
+(1 row)
+
+SELECT status, items FROM agentmem_queue_stats();
+ status  | items 
+---------+-------
+ pending |     1
+(1 row)
+
+-- ---------------- message formats ----------------
+SELECT agentmem__render_messages('[{"role": "user", "parts": [{"type": "text", "content": "hi"}, {"type": "image", "content": "x"}]},
+                                   {"role": "assistant", "parts": [{"type": "text", "content": "hello"}]}]');
+ agentmem__render_messages 
+---------------------------
+ user: hi                 +
+ assistant: hello
+(1 row)
+
+SELECT agentmem__render_messages('"[{\"role\": \"user\", \"content\": \"as a string\"}]"');
+ agentmem__render_messages 
+---------------------------
+ user: as a string
+(1 row)
+
+SELECT agentmem__span_messages('{"gen_ai.input.messages": "[{\"role\": \"user\", \"parts\": [{\"type\": \"text\", \"content\": \"Q\"}]}]",
+                                 "gen_ai.output.messages": [{"role": "assistant", "parts": [{"type": "text", "content": "A"}]}]}');
+                                                       agentmem__span_messages                                                       
+-------------------------------------------------------------------------------------------------------------------------------------
+ [{"role": "user", "parts": [{"type": "text", "content": "Q"}]}, {"role": "assistant", "parts": [{"type": "text", "content": "A"}]}]
+(1 row)
+
+SELECT agentmem__span_messages('{"gen_ai.prompt.1.role": "user", "gen_ai.prompt.1.content": "second",
+                                 "gen_ai.prompt.0.role": "system", "gen_ai.prompt.0.content": "first",
+                                 "gen_ai.completion.0.content": "answer"}');
+                                                   agentmem__span_messages                                                   
+-----------------------------------------------------------------------------------------------------------------------------
+ [{"role": "system", "content": "first"}, {"role": "user", "content": "second"}, {"role": "assistant", "content": "answer"}]
+(1 row)
+
+-- ---------------- traces -> memory ----------------
+CREATE EXTENSION pg_agenttrace;
+SET agenttrace.auto_partition_past_days = 100000;
+SELECT agenttrace.agenttrace_ingest_otlp(jsonb_build_object('resourceSpans', jsonb_build_array(jsonb_build_object(
+  'resource', jsonb_build_object('attributes', jsonb_build_array(
+      jsonb_build_object('key', 'service.name', 'value', jsonb_build_object('stringValue', 'bot')))),
+  'scopeSpans', jsonb_build_array(jsonb_build_object('spans', jsonb_build_array(
+    jsonb_build_object('traceId', '0af7651916cd43dd8448eb211c80319c', 'spanId', '00f067aa0ba902b7', 'name', 'chat m', 'kind', 3,
+      'startTimeUnixNano', ((extract(epoch FROM now() - interval '1 hour') * 1e9)::bigint)::text,
+      'endTimeUnixNano', ((extract(epoch FROM now() - interval '59 minutes') * 1e9)::bigint)::text,
+      'attributes', jsonb_build_array(
+        jsonb_build_object('key', 'gen_ai.operation.name', 'value', jsonb_build_object('stringValue', 'chat')),
+        jsonb_build_object('key', 'gen_ai.conversation.id', 'value', jsonb_build_object('stringValue', 'conv-1')),
+        jsonb_build_object('key', 'gen_ai.agent.name', 'value', jsonb_build_object('stringValue', 'helper')),
+        jsonb_build_object('key', 'user.id', 'value', jsonb_build_object('stringValue', 'tim')),
+        jsonb_build_object('key', 'gen_ai.input.messages', 'value', jsonb_build_object('stringValue',
+          '[{"role": "user", "parts": [{"type": "text", "content": "I am Tim. EXTRACT: {\"memories\": [{\"action\": \"add\", \"id\": 0, \"content\": \"Tim is a pilot\", \"kind\": \"fact\", \"importance\": 0.5, \"entities\": [], \"reason\": \"job\"}], \"relations\": []}"}]}]')),
+        jsonb_build_object('key', 'gen_ai.output.messages', 'value', jsonb_build_object('stringValue',
+          '[{"role": "assistant", "parts": [{"type": "text", "content": "Hi Tim"}]}]'))))))))))) AS spans;
+ spans 
+-------
+     1
+(1 row)
+
+SELECT agentmem_enqueue_from_traces(tenant_id => 'apiacme', idle => '5 minutes') AS queued;
+ queued 
+--------
+      1
+(1 row)
+
+-- nothing new: not queued again
+SELECT agentmem_enqueue_from_traces(tenant_id => 'apiacme', idle => '5 minutes') AS queued_again;
+ queued_again 
+--------------
+            0
+(1 row)
+
+SELECT tenant_id, user_id, agent_id, source ->> 'conversation_id' AS conversation,
+       agentmem__render_messages(messages) AS transcript
+  FROM agentmem_ingest_queue WHERE status = 'pending' AND source ? 'conversation_id';
+ tenant_id | user_id | agent_id | conversation |                                                                                      transcript                                                                                       
+-----------+---------+----------+--------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ apiacme   | tim     | helper   | conv-1       | user: I am Tim. EXTRACT: {"memories": [{"action": "add", "id": 0, "content": "Tim is a pilot", "kind": "fact", "importance": 0.5, "entities": [], "reason": "job"}], "relations": []}+
+           |         |          |              | assistant: Hi Tim
+(1 row)
+
+SELECT status, actions, error FROM agentmem_process_queue(10);
+ status | actions | error 
+--------+---------+-------
+ done   |       1 | 
+(1 row)
+
+SELECT tenant_id, user_id, agent_id, content, source ->> 'conversation_id' AS conversation
+  FROM agentmem_memories WHERE content = 'Tim is a pilot';
+ tenant_id | user_id | agent_id |    content     | conversation 
+-----------+---------+----------+----------------+--------------
+ apiacme   | tim     | helper   | Tim is a pilot | conv-1
+(1 row)
+
+-- a bound role can only queue its own tenant's conversations
+SET ROLE am_globex;
+SELECT agentmem_enqueue_from_traces(tenant_id => 'apiacme');
+ERROR:  role "am_globex" is bound to tenant "apiglobex"
+CONTEXT:  PL/pgSQL function agentmem__tenant(text) line 8 at RAISE
+PL/pgSQL function agentmem_enqueue_from_traces(text,interval,interval,integer,text) line 5 during statement block local variable initialization
+RESET ROLE;
+-- ---------------- schedule ----------------
+SELECT agentmem_schedule();      -- pg_cronjobs is not installed here
+ERROR:  agentmem_schedule needs the pg_cronjobs extension in this database
+HINT:  Or call agentmem_process_queue() from your own scheduler.
+CONTEXT:  PL/pgSQL function agentmem_schedule(text,integer,boolean,text) line 11 at RAISE
+-- ---------------- cleanup ----------------
+SELECT agentmem_revoke('am_acme');
+ agentmem_revoke 
+-----------------
+ 
+(1 row)
+
+SELECT agentmem_revoke('am_globex');
+ agentmem_revoke 
+-----------------
+ 
+(1 row)
+
+SELECT agentmem_revoke('am_reader');
+ agentmem_revoke 
+-----------------
+ 
+(1 row)
+
+SELECT count(*) AS bindings_left FROM agentmem_role_tenants WHERE role::text LIKE 'am_%';
+ bindings_left 
+---------------
+             0
+(1 row)
+
+REVOKE EXECUTE ON FUNCTION api_extractor(text, jsonb) FROM PUBLIC;
+DROP ROLE am_acme;
+DROP ROLE am_globex;
+DROP ROLE am_reader;
+SELECT agentmem_configure(extractor => '') ->> 'extractor' AS extractor;
+ extractor 
+-----------
+ 
+(1 row)
+

@@ -264,20 +264,24 @@ SELECT action, regexp_replace(coalesce(reason, ''), '\d+', 'N') AS reason
 -- ---------------- errors ----------------
 SELECT * FROM agentmem_ingest('   ');
 ERROR:  nothing to ingest: input and messages are both empty
-CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 39 at RAISE
+CONTEXT:  PL/pgSQL function agentmem__ingest_impl(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 39 at RAISE
+SQL function "agentmem_ingest" statement 1
 SELECT * FROM agentmem_ingest('EXTRACT: [1, 2]');
 ERROR:  extractor public.test_extractor returned an invalid result
 DETAIL:  [1, 2]
 HINT:  Expected {"memories": [...], "relations": [...]}; see agentmem_extraction_schema().
-CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 103 at RAISE
+CONTEXT:  PL/pgSQL function agentmem__ingest_impl(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 103 at RAISE
+SQL function "agentmem_ingest" statement 1
 SELECT * FROM agentmem_ingest('EXTRACT: {"memories": {"a": 1}}');
 ERROR:  extractor public.test_extractor returned an invalid result
 DETAIL:  {"memories": {"a": 1}}
 HINT:  Expected {"memories": [...], "relations": [...]}; see agentmem_extraction_schema().
-CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 103 at RAISE
+CONTEXT:  PL/pgSQL function agentmem__ingest_impl(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 103 at RAISE
+SQL function "agentmem_ingest" statement 1
 SELECT * FROM agentmem_ingest(messages => '{"role": "user"}');
 ERROR:  messages must be a jsonb array of {"role": ..., "content": ...} objects
-CONTEXT:  PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 33 at RAISE
+CONTEXT:  PL/pgSQL function agentmem__ingest_impl(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 33 at RAISE
+SQL function "agentmem_ingest" statement 1
 -- the built-in LLM extractor needs pg_nl2sql
 SELECT agentmem_configure(extractor => '') ->> 'extractor' AS extractor;
  extractor 
@@ -289,4 +293,5 @@ SELECT * FROM agentmem_ingest('hello', tenant_id => 'ingest');
 ERROR:  agentmem_ingest() needs an extractor: install pg_nl2sql (CREATE EXTENSION pg_nl2sql) and set pg_nl2sql.endpoint / pg_nl2sql.api_key, or configure your own with agentmem_configure(extractor => ...)
 CONTEXT:  PL/pgSQL function agentmem_extract_llm(text,jsonb) line 15 at RAISE
 SQL statement "SELECT public.agentmem_extract_llm($1, $2)"
-PL/pgSQL function agentmem_ingest(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 98 at EXECUTE
+PL/pgSQL function agentmem__ingest_impl(text,text,text,text,text,jsonb,jsonb,timestamp with time zone,text,integer,boolean) line 98 at EXECUTE
+SQL function "agentmem_ingest" statement 1

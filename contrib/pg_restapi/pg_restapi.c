@@ -65,6 +65,7 @@ char	   *restapi_otlp_traces_function = NULL;
 char	   *restapi_otlp_token = NULL;
 char	   *restapi_api_token = NULL;
 char	   *restapi_allowed_roles = NULL;
+char	   *restapi_rpc_schemas = NULL;
 
 /* ----------------------------------------------------------------
  * _PG_init
@@ -167,6 +168,15 @@ _PG_init(void)
 							   "Empty means the header is rejected and every request runs as "
 							   "pg_restapi.default_role.  Superuser roles are always refused.",
 							   &restapi_allowed_roles,
+							   "",
+							   PGC_SIGHUP,
+							   GUC_LIST_INPUT,
+							   NULL, NULL, NULL);
+
+	DefineCustomStringVariable("pg_restapi.rpc_schemas",
+							   "Schemas whose functions are callable through POST /rpc/<function> (comma-separated).",
+							   "Empty disables the RPC API.  Calls run as the request's role and need EXECUTE.",
+							   &restapi_rpc_schemas,
 							   "",
 							   PGC_SIGHUP,
 							   GUC_LIST_INPUT,
@@ -366,6 +376,17 @@ pg_restapi_status(PG_FUNCTION_ARGS)
 			tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc,
 								 values, nulls);
 		}
+	}
+
+	/* RPC API */
+	{
+		Datum		values[2];
+		bool		nulls[2] = {false, false};
+
+		values[0] = CStringGetTextDatum("rpc_schemas");
+		values[1] = CStringGetTextDatum(restapi_rpc_schemas ? restapi_rpc_schemas : "");
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc,
+							 values, nulls);
 	}
 
 	return (Datum) 0;

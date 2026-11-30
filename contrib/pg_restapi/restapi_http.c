@@ -795,36 +795,6 @@ copy_response(const RestApiResponse *src, MemoryContext cxt)
 }
 
 
-/* Is name listed in pg_restapi.allowed_roles? (default_role always is) */
-static bool
-role_is_allowed(const char *name)
-{
-	char	   *raw;
-	List	   *names;
-	ListCell   *lc;
-	bool		found = false;
-
-	if (restapi_default_role && strcmp(name, restapi_default_role) == 0)
-		return true;
-	if (restapi_allowed_roles == NULL || restapi_allowed_roles[0] == '\0')
-		return false;
-
-	raw = pstrdup(restapi_allowed_roles);
-	if (!SplitGUCList(raw, ',', &names))
-		return false;
-	foreach(lc, names)
-	{
-		if (strcmp((char *) lfirst(lc), name) == 0)
-		{
-			found = true;
-			break;
-		}
-	}
-	list_free(names);
-	pfree(raw);
-	return found;
-}
-
 /* Run the table REST handler in its own transaction. */
 static RestApiResponse *
 restapi_run_table_request(RestApiRequest *req, MemoryContext work_cxt)
@@ -832,26 +802,10 @@ restapi_run_table_request(RestApiRequest *req, MemoryContext work_cxt)
 	RestApiResponse *volatile resp = NULL;
 
 	/*
-	 * The worker connects as a superuser, so every request must switch to
-	 * an unprivileged role: the X-PG-Role header only selects among
-	 * pg_restapi.allowed_roles, otherwise pg_restapi.default_role is used,
-	 * and with neither the table API is disabled.  restapi_handle_request
-	 * refuses superuser roles.
+	 * The worker connects as a superuser, so every request switches to an
+	 * unprivileged role chosen by restapi_authenticate() (API key, or
+	 * X-PG-Role among pg_restapi.allowed_roles, or pg_restapi.default_role).
 	 */
-	if (restapi_api_token && restapi_api_token[0] != '\0' &&
-		!restapi_bearer_ok(req->authorization, restapi_api_token))
-		return restapi_error_response(401, "missing or invalid bearer token");
-
-	if (req->role[0] != '\0')
-	{
-		if (!role_is_allowed(req->role))
-			return restapi_error_response(403, "role not allowed (see pg_restapi.allowed_roles)");
-	}
-	else if (restapi_default_role && restapi_default_role[0] != '\0')
-		strlcpy(req->role, restapi_default_role, NAMEDATALEN);
-	else
-		return restapi_error_response(403, "table API disabled: set pg_restapi.default_role");
-
 	PG_TRY();
 	{
 		RestApiResponse *r;
@@ -862,7 +816,9 @@ restapi_run_table_request(RestApiRequest *req, MemoryContext work_cxt)
 		PushActiveSnapshot(GetTransactionSnapshot());
 		pgstat_report_activity(STATE_RUNNING, "pg_restapi: handling request");
 
-		r = restapi_handle_request(req);
+		r = restapi_authenticate(req, "table API");
+		if (r == NULL)
+			r = restapi_handle_request(req);
 		resp = copy_response(r, work_cxt);
 
 		PopActiveSnapshot();
@@ -977,6 +933,9 @@ restapi_process_conn(RestApiConn *conn)
 	}
 	else if (strcmp(req.path, RESTAPI_OTLP_TRACES_PATH) == 0)
 		resp = restapi_handle_otlp(&req, work_cxt);
+	else if (strcmp(req.path, RESTAPI_RPC_PATH) == 0 ||
+			 strncmp(req.path, RESTAPI_RPC_PATH "/", strlen(RESTAPI_RPC_PATH) + 1) == 0)
+		resp = restapi_handle_rpc(&req, work_cxt);
 	else
 		resp = restapi_run_table_request(&req, work_cxt);
 

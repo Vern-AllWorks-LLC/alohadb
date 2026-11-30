@@ -125,6 +125,7 @@ extern char *restapi_otlp_traces_function;
 extern char *restapi_otlp_token;
 extern char *restapi_api_token;
 extern char *restapi_allowed_roles;
+extern char *restapi_rpc_schemas;
 
 /* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
 extern bool restapi_bearer_ok(const char *authorization, const char *token);
@@ -176,5 +177,14 @@ extern RestApiResponse *restapi_otlp_error(int status_code, int grpc_code,
 										   const char *message);
 extern RestApiResponse *restapi_handle_otlp(RestApiRequest *req,
 											MemoryContext resp_cxt);
+
+/* ----------------------------------------------------------------
+ * RPC API and authentication (restapi_rpc.c)
+ * ---------------------------------------------------------------- */
+
+#define RESTAPI_RPC_PATH	"/rpc"
+
+extern RestApiResponse *restapi_authenticate(RestApiRequest *req, const char *what);
+extern RestApiResponse *restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt);
 
 #endif							/* ALOHADB_RESTAPI_H */

@@ -7,10 +7,11 @@ OBJS = \
 	restapi_handler.o \
 	restapi_http.o \
 	restapi_otlp.o \
-	restapi_otlp_pb.o
+	restapi_otlp_pb.o \
+	restapi_rpc.o
 
 EXTENSION = pg_restapi
-DATA = pg_restapi--1.0.sql
+DATA = pg_restapi--1.0.sql pg_restapi--1.0--1.1.sql
 PGFILEDESC = "pg_restapi - auto-generated REST API with HTTP background worker"
 
 REGRESS = pg_restapi
