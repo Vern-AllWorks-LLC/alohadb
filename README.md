@@ -1308,6 +1308,34 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
+### 21.4.0 — November 2026
+
+- **HTTP API for agents** (`pg_restapi` 1.1).
+  - `POST /rpc/<function>` calls a database function with a JSON object of named arguments, and `GET /rpc` lists the callable functions. Only schemas listed in `pg_restapi.rpc_schemas` are exposed (none by default), and only functions the caller may execute.
+  - API keys (`pg_restapi_create_key` / `pg_restapi_revoke_key`) each act as one database role, never a superuser. Only a hash of the key is stored.
+  - Errors carry the SQLSTATE and message, with 400 for caller mistakes, 401, 403, 404, and 503 for retryable ones.
+- **Client SDKs and an MCP server** (in `clients/`).
+  - Python (`alohadb`, sync and async) and TypeScript (`@alohadb/client`) clients cover memory, graph and traces, with typed errors and automatic retries. They can also add documents from text, files or URLs.
+  - `alohadb-mcp` gives Claude and other MCP agents memory and graph tools over stdio or HTTP.
+  - An example agent built on the Claude API recalls context before answering and queues the conversation for memory afterwards.
+- **Multi-tenant memory enforced by the database** (`pg_agentmem` 1.2). `agentmem_grant(role, tenant)` binds a role to one tenant. Row-level security limits it to that tenant's memories, entities and relations, and the API functions fill in and enforce the tenant. An API key for one tenant cannot reach another's data.
+- **Background ingestion.**
+  - `agentmem_enqueue()` queues conversations and returns at once.
+  - `agentmem_process_queue()` processes them, one subtransaction per item, with retries.
+  - `agentmem_schedule()` runs it from `pg_cronjobs`.
+- **Traces become memory.** `agentmem_enqueue_from_traces()` turns the conversations `pg_agenttrace` recorded (OpenTelemetry GenAI messages) into memories once they go quiet, so an instrumented agent gets long-term memory with no memory code.
+- **OTLP over gRPC.** `pg_restapi.otlp_grpc_port` adds a gRPC trace receiver (cleartext HTTP/2, no TLS) alongside HTTP. The same spans store identical rows whether sent over gRPC or HTTP, and as protobuf or JSON.
+- **More Cypher** (`pg_graph` 1.3).
+  - `range()` and about 40 more functions.
+  - `FOREACH` in `graph_cypher_exec()`.
+  - `CALL` for graph algorithms and catalog procedures (`algo.pageRank`, `algo.shortestPath`, `algo.bfs`, `algo.connectedComponents`, `algo.degree`, `db.labels`, …), with results that can be matched further.
+  - **Fix:** `graph_drop()` failed when the graph's tables had already been dropped.
+- **Tested models:** ingest was verified live with `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5`.
+- **Upgrade note:**
+  - **Upgrading:** there is no catalog change, so 21.3 clusters run on the 21.4 binaries as they are.
+  - **Extensions:** run `ALTER EXTENSION ... UPDATE` for `pg_restapi`, `pg_agentmem` and `pg_graph` where they are used.
+  - **pg_agentmem errors:** the memory functions that take a tenant are now thin wrappers, so error context lines name `agentmem__*_impl`.
+
 ### 21.3.0 — November 2026
 
 - **Memory from conversations: `agentmem_ingest()`** (`pg_agentmem` 1.1).
