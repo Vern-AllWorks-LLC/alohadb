@@ -98,7 +98,7 @@ PL/pgSQL function agentmem_register_graph(text) line 12 at EXECUTE
 -- ---------------- pg_embeddings ----------------
 SELECT agentmem_configure(embedding_model => 'toy@1');   -- pg_embeddings not installed yet
 ERROR:  embedding_model requires the pg_embeddings extension
-CONTEXT:  PL/pgSQL function agentmem_configure(boolean,text) line 12 at RAISE
+CONTEXT:  PL/pgSQL function agentmem_configure(boolean,text,text,text) line 14 at RAISE
 CREATE EXTENSION pg_embeddings;
 -- a deterministic toy embedding: counts of three keywords
 CREATE FUNCTION toy_embed(t text) RETURNS vector LANGUAGE sql IMMUTABLE AS $$
@@ -113,11 +113,11 @@ SELECT embedding_model_register('toy', '1', 3, 'cosine', 'toy_embed(text)'::regp
 
 SELECT agentmem_configure(embedding_model => 'toy');
 ERROR:  embedding_model must be given as name@version
-CONTEXT:  PL/pgSQL function agentmem_configure(boolean,text) line 15 at RAISE
+CONTEXT:  PL/pgSQL function agentmem_configure(boolean,text,text,text) line 17 at RAISE
 SELECT agentmem_configure(embedding_model => 'toy@1');
-              agentmem_configure               
------------------------------------------------
- {"notify": "off", "embedding_model": "toy@1"}
+                                   agentmem_configure                                    
+-----------------------------------------------------------------------------------------
+ {"notify": "off", "extractor": null, "extract_model": null, "embedding_model": "toy@1"}
 (1 row)
 
 SELECT agentmem_remember(tenant_id => 'emb', content => 'Frank drinks coffee every morning') AS e1 \gset
@@ -142,9 +142,9 @@ SELECT content, round(semantic::numeric, 3) AS semantic
 (1 row)
 
 SELECT agentmem_configure(embedding_model => '');
-             agentmem_configure             
---------------------------------------------
- {"notify": "off", "embedding_model": null}
+                                  agentmem_configure                                  
+--------------------------------------------------------------------------------------
+ {"notify": "off", "extractor": null, "extract_model": null, "embedding_model": null}
 (1 row)
 
 SELECT agentmem_remember(tenant_id => 'emb', content => 'No embedding for this one') AS e4 \gset

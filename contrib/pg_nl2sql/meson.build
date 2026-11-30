@@ -7,6 +7,7 @@ endif
 pg_nl2sql_sources = files(
   'pg_nl2sql.c',
   'schema_context.c',
+  'llm_client.c',
 )
 
 if host_system == 'windows'
@@ -27,5 +28,6 @@ contrib_targets += pg_nl2sql
 install_data(
   'pg_nl2sql.control',
   'pg_nl2sql--1.0.sql',
+  'pg_nl2sql--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )
