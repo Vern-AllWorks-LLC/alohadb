@@ -32,7 +32,7 @@ CREATE INDEX pg_context_aliases_canonical_idx
     ON pg_context_aliases (canonical_entity);
 
 -- Evolution log: tracks how entity contexts change over time.
--- Addresses HydraDB's "tracks how information evolves over time."
+-- Keeps the history of how each entity's context changes over time.
 CREATE TABLE pg_context_evolution (
     id               bigserial   PRIMARY KEY,
     canonical_entity text        NOT NULL,
