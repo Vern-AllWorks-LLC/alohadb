@@ -14,6 +14,10 @@
  *	  execution" below).  Named paths are jsonb objects
  *	  {"nodes": [...], "relationships": [...]}; shortestPath() and
  *	  allShortestPaths() call the C helper _graph_cypher_shortest().
+ *	  CALL proc(args) YIELD ... maps a fixed set of procedures onto the
+ *	  pg_graph algorithm functions and the graph catalog (see "CALL
+ *	  procedures"); FOREACH runs write clauses per list element in
+ *	  graph_cypher_exec().
  *
  *	  Value model: every Cypher value is a jsonb value in the generated SQL,
  *	  Cypher null is SQL NULL.  Nodes are rows (id bigint, label text,
@@ -230,7 +234,9 @@ typedef enum ClauseKind
 	CK_MERGE,
 	CK_SET,
 	CK_REMOVE,
-	CK_DELETE
+	CK_DELETE,
+	CK_FOREACH,
+	CK_CALL
 } ClauseKind;
 
 typedef enum SetKind
@@ -250,6 +256,14 @@ typedef struct SetItem
 	int			pos;
 } SetItem;
 
+/* CALL ... YIELD name [AS alias] */
+typedef struct YieldItem
+{
+	char	   *name;
+	char	   *alias;
+	int			pos;
+} YieldItem;
+
 typedef struct Clause
 {
 	ClauseKind	kind;
@@ -262,8 +276,11 @@ typedef struct Clause
 	List	   *items;			/* SetItem*: SET, REMOVE */
 	List	   *on_create;		/* SetItem*: MERGE ... ON CREATE SET */
 	List	   *on_match;		/* SetItem*: MERGE ... ON MATCH SET */
-	List	   *exprs;			/* CyExpr*: DELETE */
+	List	   *exprs;			/* CyExpr*: DELETE; CALL arguments */
 	bool		detach;
+	List	   *body;			/* Clause*: FOREACH (var IN expr | body) */
+	char	   *proc;			/* CALL: procedure name */
+	List	   *yields;			/* YieldItem*: CALL ... YIELD (NIL = all) */
 	int			pos;
 } Clause;
 
@@ -334,6 +351,7 @@ typedef struct CyCtx
 	List	   *ret_aliases;	/* of the last RETURN (for UNION checks) */
 	int			mode;			/* CY_* */
 	bool		sp_checked;		/* shortestPath helper presence verified */
+	bool		v13_checked;	/* pg_graph 1.3 helpers presence verified */
 	/* write execution state (graph_cypher_exec) */
 	CyCounters	counters;
 	HTAB	   *entmap;			/* EntKey -> latest entity JSON */
@@ -840,7 +858,7 @@ write_clause_kw(Tok *t)
 {
 	return tok_is_kw(t, "CREATE") || tok_is_kw(t, "MERGE") || tok_is_kw(t, "SET") ||
 		tok_is_kw(t, "DELETE") || tok_is_kw(t, "DETACH") || tok_is_kw(t, "REMOVE") ||
-		tok_is_kw(t, "FOREACH") || tok_is_kw(t, "CALL") || tok_is_kw(t, "LOAD");
+		tok_is_kw(t, "FOREACH") || tok_is_kw(t, "LOAD");
 }
 
 static void
@@ -1527,7 +1545,7 @@ static bool
 is_write_clause(Clause *c)
 {
 	return c->kind == CK_CREATE || c->kind == CK_MERGE || c->kind == CK_SET ||
-		c->kind == CK_REMOVE || c->kind == CK_DELETE;
+		c->kind == CK_REMOVE || c->kind == CK_DELETE || c->kind == CK_FOREACH;
 }
 
 static bool
@@ -1622,6 +1640,356 @@ items_done:
 	return pr;
 }
 
+/* ----------------------------------------------------------------
+ * CALL procedures
+ *
+ * A fixed namespace of read-only procedures that map onto the pg_graph
+ * algorithm functions (algo.*) and onto the graph catalog (pg_graph.*,
+ * with db.* aliases).  Algorithm calls become LATERAL calls of the SQL
+ * function, run as the calling user; vertex keys in their output are
+ * joined back to the vertex tables so that node columns are ordinary
+ * node values (they can be matched further, and vertices the caller
+ * cannot read are dropped).
+ * ----------------------------------------------------------------
+ */
+#define PA_VID 0				/* node or integer vertex key -> int8 */
+#define PA_INT 1
+#define PA_FLOAT 2
+#define PA_TEXT 3
+#define PA_TYPES 4				/* relationship type(s) -> text[] */
+#define PA_TIME 5				/* timestamp string -> timestamptz */
+
+#define PROC_MAXARGS 5
+#define PROC_MAXCOLS 6
+
+typedef struct ProcArg
+{
+	const char *name;			/* documented argument name */
+	const char *param;			/* parameter name of the SQL function */
+	int			type;			/* PA_* */
+} ProcArg;
+
+typedef struct ProcCol
+{
+	const char *yield;			/* YIELD name */
+	const char *sql;			/* output column of the SQL source */
+	bool		isnode;			/* vertex key, returned as a node */
+} ProcCol;
+
+typedef struct ProcDef
+{
+	const char *name;
+	const char *func;			/* SQL function; NULL: catalog procedure */
+	int			nreq;			/* required arguments */
+	bool		as_of;			/* pass as_of => $2 */
+	ProcArg		args[PROC_MAXARGS];
+	ProcCol		cols[PROC_MAXCOLS];
+} ProcDef;
+
+static const ProcDef procs[] = {
+	{"algo.bfs", "graph_bfs", 1, true,
+		{{"start", "start", PA_VID}, {"maxDepth", "max_depth", PA_INT},
+		{"relationshipTypes", "edge_labels", PA_TYPES}, {"direction", "direction", PA_TEXT}},
+	{{"node", "vertex", true}, {"depth", "depth", false}, {"nodeIds", "path", false}}},
+	{"algo.connectedComponents", "graph_connected_components", 0, true,
+		{{"relationshipTypes", "edge_labels", PA_TYPES}},
+	{{"node", "vertex", true}, {"componentId", "component", false}}},
+	{"algo.degree", "graph_degree", 0, true,
+		{{"relationshipTypes", "edge_labels", PA_TYPES}},
+		{{"node", "vertex", true}, {"inDegree", "in_degree", false},
+	{"outDegree", "out_degree", false}, {"degree", "degree", false}}},
+	{"algo.neighbors", "graph_neighbors", 1, true,
+		{{"node", "vertex", PA_VID}, {"relationshipTypes", "edge_labels", PA_TYPES},
+		{"direction", "direction", PA_TEXT}},
+		{{"neighbor", "neighbor", true}, {"relationshipType", "edge_label", false},
+			{"direction", "edge_direction", false}, {"weight", "weight", false},
+	{"validFrom", "valid_from", false}, {"validTo", "valid_to", false}}},
+	{"algo.pageRank", "graph_pagerank", 0, true,
+		{{"dampingFactor", "damping", PA_FLOAT}, {"iterations", "iterations", PA_INT},
+		{"relationshipTypes", "edge_labels", PA_TYPES}},
+	{{"node", "vertex", true}, {"score", "rank", false}}},
+	{"algo.shortestPath", "graph_shortest_path", 2, true,
+		{{"start", "src", PA_VID}, {"end", "dst", PA_VID},
+		{"relationshipTypes", "edge_labels", PA_TYPES}, {"direction", "direction", PA_TEXT}},
+	{{"step", "step", false}, {"node", "vertex", true}, {"cost", "cost", false}}},
+	{"algo.temporalPaths", "graph_temporal_paths", 2, false,
+		{{"start", "start", PA_VID}, {"startTime", "start_time", PA_TIME},
+			{"maxHops", "max_hops", PA_INT}, {"relationshipTypes", "edge_labels", PA_TYPES},
+		{"direction", "direction", PA_TEXT}},
+		{{"node", "vertex", true}, {"arrival", "arrival", false}, {"hops", "hops", false},
+	{"nodeIds", "path", false}}},
+	{"db.labels", NULL, 0, false, {{NULL}}, {{"label", "c0", false}}},
+	{"db.propertyKeys", NULL, 0, false, {{NULL}}, {{"propertyKey", "c0", false}}},
+	{"db.relationshipTypes", NULL, 0, false, {{NULL}},
+		{{"relationshipType", "c0", false}, {"startLabel", "c1", false},
+	{"endLabel", "c2", false}, {"directed", "c3", false}}},
+	{"pg_graph.labels", NULL, 0, false, {{NULL}}, {{"label", "c0", false}}},
+	{"pg_graph.procedures", NULL, 0, false, {{NULL}},
+	{{"name", "c0", false}, {"signature", "c1", false}, {"yields", "c2", false}}},
+	{"pg_graph.propertyKeys", NULL, 0, false, {{NULL}}, {{"propertyKey", "c0", false}}},
+	{"pg_graph.relationshipTypes", NULL, 0, false, {{NULL}},
+		{{"relationshipType", "c0", false}, {"startLabel", "c1", false},
+	{"endLabel", "c2", false}, {"directed", "c3", false}}},
+	{NULL}
+};
+
+static int
+proc_nargs(const ProcDef *pd)
+{
+	int			n = 0;
+
+	while (n < PROC_MAXARGS && pd->args[n].name)
+		n++;
+	return n;
+}
+
+static int
+proc_ncols(const ProcDef *pd)
+{
+	int			n = 0;
+
+	while (n < PROC_MAXCOLS && pd->cols[n].yield)
+		n++;
+	return n;
+}
+
+/* "algo.bfs(start [, maxDepth [, relationshipTypes [, direction]]])" */
+static char *
+proc_signature(const ProcDef *pd)
+{
+	StringInfoData b;
+	int			n = proc_nargs(pd);
+	int			i;
+
+	initStringInfo(&b);
+	appendStringInfo(&b, "%s(", pd->name);
+	for (i = 0; i < n; i++)
+	{
+		if (i >= pd->nreq)
+			appendStringInfoString(&b, i > 0 ? " [, " : "[");
+		else if (i > 0)
+			appendStringInfoString(&b, ", ");
+		appendStringInfoString(&b, pd->args[i].name);
+	}
+	for (i = pd->nreq; i < n; i++)
+		appendStringInfoChar(&b, ']');
+	appendStringInfoChar(&b, ')');
+	return b.data;
+}
+
+static char *
+proc_yields(const ProcDef *pd)
+{
+	StringInfoData b;
+	int			i;
+
+	initStringInfo(&b);
+	for (i = 0; i < proc_ncols(pd); i++)
+		appendStringInfo(&b, "%s%s", i > 0 ? ", " : "", pd->cols[i].yield);
+	return b.data;
+}
+
+/* procedure by (case-insensitive) name; unknown names are an error */
+static const ProcDef *
+find_proc(CyCtx *cx, const char *name, int pos)
+{
+	const ProcDef *pd;
+	StringInfoData b;
+
+	for (pd = procs; pd->name; pd++)
+		if (pg_strcasecmp(pd->name, name) == 0)
+			return pd;
+	initStringInfo(&b);
+	for (pd = procs; pd->name; pd++)
+		appendStringInfo(&b, "%s%s", pd == procs ? "" : ", ", pd->name);
+	cy_error(cx, ERRCODE_UNDEFINED_FUNCTION, pos,
+			 "unknown procedure %s(); available procedures: %s", name, b.data);
+}
+
+/* RETURN clause for a query that ends with CALL: the yielded columns */
+static Clause *
+call_return(CyCtx *cx, Clause *call)
+{
+	const ProcDef *pd = find_proc(cx, call->proc, call->pos);
+	Clause	   *c = palloc0(sizeof(Clause));
+	Projection *pr = palloc0(sizeof(Projection));
+	ListCell   *lc;
+	int			i;
+
+	c->kind = CK_RETURN;
+	c->pos = call->pos;
+	c->proj = pr;
+	pr->pos = call->pos;
+	if (call->yields != NIL)
+	{
+		foreach(lc, call->yields)
+		{
+			YieldItem  *y = lfirst(lc);
+			ProjItem   *it = palloc0(sizeof(ProjItem));
+
+			it->e = mkexpr(EK_VAR, y->pos);
+			it->e->str = y->alias;
+			it->alias = y->alias;
+			it->pos = y->pos;
+			pr->items = lappend(pr->items, it);
+		}
+	}
+	else
+	{
+		for (i = 0; i < proc_ncols(pd); i++)
+		{
+			ProjItem   *it = palloc0(sizeof(ProjItem));
+
+			it->e = mkexpr(EK_VAR, call->pos);
+			it->e->str = (char *) pd->cols[i].yield;
+			it->alias = (char *) pd->cols[i].yield;
+			it->pos = call->pos;
+			pr->items = lappend(pr->items, it);
+		}
+	}
+	return c;
+}
+
+/*
+ * Write clause (CREATE, MERGE, SET, REMOVE, [DETACH] DELETE, FOREACH) at
+ * the current token into c; false if the token starts no write clause.
+ */
+static bool
+parse_write_clause(CyCtx *cx, Clause *c)
+{
+	Tok		   *t = peek(cx);
+
+	if (tok_is_kw(t, "CREATE"))
+	{
+		advance(cx);
+		c->kind = CK_CREATE;
+		for (;;)
+		{
+			c->patterns = lappend(c->patterns, parse_path(cx, false));
+			if (!accept_op(cx, ","))
+				break;
+		}
+	}
+	else if (tok_is_kw(t, "MERGE"))
+	{
+		advance(cx);
+		c->kind = CK_MERGE;
+		c->patterns = list_make1(parse_path(cx, false));
+		while (accept_kw(cx, "ON"))
+		{
+			if (accept_kw(cx, "CREATE"))
+			{
+				expect_kw(cx, "SET");
+				c->on_create = parse_set_items(cx, c->on_create);
+			}
+			else if (accept_kw(cx, "MATCH"))
+			{
+				expect_kw(cx, "SET");
+				c->on_match = parse_set_items(cx, c->on_match);
+			}
+			else
+				syntax_error(cx, "CREATE or MATCH after ON");
+		}
+	}
+	else if (tok_is_kw(t, "SET"))
+	{
+		advance(cx);
+		c->kind = CK_SET;
+		c->items = parse_set_items(cx, NIL);
+	}
+	else if (tok_is_kw(t, "REMOVE"))
+	{
+		advance(cx);
+		c->kind = CK_REMOVE;
+		c->items = parse_remove_items(cx);
+	}
+	else if (tok_is_kw(t, "DETACH") || tok_is_kw(t, "DELETE"))
+	{
+		c->kind = CK_DELETE;
+		c->detach = accept_kw(cx, "DETACH");
+		expect_kw(cx, "DELETE");
+		for (;;)
+		{
+			c->exprs = lappend(c->exprs, parse_expr(cx));
+			if (!accept_op(cx, ","))
+				break;
+		}
+	}
+	else if (tok_is_kw(t, "FOREACH"))
+	{
+		/* FOREACH (var IN list | write clauses) */
+		check_stack_depth();
+		advance(cx);
+		c->kind = CK_FOREACH;
+		expect_op(cx, "(");
+		c->var = expect_var(cx);
+		expect_kw(cx, "IN");
+		c->expr = parse_expr(cx);
+		expect_op(cx, "|");
+		do
+		{
+			Clause	   *bc = palloc0(sizeof(Clause));
+
+			bc->pos = peek(cx)->pos;
+			if (!parse_write_clause(cx, bc))
+				syntax_error(cx, "CREATE, MERGE, SET, REMOVE, DELETE or FOREACH inside FOREACH");
+			c->body = lappend(c->body, bc);
+		} while (!accept_op(cx, ")"));
+	}
+	else
+		return false;
+	return true;
+}
+
+/* CALL proc(args) [YIELD * | YIELD name [AS alias], ... [WHERE expr]] */
+static void
+parse_call(CyCtx *cx, Clause *c)
+{
+	StringInfoData nm;
+
+	expect_kw(cx, "CALL");
+	c->kind = CK_CALL;
+	if (tok_is_op(peek(cx), "{"))
+		cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, peek(cx)->pos,
+				 "CALL subqueries (CALL { ... }) are not supported");
+	initStringInfo(&nm);
+	appendStringInfoString(&nm, expect_name(cx, "procedure name"));
+	while (accept_op(cx, "."))
+		appendStringInfo(&nm, ".%s", expect_name(cx, "procedure name"));
+	c->proc = nm.data;
+	if (accept_op(cx, "(") && !accept_op(cx, ")"))
+	{
+		for (;;)
+		{
+			c->exprs = lappend(c->exprs, parse_expr(cx));
+			if (accept_op(cx, ")"))
+				break;
+			expect_op(cx, ",");
+		}
+	}
+	if (accept_kw(cx, "YIELD"))
+	{
+		if (!accept_op(cx, "*"))
+		{
+			for (;;)
+			{
+				YieldItem  *y = palloc0(sizeof(YieldItem));
+
+				y->pos = peek(cx)->pos;
+				y->name = expect_name(cx, "procedure output column");
+				y->alias = accept_kw(cx, "AS") ? expect_var(cx) : y->name;
+				c->yields = lappend(c->yields, y);
+				if (!accept_op(cx, ","))
+					break;
+			}
+		}
+		if (accept_kw(cx, "WHERE"))
+			c->where = parse_expr(cx);
+	}
+	else if (tok_is_kw(peek(cx), "WHERE"))
+		cy_error(cx, ERRCODE_SYNTAX_ERROR, peek(cx)->pos, "WHERE after CALL requires YIELD");
+}
+
 /* Parse one single query (up to UNION or end); returns list of Clause. */
 static List *
 parse_single_query(CyCtx *cx)
@@ -1680,77 +2048,28 @@ parse_single_query(CyCtx *cx)
 			}
 			return clauses;
 		}
-		else if (write_clause_kw(t) &&
-				 (cx->mode != CY_EXEC || tok_is_kw(t, "FOREACH") ||
-				  tok_is_kw(t, "CALL") || tok_is_kw(t, "LOAD")))
+		else if (write_clause_kw(t) && (cx->mode != CY_EXEC || tok_is_kw(t, "LOAD")))
 			write_not_allowed(cx, t);
-		else if (tok_is_kw(t, "CREATE"))
+		else if (tok_is_kw(t, "CALL"))
+			parse_call(cx, c);
+		else if (parse_write_clause(cx, c))
 		{
-			advance(cx);
-			c->kind = CK_CREATE;
-			for (;;)
-			{
-				c->patterns = lappend(c->patterns, parse_path(cx, false));
-				if (!accept_op(cx, ","))
-					break;
-			}
-		}
-		else if (tok_is_kw(t, "MERGE"))
-		{
-			advance(cx);
-			c->kind = CK_MERGE;
-			c->patterns = list_make1(parse_path(cx, false));
-			while (accept_kw(cx, "ON"))
-			{
-				if (accept_kw(cx, "CREATE"))
-				{
-					expect_kw(cx, "SET");
-					c->on_create = parse_set_items(cx, c->on_create);
-				}
-				else if (accept_kw(cx, "MATCH"))
-				{
-					expect_kw(cx, "SET");
-					c->on_match = parse_set_items(cx, c->on_match);
-				}
-				else
-					syntax_error(cx, "CREATE or MATCH after ON");
-			}
-		}
-		else if (tok_is_kw(t, "SET"))
-		{
-			advance(cx);
-			c->kind = CK_SET;
-			c->items = parse_set_items(cx, NIL);
-		}
-		else if (tok_is_kw(t, "REMOVE"))
-		{
-			advance(cx);
-			c->kind = CK_REMOVE;
-			c->items = parse_remove_items(cx);
-		}
-		else if (tok_is_kw(t, "DETACH") || tok_is_kw(t, "DELETE"))
-		{
-			c->kind = CK_DELETE;
-			c->detach = accept_kw(cx, "DETACH");
-			expect_kw(cx, "DELETE");
-			for (;;)
-			{
-				c->exprs = lappend(c->exprs, parse_expr(cx));
-				if (!accept_op(cx, ","))
-					break;
-			}
+			/* parsed */
 		}
 		else if (t->type == TK_EOF || tok_is_kw(t, "UNION") || tok_is_op(t, ";"))
 		{
 			/* a write query may end with a write clause */
 			if (clauses != NIL && is_write_clause(llast(clauses)))
 				return clauses;
+			/* a query may end with CALL: return the yielded columns */
+			if (clauses != NIL && ((Clause *) llast(clauses))->kind == CK_CALL)
+				return lappend(clauses, call_return(cx, llast(clauses)));
 			cy_error(cx, ERRCODE_SYNTAX_ERROR, t->pos, "query must end with a RETURN clause");
 		}
 		else
 			syntax_error(cx, cx->mode == CY_EXEC ?
-						 "MATCH, OPTIONAL MATCH, WITH, UNWIND, CREATE, MERGE, SET, REMOVE, DELETE or RETURN" :
-						 "MATCH, OPTIONAL MATCH, WITH, UNWIND or RETURN");
+						 "MATCH, OPTIONAL MATCH, WITH, UNWIND, CALL, CREATE, MERGE, SET, REMOVE, DELETE, FOREACH or RETURN" :
+						 "MATCH, OPTIONAL MATCH, WITH, UNWIND, CALL or RETURN");
 		clauses = lappend(clauses, c);
 	}
 }
@@ -1935,6 +2254,27 @@ fn(CyCtx *cx, const char *name)
 	return psprintf("%s._graph_cypher_%s", cx->schema, name);
 }
 
+/* helper added in pg_graph 1.3; complain clearly if the SQL objects are older */
+static char *
+fn13(CyCtx *cx, const char *name, int pos)
+{
+	if (!cx->v13_checked)
+	{
+		char	   *q = psprintf("SELECT pg_catalog.to_regproc(%s)",
+								 quote_literal_cstr(fn(cx, "range")));
+		bool		isnull;
+
+		if (SPI_execute(q, true, 1) != SPI_OK_SELECT)
+			elog(ERROR, "SPI_execute failed");
+		(void) SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+		if (isnull)
+			cy_error(cx, ERRCODE_FEATURE_NOT_SUPPORTED, pos,
+					 "this feature requires pg_graph 1.3; run ALTER EXTENSION pg_graph UPDATE");
+		cx->v13_checked = true;
+	}
+	return fn(cx, name);
+}
+
 static char *
 as_json(CExp c)
 {
@@ -2046,6 +2386,191 @@ arg_var(List *vars, CyExpr *e)
 	if (a->kind == EK_VAR)
 		return find_var(vars, a->str);
 	return NULL;
+}
+
+
+/* check the argument count of a function taking minn..maxn arguments */
+static void
+check_nargs_range(CyCtx *cx, CyExpr *e, int minn, int maxn)
+{
+	int			n = list_length(e->args);
+
+	if (minn == maxn)
+		check_nargs(cx, e, minn);
+	if (n < minn || n > maxn)
+		cy_error(cx, ERRCODE_SYNTAX_ERROR, e->pos, "function %s() takes %d to %d arguments",
+				 e->str, minn, maxn);
+	if (e->flag)
+		cy_error(cx, ERRCODE_SYNTAX_ERROR, e->pos, "DISTINCT is only allowed in aggregate functions");
+}
+
+/* the n-th argument compiled to jsonb, or dflt when it is not given */
+static char *
+argj(CyCtx *cx, List *vars, CyExpr *e, int n, const char *dflt)
+{
+	if (n < list_length(e->args))
+		return compj(cx, vars, list_nth(e->args, n));
+	return (char *) dflt;
+}
+
+/*
+ * Functions added in pg_graph 1.3 (the ones that call SQL helpers need
+ * the 1.3 SQL objects).
+ */
+static CExp
+comp_func13(CyCtx *cx, List *vars, CyExpr *e)
+{
+	const char *f = e->str;
+	static const struct
+	{
+		const char *name;
+		int			minn;
+		int			maxn;
+	}			helpers[] = {
+		{"range", 2, 3}, {"reverse", 1, 1}, {"tail", 1, 1}, {"split", 2, 2},
+		{"substring", 2, 3}, {"left", 2, 2}, {"right", 2, 2}, {"ltrim", 1, 1},
+		{"rtrim", 1, 1}, {"replace", 3, 3}, {"round", 1, 2}, {"isempty", 1, 1},
+		{NULL, 0, 0}
+	};
+	static const char *const math1[] = {
+		"ceil", "floor", "sqrt", "sign", "exp", "log", "log10", "sin", "cos",
+		"tan", "cot", "asin", "acos", "atan", "degrees", "radians", NULL
+	};
+	int			i;
+
+	for (i = 0; helpers[i].name; i++)
+	{
+		if (strcmp(f, helpers[i].name) == 0)
+		{
+			StringInfoData b;
+			int			k;
+
+			check_nargs_range(cx, e, helpers[i].minn, helpers[i].maxn);
+			initStringInfo(&b);
+			appendStringInfo(&b, "%s(", fn13(cx, f, e->pos));
+			for (k = 0; k < helpers[i].maxn; k++)
+				appendStringInfo(&b, "%s%s", k ? ", " : "",
+								 argj(cx, vars, e, k,
+									  strcmp(f, "range") == 0 ? "'1'::pg_catalog.jsonb" : "NULL::pg_catalog.jsonb"));
+			appendStringInfoChar(&b, ')');
+			return mkcexp(b.data, false);
+		}
+	}
+	for (i = 0; math1[i]; i++)
+	{
+		if (strcmp(f, math1[i]) == 0)
+		{
+			check_nargs(cx, e, 1);
+			return mkcexp(psprintf("%s(%s, %s)", fn13(cx, "math", e->pos),
+								   compj(cx, vars, linitial(e->args)), quote_literal_cstr(f)), false);
+		}
+	}
+	if (strcmp(f, "atan2") == 0)
+	{
+		check_nargs(cx, e, 2);
+		return mkcexp(psprintf("pg_catalog.to_jsonb(pg_catalog.atan2(%s(%s, 'atan2')::pg_catalog.float8, %s(%s, 'atan2')::pg_catalog.float8))",
+							   fn(cx, "num"), compj(cx, vars, linitial(e->args)),
+							   fn(cx, "num"), compj(cx, vars, lsecond(e->args))), false);
+	}
+	if (strcmp(f, "pi") == 0)
+	{
+		check_nargs(cx, e, 0);
+		return mkcexp("pg_catalog.to_jsonb(pg_catalog.pi())", false);
+	}
+	if (strcmp(f, "e") == 0)
+	{
+		check_nargs(cx, e, 0);
+		return mkcexp("pg_catalog.to_jsonb(pg_catalog.exp(1::pg_catalog.float8))", false);
+	}
+	if (strcmp(f, "rand") == 0)
+	{
+		check_nargs(cx, e, 0);
+		return mkcexp("pg_catalog.to_jsonb(pg_catalog.random())", false);
+	}
+	if (strcmp(f, "randomuuid") == 0)
+	{
+		check_nargs(cx, e, 0);
+		return mkcexp("pg_catalog.to_jsonb(pg_catalog.gen_random_uuid()::pg_catalog.text)", false);
+	}
+	if (strcmp(f, "timestamp") == 0)
+	{
+		/* milliseconds since the epoch, constant within the statement */
+		check_nargs(cx, e, 0);
+		return mkcexp("pg_catalog.to_jsonb(pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.now()) * 1000)::pg_catalog.int8)", false);
+	}
+	if (strcmp(f, "date") == 0 || strcmp(f, "datetime") == 0)
+	{
+		/* ISO 8601 strings: date() 'YYYY-MM-DD', datetime() with time zone offset */
+		const char *t = (strcmp(f, "date") == 0) ? "date" : "timestamptz";
+		char	   *x;
+
+		check_nargs_range(cx, e, 0, 1);
+		if (e->args == NIL)
+			return mkcexp(psprintf("pg_catalog.to_jsonb(pg_catalog.now()::pg_catalog.%s)", t), false);
+		x = compj(cx, vars, linitial(e->args));
+		return mkcexp(psprintf("CASE WHEN pg_catalog.jsonb_typeof(%s) = 'string' THEN "
+							   "pg_catalog.to_jsonb(((%s) #>> '{}')::pg_catalog.%s) END", x, x, t), false);
+	}
+	if (strcmp(f, "startnode") == 0 || strcmp(f, "endnode") == 0)
+	{
+		bool		isstart = (f[0] == 's');
+		CVar	   *v;
+		char	   *idx;
+		char	   *typex;
+		StringInfoData cs;
+		ListCell   *lc;
+
+		check_nargs(cx, e, 1);
+		v = arg_var(vars, e);
+		if (v && v->kind == VK_NODE)
+			cy_error(cx, ERRCODE_DATATYPE_MISMATCH, e->pos, "%s() expects a relationship, got a node",
+					 isstart ? "startNode" : "endNode");
+		if (v && v->kind == VK_REL)
+		{
+			idx = isstart ? v->start : v->end;
+			typex = v->label;
+		}
+		else
+		{
+			char	   *x = compj(cx, vars, linitial(e->args));
+
+			idx = psprintf("((%s) ->> '%s')::pg_catalog.int8", x, isstart ? "start" : "end");
+			typex = psprintf("((%s) ->> 'type')", x);
+		}
+		if (cx->elabels == NIL)
+			return mkcexp("NULL::pg_catalog.jsonb", false);
+		/* the end node's label follows from the relationship type */
+		initStringInfo(&cs);
+		appendStringInfo(&cs, "CASE %s", typex);
+		foreach(lc, cx->elabels)
+		{
+			ELabel	   *el = lfirst(lc);
+			const char *l = isstart ? el->src_label : el->dst_label;
+
+			appendStringInfo(&cs, " WHEN %s THEN %s::pg_catalog.text", quote_literal_cstr(el->label),
+							 l ? quote_literal_cstr(l) : "NULL");
+		}
+		appendStringInfoString(&cs, " END");
+		return mkcexp(psprintf("(SELECT pg_catalog.jsonb_build_object('id', x.id, 'label', x.label, 'properties', x.props) "
+							   "FROM %s x WHERE x.id = %s AND x.label = COALESCE(%s, x.label) LIMIT 1)",
+							   vertex_rel(cx, NIL), idx, cs.data), false);
+	}
+	if (strcmp(f, "elementid") == 0)
+	{
+		CVar	   *v;
+		char	   *x;
+
+		check_nargs(cx, e, 1);
+		v = arg_var(vars, e);
+		if (v && v->kind == VK_NODE)
+			return mkcexp(psprintf("pg_catalog.to_jsonb(%s || ':' || %s)", v->label, v->id), false);
+		if (v && v->kind == VK_REL)
+			return mkcexp(psprintf("pg_catalog.to_jsonb(%s)", v->id), false);
+		x = compj(cx, vars, linitial(e->args));
+		return mkcexp(psprintf("CASE WHEN (%s) ? 'label' THEN pg_catalog.to_jsonb(((%s) ->> 'label') || ':' || ((%s) ->> 'id')) "
+							   "WHEN (%s) ? 'type' THEN (%s) -> 'id' END", x, x, x, x, x), false);
+	}
+	cy_error(cx, ERRCODE_UNDEFINED_FUNCTION, e->pos, "unknown function %s()", f);
 }
 
 static CExp
@@ -2174,7 +2699,8 @@ comp_func(CyCtx *cx, List *vars, CyExpr *e)
 	{
 		static const char *const unary_helpers[] = {
 			"size", "length", "tolower", "toupper", "tostring", "tointeger",
-			"tofloat", "toboolean", "abs", "trim", "head", "last", NULL
+			"tofloat", "toboolean", "abs", "trim", "head", "last",
+			"tostringornull", "tointegerornull", "tofloatornull", "tobooleanornull", NULL
 		};
 		const char *const *h;
 
@@ -2182,14 +2708,18 @@ comp_func(CyCtx *cx, List *vars, CyExpr *e)
 		{
 			if (strcmp(f, *h) == 0)
 			{
-				const char *hn = (strcmp(f, "length") == 0) ? "size" : f;
+				char	   *hn = (strcmp(f, "length") == 0) ? pstrdup("size") : pstrdup(f);
+				char	   *orn = strstr(hn, "ornull");
 
+				/* the conversion helpers already return null when they cannot convert */
+				if (orn)
+					*orn = '\0';
 				check_nargs(cx, e, 1);
 				return mkcexp(psprintf("%s(%s)", fn(cx, hn), compj(cx, vars, linitial(e->args))), false);
 			}
 		}
 	}
-	cy_error(cx, ERRCODE_UNDEFINED_FUNCTION, e->pos, "unknown function %s()", f);
+	return comp_func13(cx, vars, e);
 }
 
 static CExp
@@ -3015,6 +3545,226 @@ translate_match(CyCtx *cx, Stage *st, Clause *c)
 	}
 }
 
+
+/* ---------------- CALL ---------------- */
+
+/* SQL value for procedure argument e of type PA_* */
+static char *
+proc_arg_sql(CyCtx *cx, List *vars, CyExpr *e, int type)
+{
+	char	   *x;
+
+	if (type == PA_VID && e->kind == EK_VAR)
+	{
+		CVar	   *v = find_var(vars, e->str);
+
+		if (v && v->kind == VK_NODE)
+			return v->id;
+		if (v && v->kind == VK_REL)
+			cy_error(cx, ERRCODE_DATATYPE_MISMATCH, e->pos,
+					 "expected a node or an integer vertex key, got a relationship");
+	}
+	x = compj(cx, vars, e);
+	switch (type)
+	{
+		case PA_VID:
+			return psprintf("%s(%s)", fn13(cx, "vid", e->pos), x);
+		case PA_INT:
+			return psprintf("(%s)::pg_catalog.int4", x);
+		case PA_FLOAT:
+			return psprintf("(%s)::pg_catalog.float8", x);
+		case PA_TEXT:
+			return psprintf("((%s) #>> '{}')", x);
+		case PA_TYPES:
+			return psprintf("%s(%s)", fn13(cx, "textarr", e->pos), x);
+		case PA_TIME:
+			return psprintf("((%s) #>> '{}')::pg_catalog.timestamptz", x);
+	}
+	elog(ERROR, "unexpected procedure argument type %d", type);
+	return NULL;
+}
+
+/* FROM item (alias al, columns c0, c1, ...) of a catalog procedure */
+static char *
+catalog_proc_sql(CyCtx *cx, const ProcDef *pd, const char *al)
+{
+	const char *base = strchr(pd->name, '.') + 1;
+	StringInfoData b;
+	ListCell   *lc;
+	int			n = 0;
+
+	initStringInfo(&b);
+	if (strcmp(base, "labels") == 0)
+	{
+		foreach(lc, cx->vlabels)
+			appendStringInfo(&b, "%s(%s)", n++ ? ", " : "(VALUES ",
+							 json_string_literal(((VLabel *) lfirst(lc))->label));
+		if (n == 0)
+			appendStringInfoString(&b, "(SELECT NULL::pg_catalog.jsonb WHERE false");
+		appendStringInfo(&b, ") %s(c0)", al);
+	}
+	else if (strcmp(base, "relationshipTypes") == 0)
+	{
+		foreach(lc, cx->elabels)
+		{
+			ELabel	   *e = lfirst(lc);
+
+			appendStringInfo(&b, "%s(%s, %s, %s, '%s'::pg_catalog.jsonb)", n++ ? ", " : "(VALUES ",
+							 json_string_literal(e->label),
+							 e->src_label ? json_string_literal(e->src_label) : "NULL::pg_catalog.jsonb",
+							 e->dst_label ? json_string_literal(e->dst_label) : "NULL::pg_catalog.jsonb",
+							 e->directed ? "true" : "false");
+		}
+		if (n == 0)
+			appendStringInfoString(&b, "(SELECT NULL::pg_catalog.jsonb, NULL::pg_catalog.jsonb, "
+								   "NULL::pg_catalog.jsonb, NULL::pg_catalog.jsonb WHERE false");
+		appendStringInfo(&b, ") %s(c0, c1, c2, c3)", al);
+	}
+	else if (strcmp(base, "propertyKeys") == 0)
+	{
+		/* properties are the columns of the label tables */
+		appendStringInfoString(&b, "(SELECT DISTINCT pg_catalog.to_jsonb(a.attname::pg_catalog.text) "
+							   "FROM pg_catalog.pg_attribute a WHERE a.attnum > 0 AND NOT a.attisdropped "
+							   "AND a.attrelid IN (");
+		foreach(lc, cx->vlabels)
+			appendStringInfo(&b, "%s%s::pg_catalog.regclass", n++ ? ", " : "",
+							 quote_literal_cstr(((VLabel *) lfirst(lc))->tbl));
+		foreach(lc, cx->elabels)
+			appendStringInfo(&b, "%s%s::pg_catalog.regclass", n++ ? ", " : "",
+							 quote_literal_cstr(((ELabel *) lfirst(lc))->tbl));
+		if (n == 0)
+			appendStringInfoString(&b, "NULL");
+		appendStringInfo(&b, ")) %s(c0)", al);
+	}
+	else if (strcmp(base, "procedures") == 0)
+	{
+		const ProcDef *p;
+
+		for (p = procs; p->name; p++)
+		{
+			StringInfoData y;
+			int			i;
+
+			initStringInfo(&y);
+			appendStringInfoString(&y, "pg_catalog.jsonb_build_array(");
+			for (i = 0; i < proc_ncols(p); i++)
+				appendStringInfo(&y, "%s%s::pg_catalog.text", i ? ", " : "",
+								 quote_literal_cstr(p->cols[i].yield));
+			appendStringInfoChar(&y, ')');
+			appendStringInfo(&b, "%s(%s, %s, %s)", n++ ? ", " : "(VALUES ",
+							 json_string_literal(p->name), json_string_literal(proc_signature(p)), y.data);
+		}
+		appendStringInfo(&b, ") %s(c0, c1, c2)", al);
+	}
+	else
+		elog(ERROR, "unexpected catalog procedure %s", pd->name);
+	return b.data;
+}
+
+static void
+translate_call(CyCtx *cx, Stage *st, Clause *c)
+{
+	const ProcDef *pd = find_proc(cx, c->proc, c->pos);
+	int			nargs = list_length(c->exprs);
+	int			maxargs = proc_nargs(pd);
+	int			ncols = proc_ncols(pd);
+	char	   *al = next_alias(cx, "pc");
+	char	   *nal = NULL;
+	List	   *items = c->yields;
+	List	   *newvars = NIL;
+	ListCell   *lc;
+	int			i;
+
+	if (nargs < pd->nreq || nargs > maxargs)
+	{
+		if (pd->nreq == maxargs)
+			cy_error(cx, ERRCODE_SYNTAX_ERROR, c->pos, "procedure %s() takes %d argument%s: %s",
+					 pd->name, maxargs, maxargs == 1 ? "" : "s", proc_signature(pd));
+		cy_error(cx, ERRCODE_SYNTAX_ERROR, c->pos, "procedure %s() takes %d to %d arguments: %s",
+				 pd->name, pd->nreq, maxargs, proc_signature(pd));
+	}
+	cx->allow_agg = false;
+
+	if (pd->func)
+	{
+		StringInfoData b;
+
+		initStringInfo(&b);
+		appendStringInfo(&b, "LATERAL %s.%s(graph => %s::pg_catalog.text", cx->schema, pd->func,
+						 quote_literal_cstr(cx->graph));
+		i = 0;
+		foreach(lc, c->exprs)
+		{
+			appendStringInfo(&b, ", %s => %s", pd->args[i].param,
+							 proc_arg_sql(cx, st->vars, lfirst(lc), pd->args[i].type));
+			i++;
+		}
+		if (pd->as_of)
+			appendStringInfoString(&b, ", as_of => $2");
+		appendStringInfo(&b, ") %s", al);
+		st->from = lappend(st->from, b.data);
+
+		/* vertex keys -> nodes, read as the caller */
+		for (i = 0; i < ncols; i++)
+		{
+			if (!pd->cols[i].isnode)
+				continue;
+			nal = next_alias(cx, "pn");
+			st->from = lappend(st->from, psprintf("%s %s", vertex_rel(cx, NIL), nal));
+			st->where = lappend(st->where, psprintf("%s.id = %s.%s", nal, al, pd->cols[i].sql));
+		}
+	}
+	else
+		st->from = lappend(st->from, catalog_proc_sql(cx, pd, al));
+
+	/* YIELD (no YIELD / YIELD *: every column under its own name) */
+	if (items == NIL)
+	{
+		for (i = 0; i < ncols; i++)
+		{
+			YieldItem  *y = palloc0(sizeof(YieldItem));
+
+			y->name = y->alias = (char *) pd->cols[i].yield;
+			y->pos = c->pos;
+			items = lappend(items, y);
+		}
+	}
+	foreach(lc, items)
+	{
+		YieldItem  *y = lfirst(lc);
+		CVar	   *v;
+
+		for (i = 0; i < ncols; i++)
+			if (strcmp(pd->cols[i].yield, y->name) == 0)
+				break;
+		if (i == ncols)
+			cy_error(cx, ERRCODE_UNDEFINED_COLUMN, y->pos,
+					 "procedure %s() has no output column `%s`; it yields %s",
+					 pd->name, y->name, proc_yields(pd));
+		if (find_var(st->vars, y->alias) || find_var(newvars, y->alias))
+			cy_error(cx, ERRCODE_DUPLICATE_ALIAS, y->pos, "variable `%s` is already declared", y->alias);
+		v = palloc0(sizeof(CVar));
+		v->name = y->alias;
+		if (pd->cols[i].isnode)
+		{
+			v->kind = VK_NODE;
+			v->id = psprintf("%s.id", nal);
+			v->label = psprintf("%s.label", nal);
+			v->props = psprintf("%s.props", nal);
+		}
+		else
+		{
+			v->kind = VK_VALUE;
+			v->expr = pd->func ? psprintf("pg_catalog.to_jsonb(%s.%s)", al, pd->cols[i].sql)
+				: psprintf("%s.%s", al, pd->cols[i].sql);
+		}
+		newvars = lappend(newvars, v);
+	}
+	st->vars = list_concat(st->vars, newvars);
+	if (c->where)
+		st->where = lappend(st->where, compb(cx, st->vars, c->where));
+}
+
 /*
  * WITH / RETURN.  Builds
  *   inner: SELECT [DISTINCT] cols FROM ... WHERE ... [GROUP BY ...]
@@ -3308,6 +4058,9 @@ translate_clauses(CyCtx *cx, Stage *stp, List *clauses)
 					}
 					break;
 				}
+			case CK_CALL:
+				translate_call(cx, &st, c);
+				break;
 			case CK_RETURN:
 				*stp = st;
 				return translate_projection(cx, &st, c->proj, true, NULL);
@@ -5181,6 +5934,97 @@ is_read_clause(Clause *c)
 	return !is_write_clause(c);
 }
 
+static void exec_write_clause(CyCtx *cx, Bindings *B, Clause *c);
+
+/*
+ * FOREACH (x IN list | clauses): the current rows are expanded by
+ * unwinding the list (as UNWIND would), the inner write clauses run over
+ * the expanded rows, and the outer bindings are kept unchanged (variables
+ * introduced inside FOREACH are not visible after it; changes to entities
+ * are, through entmap).
+ */
+static void
+exec_foreach(CyCtx *cx, Bindings *B, Clause *c)
+{
+	Bindings	inner;
+	Clause	   *u = palloc0(sizeof(Clause));
+	ListCell   *lc;
+
+	check_stack_depth();
+	if (schema_index(B->schema, c->var) >= 0)
+		cy_error(cx, ERRCODE_DUPLICATE_ALIAS, c->pos, "variable `%s` is already declared", c->var);
+	u->kind = CK_UNWIND;
+	u->expr = c->expr;
+	u->var = c->var;
+	u->pos = c->pos;
+	inner.schema = B->schema;
+	inner.rows = B->rows;
+	(void) exec_read(cx, &inner, list_make1(u), NULL, NULL);
+
+	/*
+	 * A list of nodes (or of relationships) makes the loop variable a node
+	 * (relationship), so that it can be used in patterns, SET and DELETE.
+	 */
+	{
+		int			idx = schema_index(inner.schema, c->var);
+		int			kind = ENT_NONE;
+		bool		uniform = true;
+
+		foreach(lc, inner.rows)
+		{
+			Jsonb	   *j = ((Jsonb **) lfirst(lc))[idx];
+			int			k;
+
+			if (j == NULL)
+				continue;
+			k = ent_kind(j);
+			if (k != ENT_NODE && k != ENT_REL)
+				uniform = false;
+			else if (kind == ENT_NONE)
+				kind = k;
+			else if (kind != k)
+				uniform = false;
+			if (!uniform)
+				break;
+		}
+		if (uniform && kind != ENT_NONE)
+		{
+			BVar	   *bv = mkbvar(c->var, kind == ENT_NODE ? VK_NODE : VK_REL);
+
+			inner.schema = list_copy(inner.schema);
+			list_nth_cell(inner.schema, idx)->ptr_value = bv;
+		}
+	}
+	foreach(lc, c->body)
+		exec_write_clause(cx, &inner, lfirst(lc));
+}
+
+static void
+exec_write_clause(CyCtx *cx, Bindings *B, Clause *c)
+{
+	switch (c->kind)
+	{
+		case CK_CREATE:
+			exec_create(cx, B, c);
+			break;
+		case CK_MERGE:
+			exec_merge(cx, B, c);
+			break;
+		case CK_SET:
+		case CK_REMOVE:
+			exec_set(cx, B, c);
+			break;
+		case CK_DELETE:
+			exec_delete(cx, B, c);
+			break;
+		case CK_FOREACH:
+			exec_foreach(cx, B, c);
+			break;
+		default:
+			elog(ERROR, "unexpected Cypher clause kind %d", (int) c->kind);
+	}
+}
+
 /* Execute a single query containing write clauses. */
 static void
 run_exec(CyCtx *cx, List *clauses, Tuplestorestate *ts, TupleDesc td)
@@ -5214,24 +6058,7 @@ run_exec(CyCtx *cx, List *clauses, Tuplestorestate *ts, TupleDesc td)
 			i = j;
 			continue;
 		}
-		switch (c->kind)
-		{
-			case CK_CREATE:
-				exec_create(cx, &B, c);
-				break;
-			case CK_MERGE:
-				exec_merge(cx, &B, c);
-				break;
-			case CK_SET:
-			case CK_REMOVE:
-				exec_set(cx, &B, c);
-				break;
-			case CK_DELETE:
-				exec_delete(cx, &B, c);
-				break;
-			default:
-				elog(ERROR, "unexpected Cypher clause kind %d", (int) c->kind);
-		}
+		exec_write_clause(cx, &B, c);
 		i++;
 	}
 	if (!returned)

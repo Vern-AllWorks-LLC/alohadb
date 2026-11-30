@@ -1,11 +1,14 @@
-"""Check that OTLP/protobuf and OTLP/JSON exports of the same spans store
-identical rows.
+"""Check that OTLP/protobuf and OTLP/JSON exports (and, with
+OTEL_GRPC_ENDPOINT, OTLP/gRPC exports) of the same spans store identical rows.
 
 Builds a fixed set of spans with the SDK (every attribute type, arrays,
 unicode, events, links, error status, all span kinds, scope attributes),
 exports them once with the protobuf exporter and once with the JSON
 exporter, and compares agenttrace.agenttrace_spans after each (all columns
-except ingested_at).  Also sends a gzip-compressed protobuf export.
+except ingested_at).  Also sends a gzip-compressed protobuf export.  With
+OTEL_GRPC_ENDPOINT=http://host:<pg_restapi.otlp_grpc_port> the same spans
+are also exported with the gRPC exporter (opentelemetry-exporter-otlp-proto-grpc),
+plain and gzip-compressed.
 
 Env: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS,
      PGHOST/PGPORT/PGUSER/PGDATABASE for psql (superuser; the spans table is
@@ -13,6 +16,7 @@ Env: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS,
 Prints "EQUIVALENT <n> spans" and exits 0 on success.
 """
 import json
+import os
 import subprocess
 import sys
 
@@ -108,9 +112,22 @@ rows_pbgz = export(ProtoExporter(compression=Compression.Gzip))
 psql("TRUNCATE agenttrace.agenttrace_spans")
 rows_json = export(JsonExporter())
 
+others = [("protobuf+gzip", rows_pbgz), ("json", rows_json)]
+
+grpc_endpoint = os.environ.get("OTEL_GRPC_ENDPOINT")
+if grpc_endpoint:
+    from grpc import Compression as GrpcCompression
+    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+        OTLPSpanExporter as GrpcExporter)
+    psql("TRUNCATE agenttrace.agenttrace_spans")
+    others.append(("grpc", export(GrpcExporter(endpoint=grpc_endpoint, insecure=True))))
+    psql("TRUNCATE agenttrace.agenttrace_spans")
+    others.append(("grpc+gzip", export(GrpcExporter(
+        endpoint=grpc_endpoint, insecure=True, compression=GrpcCompression.Gzip))))
+
 if len(rows_pb) != len(spans):
     sys.exit(f"protobuf export stored {len(rows_pb)} rows, expected {len(spans)}")
-for label, rows in (("protobuf+gzip", rows_pbgz), ("json", rows_json)):
+for label, rows in others:
     if rows != rows_pb:
         for a, b in zip(rows_pb, rows):
             for k in sorted(set(a) | set(b)):
@@ -118,4 +135,4 @@ for label, rows in (("protobuf+gzip", rows_pbgz), ("json", rows_json)):
                     print(f"{label} differs in span {a.get('name')!r} column {k}:\n"
                           f"  protobuf: {a.get(k)!r}\n  {label}: {b.get(k)!r}")
         sys.exit(f"MISMATCH between protobuf and {label}")
-print(f"EQUIVALENT {len(rows_pb)} spans")
+print(f"EQUIVALENT {len(rows_pb)} spans ({', '.join(['protobuf'] + [l for l, _ in others])})")

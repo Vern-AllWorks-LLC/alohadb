@@ -12,6 +12,9 @@
  *	  restapi_otlp_pb.c converts to the equivalent OTLP/JSON first.
  *	  gzip/deflate bodies are accepted when the server was built with zlib.
  *
+ *	  restapi_otlp_ingest() is the part shared with the OTLP/gRPC receiver
+ *	  (restapi_grpc.c): protobuf -> OTLP/JSON -> ingest function -> status.
+ *
  *	  Responses use the request's encoding.  Errors are google.rpc.Status:
  *	  {"code": <grpc code>, "message": "..."} for JSON, or the binary
  *	  message for protobuf; success is an empty ExportTraceServiceResponse.
@@ -50,15 +53,7 @@
 
 #define PROTOBUF_CONTENT_TYPE	"application/x-protobuf"
 
-/* google.rpc.Code values used in error bodies */
-#define GRPC_INVALID_ARGUMENT	3
-#define GRPC_NOT_FOUND			5
-#define GRPC_PERMISSION_DENIED	7
-#define GRPC_RESOURCE_EXHAUSTED	8
-#define GRPC_UNIMPLEMENTED		12
-#define GRPC_INTERNAL			13
-#define GRPC_UNAVAILABLE		14
-#define GRPC_UNAUTHENTICATED	16
+/* google.rpc.Code values (GRPC_*) are in pg_restapi.h */
 
 /* ----------------------------------------------------------------
  * restapi_otlp_error
@@ -139,14 +134,18 @@ media_type(const char *content_type)
 	return asc_tolower(mt, len);
 }
 
-#ifdef HAVE_LIBZ
 /*
- * Inflate a gzip or zlib body.  Returns 0 on success, 413 if the output
- * would exceed max_out, 400 if the data is corrupt.
+ * restapi_otlp_inflate
+ *		Inflate a gzip or zlib body.
+ *
+ * Returns 0 on success, 413 if the output would exceed max_out, 400 if the
+ * data is corrupt, 415 if the server was built without zlib.
  */
-static int
-inflate_body(const char *in, int in_len, int max_out, char **out, int *out_len)
+int
+restapi_otlp_inflate(const char *in, int in_len, int max_out,
+					 char **out, int *out_len)
 {
+#ifdef HAVE_LIBZ
 	z_stream	zs;
 	StringInfoData buf;
 	int			rc;
@@ -173,20 +172,26 @@ inflate_body(const char *in, int in_len, int max_out, char **out, int *out_len)
 		if (buf.len > max_out)
 		{
 			inflateEnd(&zs);
+			pfree(buf.data);
 			return 413;
 		}
 	} while (rc == Z_OK);
 
 	inflateEnd(&zs);
 	if (rc != Z_STREAM_END)
+	{
+		pfree(buf.data);
 		return 400;
+	}
 
 	buf.data[buf.len] = '\0';
 	*out = buf.data;
 	*out_len = buf.len;
 	return 0;
-}
+#else
+	return 415;
 #endif
+}
 
 /* Map a SQL error to an HTTP status and gRPC code. */
 static void
@@ -220,91 +225,83 @@ classify_error(int sqlerrcode, int *status, int *grpc)
 	}
 }
 
-/* ----------------------------------------------------------------
- * restapi_handle_otlp
+/* Fill an OTLP result; message is copied into the current context. */
+static void
+set_result(RestApiOtlpResult *r, int status, int grpc_code, const char *message)
+{
+	r->status = status;
+	r->grpc_code = grpc_code;
+	r->message = message ? pstrdup(message) : NULL;
+}
+
+/*
+ * restapi_otlp_check_enabled
+ *		Is the receiver configured?  Shared by the HTTP and gRPC receivers.
  *
- * Handle a request to /v1/traces.  Runs outside any transaction and
- * starts its own; the response is allocated in resp_cxt.
+ * The worker is connected as a superuser; never run the ingest function
+ * with those rights, so pg_restapi.default_role is required.
+ */
+bool
+restapi_otlp_check_enabled(RestApiOtlpResult *r)
+{
+	if (restapi_otlp_traces_function == NULL ||
+		restapi_otlp_traces_function[0] == '\0')
+	{
+		set_result(r, 404, GRPC_NOT_FOUND,
+				   "OTLP receiver is disabled; set pg_restapi.otlp_traces_function");
+		return false;
+	}
+	if (restapi_default_role == NULL || restapi_default_role[0] == '\0')
+	{
+		set_result(r, 403, GRPC_PERMISSION_DENIED,
+				   "OTLP receiver disabled: set pg_restapi.default_role");
+		return false;
+	}
+	return true;
+}
+
+/*
+ * restapi_otlp_check_token
+ *		Check the Authorization value against pg_restapi.otlp_token.
+ */
+bool
+restapi_otlp_check_token(const char *authorization, RestApiOtlpResult *r)
+{
+	if (restapi_otlp_token && restapi_otlp_token[0] != '\0' &&
+		!restapi_bearer_ok(authorization, restapi_otlp_token))
+	{
+		set_result(r, 401, GRPC_UNAUTHENTICATED,
+				   "missing or invalid bearer token");
+		return false;
+	}
+	return true;
+}
+
+/* ----------------------------------------------------------------
+ * restapi_otlp_ingest
+ *
+ * The core of both receivers: convert an (uncompressed) protobuf
+ * ExportTraceServiceRequest to OTLP/JSON if pb, validate it and call
+ * pg_restapi.otlp_traces_function as pg_restapi.default_role in its own
+ * transaction.  Runs outside any transaction.  The result (status 200 on
+ * success, else the HTTP status, gRPC code and message) is allocated in
+ * cxt, which is also the current memory context on return.
  * ---------------------------------------------------------------- */
-RestApiResponse *
-restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
+void
+restapi_otlp_ingest(const char *body, int body_len, bool pb,
+					MemoryContext cxt, RestApiOtlpResult *r)
 {
 	const char *func = restapi_otlp_traces_function;
-	char	   *body = req->body;
-	int			body_len = req->body_len;
-	char	   *mt;
-	bool		pb;
 	char	   *sql;
 	volatile int status = 200;
 	volatile int grpc = 0;
 	char	   *volatile errmsg_copy = NULL;
 
-	MemoryContextSwitchTo(resp_cxt);
+	MemoryContextSwitchTo(cxt);
+	memset(r, 0, sizeof(*r));
 
-	mt = media_type(req->content_type);
-	pb = (strcmp(mt, "application/x-protobuf") == 0 ||
-		  strcmp(mt, "application/protobuf") == 0);
-
-	if (func == NULL || func[0] == '\0')
-		return otlp_error(pb, 404, GRPC_NOT_FOUND,
-							  "OTLP receiver is disabled; set pg_restapi.otlp_traces_function");
-
-	/*
-	 * The worker is connected as a superuser; never run the ingest function
-	 * with those rights.
-	 */
-	if (restapi_default_role == NULL || restapi_default_role[0] == '\0')
-		return otlp_error(pb, 403, GRPC_PERMISSION_DENIED,
-							  "OTLP receiver disabled: set pg_restapi.default_role");
-
-	if (strcmp(req->method, "POST") != 0)
-		return otlp_error(pb, 405, GRPC_UNIMPLEMENTED, "use POST for /v1/traces");
-
-	/* Bearer token */
-	if (restapi_otlp_token && restapi_otlp_token[0] != '\0' &&
-		!restapi_bearer_ok(req->authorization, restapi_otlp_token))
-		return otlp_error(pb, 401, GRPC_UNAUTHENTICATED,
-							  "missing or invalid bearer token");
-
-	/* Content type: JSON or protobuf */
-	if (!pb && mt[0] != '\0' && strcmp(mt, "application/json") != 0)
-		return otlp_error(pb, 415, GRPC_UNIMPLEMENTED,
-					  "unsupported Content-Type; send application/x-protobuf "
-					  "or application/json");
-
-	/* Content encoding */
-	if (req->content_encoding[0] != '\0' &&
-		pg_strcasecmp(req->content_encoding, "identity") != 0)
-	{
-		if (pg_strcasecmp(req->content_encoding, "gzip") == 0 ||
-			pg_strcasecmp(req->content_encoding, "deflate") == 0)
-		{
-#ifdef HAVE_LIBZ
-			char	   *plain;
-			int			plain_len;
-			int			rc;
-
-			rc = inflate_body(body, body_len, RESTAPI_MAX_BODY_BYTES(),
-							  &plain, &plain_len);
-			if (rc == 413)
-				return otlp_error(pb, 413, GRPC_RESOURCE_EXHAUSTED,
-									  psprintf("decompressed body exceeds pg_restapi.max_body_size (%d kB)",
-											   restapi_max_body_size));
-			if (rc != 0)
-				return otlp_error(pb, 400, GRPC_INVALID_ARGUMENT,
-									  "corrupt compressed body");
-			body = plain;
-			body_len = plain_len;
-#else
-			return otlp_error(pb, 415, GRPC_UNIMPLEMENTED,
-								  "compressed bodies are not supported by this build (no zlib); "
-								  "set OTEL_EXPORTER_OTLP_COMPRESSION=none");
-#endif
-		}
-		else
-			return otlp_error(pb, 415, GRPC_UNIMPLEMENTED,
-								  "unsupported Content-Encoding (use gzip or none)");
-	}
+	if (!restapi_otlp_check_enabled(r))
+		return;
 
 	if (pb)
 	{
@@ -321,18 +318,27 @@ restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
 					   (size_t) MaxAllocSize / 2);
 		json = otlp_pb_traces_to_json(body, body_len, max_json, &json_len, &perr);
 		if (json == NULL)
-			return otlp_error(pb, 400, GRPC_INVALID_ARGUMENT,
-						  psprintf("invalid OTLP protobuf request: %s", perr));
+		{
+			set_result(r, 400, GRPC_INVALID_ARGUMENT,
+					   psprintf("invalid OTLP protobuf request: %s", perr));
+			return;
+		}
 		body = json;
 		body_len = json_len;
 	}
 
 	if (body == NULL || body_len == 0)
-		return otlp_error(pb, 400, GRPC_INVALID_ARGUMENT, "empty request body");
+	{
+		set_result(r, 400, GRPC_INVALID_ARGUMENT, "empty request body");
+		return;
+	}
 	if (memchr(body, '\0', body_len) != NULL ||
 		!pg_verifymbstr(body, body_len, true))
-		return otlp_error(pb, 400, GRPC_INVALID_ARGUMENT,
-							  "request body is not valid text in the database encoding");
+	{
+		set_result(r, 400, GRPC_INVALID_ARGUMENT,
+				   "request body is not valid text in the database encoding");
+		return;
+	}
 
 	/* Quote the configured function name safely (it is admin-set anyway). */
 	{
@@ -340,8 +346,11 @@ restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
 		List	   *names = stringToQualifiedNameList(func, (Node *) &escontext);
 
 		if (names == NIL || escontext.error_occurred)
-			return otlp_error(pb, 500, GRPC_INTERNAL,
-								  "invalid pg_restapi.otlp_traces_function");
+		{
+			set_result(r, 500, GRPC_INTERNAL,
+					   "invalid pg_restapi.otlp_traces_function");
+			return;
+		}
 		sql = psprintf("SELECT %s($1::pg_catalog.jsonb)", NameListToQuotedString(names));
 	}
 
@@ -386,11 +395,11 @@ restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
 		int			st;
 		int			gc;
 
-		MemoryContextSwitchTo(resp_cxt);
+		MemoryContextSwitchTo(cxt);
 		edata = CopyErrorData();
 		FlushErrorState();
 		AbortCurrentTransaction();
-		MemoryContextSwitchTo(resp_cxt);
+		MemoryContextSwitchTo(cxt);
 
 		classify_error(edata->sqlerrcode, &st, &gc);
 		status = st;
@@ -403,11 +412,85 @@ restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
 	}
 	PG_END_TRY();
 
-	MemoryContextSwitchTo(resp_cxt);
+	MemoryContextSwitchTo(cxt);
 	pgstat_report_activity(STATE_IDLE, NULL);
 
-	if (status != 200)
-		return otlp_error(pb, status, grpc, errmsg_copy);
+	r->status = status;
+	r->grpc_code = grpc;
+	r->message = errmsg_copy;
+}
+
+/* ----------------------------------------------------------------
+ * restapi_handle_otlp
+ *
+ * Handle a request to /v1/traces.  Runs outside any transaction and
+ * starts its own; the response is allocated in resp_cxt.
+ * ---------------------------------------------------------------- */
+RestApiResponse *
+restapi_handle_otlp(RestApiRequest *req, MemoryContext resp_cxt)
+{
+	char	   *body = req->body;
+	int			body_len = req->body_len;
+	char	   *mt;
+	bool		pb;
+	RestApiOtlpResult r;
+
+	MemoryContextSwitchTo(resp_cxt);
+
+	mt = media_type(req->content_type);
+	pb = (strcmp(mt, "application/x-protobuf") == 0 ||
+		  strcmp(mt, "application/protobuf") == 0);
+
+	if (!restapi_otlp_check_enabled(&r))
+		return otlp_error(pb, r.status, r.grpc_code, r.message);
+
+	if (strcmp(req->method, "POST") != 0)
+		return otlp_error(pb, 405, GRPC_UNIMPLEMENTED, "use POST for /v1/traces");
+
+	if (!restapi_otlp_check_token(req->authorization, &r))
+		return otlp_error(pb, r.status, r.grpc_code, r.message);
+
+	/* Content type: JSON or protobuf */
+	if (!pb && mt[0] != '\0' && strcmp(mt, "application/json") != 0)
+		return otlp_error(pb, 415, GRPC_UNIMPLEMENTED,
+					  "unsupported Content-Type; send application/x-protobuf "
+					  "or application/json");
+
+	/* Content encoding */
+	if (req->content_encoding[0] != '\0' &&
+		pg_strcasecmp(req->content_encoding, "identity") != 0)
+	{
+		if (pg_strcasecmp(req->content_encoding, "gzip") == 0 ||
+			pg_strcasecmp(req->content_encoding, "deflate") == 0)
+		{
+			char	   *plain;
+			int			plain_len;
+			int			rc;
+
+			rc = restapi_otlp_inflate(body, body_len, RESTAPI_MAX_BODY_BYTES(),
+									  &plain, &plain_len);
+			if (rc == 413)
+				return otlp_error(pb, 413, GRPC_RESOURCE_EXHAUSTED,
+									  psprintf("decompressed body exceeds pg_restapi.max_body_size (%d kB)",
+											   restapi_max_body_size));
+			if (rc == 415)
+				return otlp_error(pb, 415, GRPC_UNIMPLEMENTED,
+								  "compressed bodies are not supported by this build (no zlib); "
+								  "set OTEL_EXPORTER_OTLP_COMPRESSION=none");
+			if (rc != 0)
+				return otlp_error(pb, 400, GRPC_INVALID_ARGUMENT,
+									  "corrupt compressed body");
+			body = plain;
+			body_len = plain_len;
+		}
+		else
+			return otlp_error(pb, 415, GRPC_UNIMPLEMENTED,
+								  "unsupported Content-Encoding (use gzip or none)");
+	}
+
+	restapi_otlp_ingest(body, body_len, pb, resp_cxt, &r);
+	if (r.status != 200)
+		return otlp_error(pb, r.status, r.grpc_code, r.message);
 
 	{
 		RestApiResponse *resp = palloc0(sizeof(RestApiResponse));

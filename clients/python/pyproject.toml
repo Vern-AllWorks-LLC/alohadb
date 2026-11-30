@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "alohadb"
+dynamic = ["version"]
+description = "Client SDK and MCP server for AlohaDB: agent memory, Cypher graphs and agent traces over HTTP"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+authors = [{ name = "AlohaDB" }]
+keywords = ["alohadb", "postgresql", "agent memory", "mcp", "llm", "rag", "opentelemetry"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+dependencies = ["httpx>=0.24,<1"]
+
+[project.optional-dependencies]
+mcp = ["mcp>=2,<3; python_version >= '3.10'"]
+test = ["pytest>=7", "pytest-asyncio>=0.21"]
+
+[project.scripts]
+alohadb-mcp = "alohadb.mcp_server:main"
+
+[project.urls]
+Source = "https://github.com/Vern-AllWorks-LLC/alohadb"
+
+[tool.hatch.version]
+path = "src/alohadb/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/alohadb"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: needs a live server (ALOHADB_TEST_URL / ALOHADB_TEST_KEY)"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = false
+warn_unused_ignores = true

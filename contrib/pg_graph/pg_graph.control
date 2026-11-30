@@ -1,5 +1,5 @@
 # pg_graph extension
 comment = 'Property graphs over ordinary tables: enforced schema, temporal/as-of traversal, graph algorithms, GNN sampling, OpenCypher queries (reads, writes, shortest paths)'
-default_version = '1.2'
+default_version = '1.3'
 module_pathname = '$libdir/pg_graph'
 relocatable = false

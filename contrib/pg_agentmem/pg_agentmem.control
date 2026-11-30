@@ -1,5 +1,5 @@
 # pg_agentmem extension
 comment = 'AlohaDB Agent Memory - scoped long-term memory for AI agents: temporal versions, entity context graph, hybrid (vector + keyword + graph + recency + importance) recall'
-default_version = '1.1'
+default_version = '1.2'
 relocatable = false
 superuser = false

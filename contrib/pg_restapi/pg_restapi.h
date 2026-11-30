@@ -6,7 +6,8 @@
  *	  Provides an auto-generated REST API for PostgreSQL tables,
  *	  served by a background worker running a TCP HTTP server.
  *	  Supports GET/POST/PUT/DELETE mapped to SELECT/INSERT/UPDATE/DELETE,
- *	  plus an optional OTLP/HTTP (JSON) trace receiver at /v1/traces.
+ *	  plus an optional OTLP trace receiver: OTLP/HTTP at /v1/traces and,
+ *	  on pg_restapi.otlp_grpc_port, OTLP/gRPC over cleartext HTTP/2.
  *
  *	  Patent note: PostgREST (MIT, 2014) is extensive prior art.
  *
@@ -109,6 +110,7 @@ typedef struct RestApiConn
 	int				content_length;	/* declared body length */
 	bool			chunked;		/* Transfer-Encoding: chunked */
 	int				error_status;	/* early error (400/411/413/431), or 0 */
+	struct RestApiH2 *h2;			/* HTTP/2 (gRPC) state, NULL for HTTP/1.1 */
 } RestApiConn;
 
 /* ----------------------------------------------------------------
@@ -125,6 +127,8 @@ extern char *restapi_otlp_traces_function;
 extern char *restapi_otlp_token;
 extern char *restapi_api_token;
 extern char *restapi_allowed_roles;
+extern char *restapi_rpc_schemas;
+extern int	restapi_otlp_grpc_port;
 
 /* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
 extern bool restapi_bearer_ok(const char *authorization, const char *token);
@@ -172,9 +176,54 @@ extern char *otlp_pb_traces_to_json(const char *buf, int len, size_t max_out,
 									int *out_len, const char **errmsg);
 extern char *otlp_pb_status(int grpc_code, const char *message, int *out_len);
 
+/* google.rpc.Code values */
+#define GRPC_OK					0
+#define GRPC_INVALID_ARGUMENT	3
+#define GRPC_NOT_FOUND			5
+#define GRPC_PERMISSION_DENIED	7
+#define GRPC_RESOURCE_EXHAUSTED	8
+#define GRPC_UNIMPLEMENTED		12
+#define GRPC_INTERNAL			13
+#define GRPC_UNAVAILABLE		14
+#define GRPC_UNAUTHENTICATED	16
+
+/* outcome of an OTLP export: status 200, or HTTP status + gRPC code */
+typedef struct RestApiOtlpResult
+{
+	int			status;
+	int			grpc_code;
+	char	   *message;
+} RestApiOtlpResult;
+
+extern bool restapi_otlp_check_enabled(RestApiOtlpResult *r);
+extern bool restapi_otlp_check_token(const char *authorization,
+									 RestApiOtlpResult *r);
+extern int	restapi_otlp_inflate(const char *in, int in_len, int max_out,
+								 char **out, int *out_len);
+extern void restapi_otlp_ingest(const char *body, int body_len, bool pb,
+								MemoryContext cxt, RestApiOtlpResult *r);
 extern RestApiResponse *restapi_otlp_error(int status_code, int grpc_code,
 										   const char *message);
 extern RestApiResponse *restapi_handle_otlp(RestApiRequest *req,
 											MemoryContext resp_cxt);
+
+/* ----------------------------------------------------------------
+ * RPC API and authentication (restapi_rpc.c)
+ * ---------------------------------------------------------------- */
+
+#define RESTAPI_RPC_PATH	"/rpc"
+
+extern RestApiResponse *restapi_authenticate(RestApiRequest *req, const char *what);
+extern RestApiResponse *restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt);
+
+/* ----------------------------------------------------------------
+ * OTLP/gRPC receiver: HTTP/2 connections (restapi_grpc.c)
+ * ---------------------------------------------------------------- */
+
+extern void restapi_h2_init(RestApiConn *conn);
+extern uint32 restapi_h2_wait_events(RestApiConn *conn);
+extern bool restapi_h2_read(RestApiConn *conn);
+extern bool restapi_h2_write(RestApiConn *conn);
+extern void restapi_h2_free(RestApiConn *conn);
 
 #endif							/* ALOHADB_RESTAPI_H */

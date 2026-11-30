@@ -69,19 +69,20 @@ SELECT agenttrace_ingest_span('5b8efff798038103d269b633813fc60c', '00f067aa0ba90
          now(), now() + interval '2 s', attributes => '{"gen_ai.usage.input_tokens": 812}');
 ```
 
-**Receiving traces over HTTP.** With `pg_restapi` preloaded, `POST /v1/traces` accepts OTLP/HTTP in both encodings, protobuf (`application/x-protobuf`, the OpenTelemetry SDK default) and JSON, optionally gzip-compressed, and calls the ingest function in its own transaction as `pg_restapi.default_role`. That setting is required, and it must not be a superuser role; otherwise the endpoint answers 403. In `postgresql.conf`:
+**Receiving traces over HTTP or gRPC.** With `pg_restapi` preloaded, `POST /v1/traces` accepts OTLP/HTTP in both encodings, protobuf (`application/x-protobuf`, the OpenTelemetry SDK default) and JSON, optionally gzip-compressed, and calls the ingest function in its own transaction as `pg_restapi.default_role`. That setting is required, and it must not be a superuser role; otherwise the endpoint answers 403. Set `pg_restapi.otlp_grpc_port` to also accept OTLP/gRPC (`TraceService/Export`) on that port; it goes through the same conversion, role, token and limits. In `postgresql.conf`:
 
 ```
 shared_preload_libraries = 'pg_restapi'
 pg_restapi.database = 'appdb'                  # where pg_agenttrace is installed
 pg_restapi.port = 4318                         # the usual OTLP/HTTP port
+pg_restapi.otlp_grpc_port = 4317               # optional: OTLP/gRPC (restart to change)
 pg_restapi.otlp_traces_function = 'agenttrace.agenttrace_ingest_otlp'
 pg_restapi.otlp_token = 'long-random-secret'   # requires Authorization: Bearer <token>
 pg_restapi.default_role = 'trace_writer'
 pg_restapi.max_body_size = '16MB'
 ```
 
-Then point the agent framework's OpenTelemetry exporter at it. Any OTLP/HTTP protocol works (`http/protobuf`, the default, or `http/json`); gRPC does not:
+Then point the agent framework's OpenTelemetry exporter at it. Every OTLP protocol works: `http/protobuf` (the default of most SDKs), `http/json`, and `grpc`:
 
 ```
 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://db-host:4318/v1/traces
@@ -92,12 +93,24 @@ OTEL_SERVICE_NAME=my-agent
 
 (`%20` is how the OTel spec encodes the space in that header value; most SDKs also accept a literal space.)
 
-**Python SDK.** The standard exporter works as is (tested with SDK 1.45, protobuf with and without `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip`, and the JSON exporter `opentelemetry-exporter-otlp-json-http`; both encodings store identical rows):
+For gRPC, use the `pg_restapi.otlp_grpc_port` endpoint without a path. The receiver speaks cleartext HTTP/2 (no TLS), so use an `http://` endpoint (or `OTEL_EXPORTER_OTLP_INSECURE=true`); put TLS in front with a proxy if the traffic leaves a trusted network:
+
+```
+OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://db-host:4317
+OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20long-random-secret
+OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip     # optional
+```
+
+gRPC errors use the same mapping as the HTTP status codes: `INVALID_ARGUMENT` (bad data), `UNAUTHENTICATED`, `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED` (over `pg_restapi.max_body_size`, compressed or not), `UNAVAILABLE` (retryable), `UNIMPLEMENTED` (other methods, such as metrics or logs), `INTERNAL`.
+
+**Python SDK.** The standard exporters work as is (tested with SDK 1.45: protobuf with and without `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip`, the JSON exporter `opentelemetry-exporter-otlp-json-http`, and the gRPC exporter `opentelemetry-exporter-otlp-proto-grpc` with and without gzip; all of them store identical rows). The Node.js gRPC exporter (`@opentelemetry/exporter-trace-otlp-grpc`) works too.
 
 ```
 pip install opentelemetry-sdk opentelemetry-distro opentelemetry-exporter-otlp-proto-http
 opentelemetry-instrument python my_agent.py
 # or in code: from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+# gRPC: pip install opentelemetry-exporter-otlp-proto-grpc, OTEL_EXPORTER_OTLP_PROTOCOL=grpc
 ```
 
 Responses use the request's encoding: an empty `ExportTraceServiceResponse` on success and a `google.rpc.Status` on errors (400 for malformed or invalid data, 401 bad token, 403 role problems, 413 too large, 503 retryable).
@@ -260,17 +273,17 @@ SELECT graph_cypher_sql('social', 'MATCH (a)-[:follows]->(b) RETURN a.name AS a,
 
 | Construct | Supported |
 |---|---|
-| Clauses | `MATCH` (comma-separated patterns), `OPTIONAL MATCH`, `WHERE`, `WITH` (projection, aggregation, `DISTINCT`, `ORDER BY`/`SKIP`/`LIMIT`, `WHERE`), `UNWIND`, `RETURN`, `UNION` / `UNION ALL` |
+| Clauses | `MATCH` (comma-separated patterns), `OPTIONAL MATCH`, `WHERE`, `WITH` (projection, aggregation, `DISTINCT`, `ORDER BY`/`SKIP`/`LIMIT`, `WHERE`), `UNWIND`, `CALL ... YIELD` (1.3, see below), `RETURN`, `UNION` / `UNION ALL` |
 | Node patterns | `(n)`, `(n:Label)`, `(:Label {prop: value})`, `{prop: $param}`; unlabeled nodes match every vertex label |
 | Relationships | `-[r:TYPE]->`, `<-[r]-`, undirected `-[r]-`, `-->`, `--`, several types `[:A\|B]`, inline `{prop: value}`; undirected edge labels match either arrow |
 | Variable length | `-[:T*]->`, `*2`, `*1..3`, `*..3`, `*2..`, `*0..2`; recursive CTE in which a relationship is never used twice (cycle-safe); unbounded upper limits are capped by `pg_graph.cypher_max_hops` (default 10); `r` is bound to the list of relationships |
 | Uniqueness | relationships matched by one `MATCH` are pairwise distinct (Cypher relationship isomorphism) |
 | Predicates | `=`, `<>`/`!=`, `<`, `<=`, `>`, `>=` (chainable: `a < b <= c` means `a < b AND b <= c`), `AND`, `OR`, `XOR`, `NOT`, `IS [NOT] NULL`, `IN` list or `$param`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` (whole-string POSIX regex), label tests `n:Label` / `r:TYPE`; openCypher precedence: `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` and `IS [NOT] NULL` bind tighter than comparisons (`x IN $l = false` is `(x IN $l) = false`), which bind tighter than `NOT`, `AND`, `XOR`, `OR` |
 | Expressions | literals (numbers, strings, booleans, `null`, lists, maps), `$params`, property access, `x[i]` / `m['key']`, `+ - * / % ^`, string and list `+`, `CASE` (simple and generic) |
-| Functions | `id`, `labels`, `type`, `properties`, `keys`, `coalesce`, `size`, `length`, `toLower`, `toUpper`, `toString`, `toInteger`, `toFloat`, `toBoolean`, `abs`, `trim`, `head`, `last`, `exists` |
+| Functions | `id`, `labels`, `type`, `properties`, `keys`, `coalesce`, `size`, `length`, `toLower`, `toUpper`, `toString`, `toInteger`, `toFloat`, `toBoolean`, `abs`, `trim`, `head`, `last`, `exists`; 1.2: `nodes`, `relationships`; 1.3: see below |
 | Aggregates | `count(*)`, `count(x)`, `collect`, `sum`, `avg`, `min`, `max` (with `DISTINCT`), implicit grouping by the non-aggregated items |
 | Results | nodes as `{"id", "label", "properties"}`, relationships as `{"id", "type", "start", "end", "properties"}`; columns without `AS` are named by their expression text |
-| Not supported | write clauses, named paths `p = (...)`, `shortestPath()`, pattern expressions and `EXISTS {}` subqueries, list comprehensions, list slices, `CALL` procedures, map projections |
+| Not supported | write clauses in `graph_cypher()` (use `graph_cypher_exec()`), pattern expressions and `EXISTS {}` subqueries, `CALL {}` subqueries, list slices, map projections |
 
 Values follow Cypher semantics: comparing values of different types yields `null`, integer division truncates. Numbers, strings, booleans and lists are orderable; lists compare lexicographically element by element (`[2] < [1, 5]` is false, `[1] < [1, 0]` is true) and are incomparable (`null`) when an element pair before the first difference is (`[1, 2] < [1, null]`); maps, nodes and relationships are incomparable. `ORDER BY`, `min()` and `max()` use Cypher's global sort order (maps, nodes, relationships, lists, strings, booleans, numbers, then `null`). Every vertex a pattern matches is read as the calling user: an anonymous node such as `()` in `(p)-[:WORKS_AT]->()` is not joined when foreign keys guarantee it exists, but still probed with `EXISTS` on its vertex table, so table privileges and row-level security on that table apply. Inline property filters run on each row's JSON properties, so very large vertex tables are best entered through a selective `id(n) = $id` or a pattern that starts from an already-bound node.
 
@@ -294,7 +307,47 @@ SELECT * FROM graph_cypher('social',
    RETURN length(p) AS hops, [n IN nodes(p) | n.name] AS via');
 ```
 
-Not supported: MERGE of whole patterns with unbound nodes, multi-label nodes and label SET/REMOVE (a label is a table), `FOREACH`, `CALL`, write clauses combined with `UNION`, and `range()`.
+Not supported: MERGE of whole patterns with unbound nodes, multi-label nodes and label SET/REMOVE (a label is a table), and write clauses combined with `UNION`.
+
+**Functions, `FOREACH` and `CALL` procedures (`pg_graph` 1.3).** `ALTER EXTENSION pg_graph UPDATE` adds the SQL helpers. Until then, a query that needs them fails with an error that says to update.
+
+- List and string functions: `range(start, end [, step])`. It is inclusive and takes integers only. A negative step counts down, a range that is empty in the step's direction returns `[]`, a step of 0 is an error, and a range of more than 1,000,000 elements is an error. Also `reverse` (strings and lists), `tail`, `split` (an empty delimiter splits into characters), `substring(s, start [, length])` (0-based), `left`, `right`, `ltrim`, `rtrim`, `replace` and `isEmpty`.
+- Numeric functions: `round(x [, precision])`, `ceil`, `floor`, `sqrt`, `sign`, `exp`, `log`, `log10`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `pi()`, `e()` and `rand()`. Out-of-domain arguments such as `sqrt(-1)` return `null`.
+- Entity functions: `startNode(r)` and `endNode(r)` return the end nodes as node values. `elementId(x)` returns `"Label:key"` for nodes and the relationship id for relationships.
+- Conversion and time functions: `toStringOrNull`, `toIntegerOrNull`, `toFloatOrNull` and `toBooleanOrNull` (the plain conversion functions already return `null` when they cannot convert), and `randomUUID()`. `timestamp()` returns milliseconds since the epoch. `date()` and `datetime()` return the current date or time, and `date(str)` and `datetime(str)` parse a string. All of these return ISO 8601 strings (`"2024-03-05"`, `"2024-03-05T10:11:12+00:00"`), and the current time is the transaction's.
+- `FOREACH (x IN list | clauses)` (`graph_cypher_exec()` only) runs `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and nested `FOREACH` for every element and every incoming row. If every element is a node, or every element is a relationship, `x` is bound as one, so `FOREACH (n IN nodes(p) | SET n.seen = true)` and `FOREACH (a IN friends | CREATE (a)-[:KNOWS]->(b))` both work. `x` is not visible after the `FOREACH`, but changes made to entities inside it are. Each inner clause runs over all of the expanded rows in order before the next clause starts, which is the same clause-at-a-time model as the rest of `graph_cypher_exec()`. A `MERGE` therefore sees the nodes that earlier elements created. `graph_cypher()` rejects `FOREACH` like any other write.
+- `CALL proc(args) [YIELD col [AS alias], ... | YIELD *] [WHERE pred]` can be followed by any clause (`MATCH`, `WITH`, `RETURN`, `ORDER BY`/`LIMIT`, and writes in `graph_cypher_exec()`). A query that ends with `CALL` returns the yielded columns. Without `YIELD`, that is every column. It works in `graph_cypher()`, `graph_cypher_exec()` and `graph_cypher_sql()`. Arguments are positional Cypher expressions, so they can be parameters or variables of earlier clauses, and trailing optional arguments can be left out. A node argument can be a node value or an integer vertex key. `relationshipTypes` is a type name or a list of them, and `null` means all types. Procedure names are case-insensitive. An unknown procedure, a wrong number of arguments or an unknown `YIELD` column is an error, and the unknown-procedure error lists the procedures that exist.
+- Algorithm procedures run the algorithm functions above as the caller, with the query's `as_of` (except `temporalPaths`, which takes its own start time). A `node` or `neighbor` column is joined back to the vertex tables, so it is an ordinary node that later clauses can match from, as in `CALL algo.pageRank() YIELD node, score MATCH (node)-[:follows]->(m) RETURN ...`. Vertices the caller cannot read because of privileges or row-level security are dropped from the output. The algorithms traverse edges that the caller can read, and reading a table without privilege is an error. Output order is not guaranteed, so use `ORDER BY` (for example `ORDER BY step` for paths).
+
+| Procedure | YIELD columns | Maps to |
+|---|---|---|
+| `algo.pageRank([dampingFactor [, iterations [, relationshipTypes]]])` | `node`, `score` | `graph_pagerank` (defaults 0.85, 20) |
+| `algo.shortestPath(start, end [, relationshipTypes [, direction]])` | `step`, `node`, `cost` | `graph_shortest_path` (Dijkstra on the weight column, hop count without one; direction `'out'`, `'in'` or `'both'`, default `'out'`); no rows if `end` is unreachable |
+| `algo.bfs(start [, maxDepth [, relationshipTypes [, direction]]])` | `node`, `depth`, `nodeIds` (vertex keys from `start`) | `graph_bfs` (default depth 3) |
+| `algo.connectedComponents([relationshipTypes])` | `node`, `componentId` (smallest vertex key in the component) | `graph_connected_components` |
+| `algo.degree([relationshipTypes])` | `node`, `inDegree`, `outDegree`, `degree` | `graph_degree` (degree centrality) |
+| `algo.neighbors(node [, relationshipTypes [, direction]])` | `neighbor`, `relationshipType`, `direction`, `weight`, `validFrom`, `validTo` | `graph_neighbors` |
+| `algo.temporalPaths(start, startTime [, maxHops [, relationshipTypes [, direction]]])` | `node`, `arrival`, `hops`, `nodeIds` | `graph_temporal_paths` (default 10 hops) |
+| `pg_graph.labels()`, `db.labels()` | `label` | vertex labels of the graph |
+| `pg_graph.relationshipTypes()`, `db.relationshipTypes()` | `relationshipType`, `startLabel`, `endLabel`, `directed` | edge labels of the graph |
+| `pg_graph.propertyKeys()`, `db.propertyKeys()` | `propertyKey` | column names of the label tables |
+| `pg_graph.procedures()` | `name`, `signature`, `yields` | this table |
+
+```sql
+SELECT * FROM graph_cypher('social',
+  'CALL algo.pageRank(0.85, 20, ["follows"]) YIELD node, score
+   MATCH (node)-[:follows]->(m) RETURN node.name AS who, score, count(m) AS follows
+   ORDER BY score DESC LIMIT 5');
+SELECT * FROM graph_cypher('social',
+  'MATCH (a:person {name: $a}), (b:person {name: $b})
+   CALL algo.shortestPath(a, b, "follows") YIELD step, node, cost
+   RETURN step, node.name AS name, cost ORDER BY step', '{"a": "Ada", "b": "Zed"}');
+SELECT * FROM graph_cypher('social', 'CALL db.labels()');
+SELECT * FROM graph_cypher_exec('social',
+  'MATCH (a:person {name: "Ada"}) FOREACH (i IN range(1, 3) | CREATE (a)-[:follows]->(:person {name: "bot" + i}))');
+```
+
+Procedure limits: there are no community-detection or betweenness/closeness procedures (pg_graph has none). Arguments are positional only, with no configuration maps. `graph_sample_neighbors` and `graph_node_features` are not exposed. Vertex keys are expected to be unique across labels, as `graph_validate()` checks. If two labels share a key, an algorithm row matches every vertex with that key.
 
 ### `pg_context` — Entity disambiguation & reranking
 
@@ -346,6 +399,9 @@ SELECT * FROM graph_cypher('memory', 'MATCH (m:Memory)-[:MENTIONS]->(:Entity {na
 | `agentmem_recall(tenant_id, user_id, agent_id, session_id, query, query_embedding, k, filters, as_of, weights, read_only)` | hybrid recall; updates `access_count`/`last_accessed` of the returned memories unless `read_only` |
 | `agentmem_context(tenant_id, user_id, agent_id, session_id, query, token_budget, k, ...)` | prompt-ready text block (about chars/4 tokens) |
 | `agentmem_ingest(input, tenant_id, user_id, agent_id, session_id, messages, source, observed_at, instructions, k_existing, dry_run)` | extract memories from conversation text or a `messages` array; see **Ingest** |
+| `agentmem_enqueue(input, tenant_id, user_id, agent_id, session_id, messages, source, observed_at, instructions, not_before)`, `agentmem_process_queue(max_items, max_attempts, max_seconds)`, `agentmem_queue_stats()`, `agentmem_purge_queue(older_than, include_failed)`, `agentmem_schedule(schedule, max_items, from_traces, tenant_id)` | background ingestion; see **Background ingestion** |
+| `agentmem_enqueue_from_traces(tenant_id, idle, lookback, max_conversations, service_name)` | queue conversations recorded by `pg_agenttrace`; see **Traces become memory** |
+| `agentmem_grant(role, tenant_id, read_only)`, `agentmem_revoke(role)` | give a role access, optionally bound to one tenant; see **Tenant-bound roles** |
 | `agentmem_configure(notify, embedding_model, extractor, extract_model)`, `agentmem_register_graph(graph_name)`, `agentmem_default_weights()` | settings and integrations |
 
 **Ingest.** `agentmem_ingest()` turns raw conversation text into memories. It recalls the `k_existing` (default 20) existing memories most relevant to the text and hands them, with the text, to an extractor. The extractor proposes actions: add a memory, update (supersede) or delete (soft-forget) an existing one, or leave it alone. It can also add relations between named entities or end existing ones ("Maria left Acme" closes `works_at`, so the relation's history is kept). The extractor is shown the current relations of the entities in those memories or named in the text. The actions are applied through `agentmem_remember` / `agentmem_update` / `agentmem_forget` / `agentmem_link`, so deduplication, versions, entity resolution and embeddings work as usual. It returns one row per action (`add`, `duplicate`, `update`, `unchanged`, `delete`, `none`, `link`, `unlink` or `skipped`; for `link`/`unlink` rows `memory_id` is the relation id), with the extractor's reason. `dry_run => true` only reports the actions. The default extractor makes one LLM call through `pg_nl2sql`'s `pg_llm_complete()`, with a fixed system prompt (`agentmem_extraction_prompt()`) and structured JSON output (`agentmem_extraction_schema()`); pick its model with `agentmem_configure(extract_model => 'claude-haiku-5-5')`. Any function `(input text, context jsonb) RETURNS jsonb` that returns the same shape can replace it: `agentmem_configure(extractor => 'my_extractor')`. The context holds `now`, `scope`, `existing` (id, kind, content, editable) and `instructions`. Guard rails: the extractor can only update or delete memories it was shown that belong to exactly the ingest scope, and only end relations it was shown within the tenant, so text in a transcript cannot alter other users' memories or shared ones (such actions come back as `skipped`). A call applies at most 200 actions, and everything runs with the caller's privileges.
@@ -357,6 +413,18 @@ SELECT action, content, reason
                                      {"role": "assistant", "content": "Congratulations!"}]',
                        tenant_id => 'acme', user_id => 'u42', source => '{"conversation": "c-981"}');
 ```
+
+**Background ingestion** (`pg_agentmem` 1.2). `agentmem_enqueue()` takes the same input as `agentmem_ingest()` and returns at once with a queue id, so an agent never waits for the LLM. `agentmem_process_queue()` works through the items that are due. Each item runs in its own subtransaction, concurrent workers skip each other's items (`SKIP LOCKED`), and a failed item is retried after 2, 4, 8 … minutes, then marked `failed` after `max_attempts` with the error kept. `agentmem_schedule()` runs this from `pg_cronjobs` every minute by default. `agentmem_queue_stats()` shows the backlog, and `agentmem_purge_queue()` removes old finished items.
+
+**Traces become memory.** With `pg_agenttrace` in the same database, `agentmem_enqueue_from_traces()` queues every traced conversation (`gen_ai.conversation.id`) that has been quiet for `idle` (default 10 minutes). It uses the conversation's last chat span, whose OpenTelemetry GenAI messages (`gen_ai.input.messages` + `gen_ai.output.messages`, or the older `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` attributes) hold the whole exchange. The user comes from `user.id` / `enduser.id`, and the agent from the GenAI agent id or name. A conversation is queued again when new spans arrive, and ingest then updates rather than duplicates. `agentmem_schedule(from_traces => true)` does both steps on each run, so an instrumented agent gets long-term memory with no memory calls in its code.
+
+```sql
+SELECT agentmem_enqueue(messages => '[{"role": "user", "content": "I moved to Berlin."}]', tenant_id => 'acme', user_id => 'u42');
+SELECT agentmem_schedule('* * * * *', max_items => 20, from_traces => true, tenant_id => 'acme');   -- needs pg_cronjobs
+SELECT * FROM agentmem_queue_stats();
+```
+
+**Tenant-bound roles.** `agentmem_grant('acme_agent', 'acme')` gives a role access to agent memory and binds it to tenant `acme`. Row-level security then limits that role to its tenant's rows; it can read global rows (`tenant_id` NULL, such as world knowledge) but not change them. The API functions fill in `tenant_id` from the binding and refuse any other tenant (SQLSTATE 42501). This is what makes the HTTP API safe for multi-tenant use: an API key acts as a bound role, so a client cannot reach another tenant's memories whatever arguments it sends. Unbound roles and the extension owner are not restricted. `read_only => true` grants reads only (call `agentmem_recall` with `read_only => true`), and `agentmem_revoke(role)` removes the access and the binding.
 
 **Tenancy.** Calls with a `tenant_id` only read and write that tenant's entities and relations; global entities (`tenant_id` NULL, created by calls without a tenant) are never modified from a tenant. When a name is unknown in the tenant but matches a global entity, the tenant gets its own *overlay* entity (`global_id` = the global entity) that starts as a copy of the global entity's name, kind, aliases and metadata; the tenant's aliases, metadata, mentions and relations go to the overlay, so they never show up in other tenants' entity resolution, recall or the `agentmem_register_graph()` graph. Recall treats an overlay and its global entity as one node, so relations between global entities (world knowledge) still connect a tenant's memories. `agentmem_unlink()` closes only relations between entities of the caller's scope.
 
@@ -615,16 +683,96 @@ SELECT graphql_schema();
 
 ### `pg_restapi` — Auto-generated REST API
 
-Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`; Linux, macOS and Windows), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP protobuf or JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
+Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`; Linux, macOS and Windows), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP protobuf or JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). With `pg_restapi.otlp_grpc_port` set (default 0, off; changing it needs a restart), the same worker also serves OTLP/gRPC on that port, over cleartext HTTP/2 (h2c with prior knowledge, what exporters use for `http://` endpoints; no TLS, no extra libraries). It accepts only `opentelemetry.proto.collector.trace.v1.TraceService/Export`, with optional gzip compression when the server is built with zlib, the bearer token in `authorization` metadata, and the same ingest path as `/v1/traces`. HTTP/2 connections stay open between exports and share the worker's connection slots with HTTP clients (64, or 56 on Windows); each allows 16 concurrent streams. Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
+
+**Function-call API and API keys** (`pg_restapi` 1.1). `POST /rpc/<function>` calls a SQL function with the JSON body as named arguments, and `GET /rpc` lists the callable functions. Only schemas listed in `pg_restapi.rpc_schemas` are exposed (none by default), and only functions the caller may `EXECUTE`. `pg_restapi_create_key(name, role, expires_in)` issues an API key (`Authorization: Bearer ak_...`) that acts as one non-superuser role on `/rpc` and `/api`; only its SHA-256 hash is stored, and `pg_restapi_revoke_key(name)` revokes it. Errors come back as `{"error", "sqlstate", "detail", "hint"}` with 400, 401, 403, 404 or 503. See **Client SDKs and MCP server** below for the full contract, setup and the Python/TypeScript clients.
 
 ```sql
 CREATE EXTENSION pg_restapi;
+SELECT pg_restapi_create_key('acme-agent', 'acme_agent', '90 days');   -- shown once
+SELECT pg_restapi_rpc('agentmem_recall', '{"user_id": "u42", "query": "tea"}');   -- same call from SQL
 SELECT pg_restapi_handle('GET', '/api/users');
 SELECT * FROM pg_restapi_endpoints();
 SELECT * FROM pg_restapi_status();
 ```
 
 **Use case:** Stand up a CRUD REST API over your schema with no application server, or an OTLP endpoint that writes agent traces straight into the database.
+
+### Client SDKs and MCP server
+
+Agents reach AlohaDB over HTTP through the `pg_restapi` function-call API: `POST /rpc/<function>` with a JSON object of named arguments calls a SQL function (set-returning functions answer with an array of row objects, scalar ones with the value), and `GET /rpc` lists the callable functions with their arguments. Only functions in the schemas listed in `pg_restapi.rpc_schemas` are reachable, and only those the caller's role may EXECUTE. Requests authenticate with an API key (`Authorization: Bearer ak_...`) that acts as one non-superuser role; only the key's SHA-256 hash is stored. Errors come back as `{"error", "sqlstate", "detail", "hint"}` with status 400 (bad input, or the function raised), 401 (bad key), 403 (privilege, or another tenant: SQLSTATE 42501), 404 (unknown function or no EXECUTE), 503 (retryable: serialization failure, deadlock, lock timeout) or 500. The SDKs in `clients/` wrap this API:
+
+| Package | Contents |
+|---|---|
+| `clients/python` (`alohadb`) | sync and async client (Python 3.9+, one dependency: httpx), `alohadb-mcp` MCP server (`alohadb[mcp]`, Python 3.10+) |
+| `clients/typescript` (`@alohadb/client`) | TypeScript client with no runtime dependencies (global `fetch`, Node 18+), ESM + type declarations |
+| `clients/examples` | a Claude agent loop with memory, MCP configuration for Claude Code / Claude Desktop, OpenTelemetry setup |
+
+Both clients have the same surface: `rpc()` and `functions()`; `memory` (remember, recall with per-signal scores, context, ingest, enqueue, update, forget, history, entity, link, unlink, queue stats, add a document); `graph` (`graph_cypher` reads, `graph_cypher_exec` writes); `traces` (trace summaries, span tree, rollups, cost, and `otel_config()` for the OpenTelemetry exporter); a bound default scope (`memory.scoped(user_id=...)`); typed errors by status and SQLSTATE; and automatic retries of 503 responses with exponential backoff.
+
+**Server setup.** In `postgresql.conf` (the RPC API is off while `rpc_schemas` is empty; add `agenttrace` to expose the trace analysis functions):
+
+```
+shared_preload_libraries = 'pg_restapi'
+pg_restapi.port = 8432
+pg_restapi.rpc_schemas = 'public, agenttrace'
+pg_restapi.default_role = ''                  # API keys only: no anonymous requests
+```
+
+Then create a role per tenant (or per application), bind it to its tenant and issue a key. `agentmem_grant(role, tenant)` gives the role access to agent memory and binds it to the tenant: row-level security limits it to that tenant's rows, the memory functions fill in `tenant_id` from the binding and refuse any other tenant, so a leaked key exposes one tenant only.
+
+```sql
+CREATE EXTENSION pg_restapi;  CREATE EXTENSION pg_agentmem;  CREATE EXTENSION pg_graph;  CREATE EXTENSION pg_agenttrace;
+CREATE ROLE acme_agent;
+SELECT agentmem_grant('acme_agent', 'acme');                 -- read_only => true for recall/context only
+SELECT agenttrace.agenttrace_grant_reader('acme_agent');     -- optional: trace analysis
+SELECT pg_restapi_create_key('acme-prod', 'acme_agent');     -- returns ak_... once; optional expiry: , '90 days'
+SELECT pg_restapi_revoke_key('acme-prod');                   -- later, to revoke it
+SELECT agentmem_schedule('* * * * *');                       -- work the ingest queue every minute (pg_cronjobs)
+```
+
+Graph writes through `graph_cypher_exec` need ordinary table privileges on the label tables (`GRANT SELECT, INSERT, UPDATE, DELETE ON ... TO acme_agent`).
+
+**Python:**
+
+```
+pip install alohadb
+```
+
+```python
+from alohadb import AlohaDB
+
+db = AlohaDB("http://db-host:8432", api_key="ak_...", user_id="u42")   # or ALOHADB_URL / ALOHADB_API_KEY
+db.memory.remember("Ada prefers morning meetings", kind="preference", entities=["Ada"])
+hits = db.memory.recall("When should I meet Ada?", k=5)     # RecallHit: score, semantic, keyword, graph, recency, importance
+block = db.memory.context("When should I meet Ada?", token_budget=500)
+db.memory.enqueue(messages=[{"role": "user", "content": "I moved to Berlin."}])   # background extraction
+db.memory.add_document(url="https://example.com/handbook.html")   # text/Markdown/HTML, chunked and queued
+rows = db.graph.cypher("memory", "MATCH (e:Entity) RETURN e.name AS name LIMIT 5")
+env = db.traces.otel_config("otlp-token", service_name="my-agent")   # OTEL_EXPORTER_OTLP_* variables
+```
+
+`AsyncAlohaDB` has the same methods as coroutines. Errors are `BadRequest`, `AuthenticationError`, `PermissionDenied`, `NotFound`, `RetryableError` and `ServerError`, with `.sqlstate`, `.detail` and `.hint`.
+
+**TypeScript:**
+
+```ts
+import { AlohaDB } from "@alohadb/client";
+const db = new AlohaDB({ baseUrl: "http://db-host:8432", apiKey: "ak_...", userId: "u42" });
+await db.memory.remember("Ada prefers morning meetings", { kind: "preference" });
+const hits = await db.memory.recall("When should I meet Ada?", { k: 5 });
+await db.memory.addDocument({ path: "./handbook.md" });
+```
+
+**MCP server.** `pip install 'alohadb[mcp]'` installs `alohadb-mcp`, an MCP server (stdio, or `--transport streamable-http`) built on the official MCP Python SDK. It is configured with `ALOHADB_URL`, `ALOHADB_API_KEY` and the default scope `ALOHADB_USER_ID` / `ALOHADB_AGENT_ID` (optionally `ALOHADB_GRAPH`), and offers the tools `remember`, `recall`, `get_context`, `ingest_conversation` (queued, or `now=true` to extract at once), `forget`, `update_memory`, `memory_history`, `link_entities`, `add_document` and `graph_query` (read-only Cypher), a queue-status resource and an `answer_with_memory` prompt. In Claude Code:
+
+```
+claude mcp add alohadb -e ALOHADB_URL=http://db-host:8432 -e ALOHADB_API_KEY=ak_... -e ALOHADB_USER_ID=u42 -- alohadb-mcp
+```
+
+For Claude Desktop and project `.mcp.json` files see `clients/examples/mcp.json`. Details: `clients/python/README.md`, `clients/typescript/README.md`.
+
+**Use case:** Give any agent (a Python or TypeScript service, or Claude through MCP) per-user long-term memory and graph queries over HTTP, with per-tenant API keys and no database driver in the agent.
 
 ### `pg_http` — HTTP client
 
@@ -1159,6 +1307,34 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### 21.4.0 — November 2026
+
+- **HTTP API for agents** (`pg_restapi` 1.1).
+  - `POST /rpc/<function>` calls a database function with a JSON object of named arguments, and `GET /rpc` lists the callable functions. Only schemas listed in `pg_restapi.rpc_schemas` are exposed (none by default), and only functions the caller may execute.
+  - API keys (`pg_restapi_create_key` / `pg_restapi_revoke_key`) each act as one database role, never a superuser. Only a hash of the key is stored.
+  - Errors carry the SQLSTATE and message, with 400 for caller mistakes, 401, 403, 404, and 503 for retryable ones.
+- **Client SDKs and an MCP server** (in `clients/`).
+  - Python (`alohadb`, sync and async) and TypeScript (`@alohadb/client`) clients cover memory, graph and traces, with typed errors and automatic retries. They can also add documents from text, files or URLs.
+  - `alohadb-mcp` gives Claude and other MCP agents memory and graph tools over stdio or HTTP.
+  - An example agent built on the Claude API recalls context before answering and queues the conversation for memory afterwards.
+- **Multi-tenant memory enforced by the database** (`pg_agentmem` 1.2). `agentmem_grant(role, tenant)` binds a role to one tenant. Row-level security limits it to that tenant's memories, entities and relations, and the API functions fill in and enforce the tenant. An API key for one tenant cannot reach another's data.
+- **Background ingestion.**
+  - `agentmem_enqueue()` queues conversations and returns at once.
+  - `agentmem_process_queue()` processes them, one subtransaction per item, with retries.
+  - `agentmem_schedule()` runs it from `pg_cronjobs`.
+- **Traces become memory.** `agentmem_enqueue_from_traces()` turns the conversations `pg_agenttrace` recorded (OpenTelemetry GenAI messages) into memories once they go quiet, so an instrumented agent gets long-term memory with no memory code.
+- **OTLP over gRPC.** `pg_restapi.otlp_grpc_port` adds a gRPC trace receiver (cleartext HTTP/2, no TLS) alongside HTTP. The same spans store identical rows whether sent over gRPC or HTTP, and as protobuf or JSON.
+- **More Cypher** (`pg_graph` 1.3).
+  - `range()` and about 40 more functions.
+  - `FOREACH` in `graph_cypher_exec()`.
+  - `CALL` for graph algorithms and catalog procedures (`algo.pageRank`, `algo.shortestPath`, `algo.bfs`, `algo.connectedComponents`, `algo.degree`, `db.labels`, …), with results that can be matched further.
+  - **Fix:** `graph_drop()` failed when the graph's tables had already been dropped.
+- **Tested models:** ingest was verified live with `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5`.
+- **Upgrade note:**
+  - **Upgrading:** there is no catalog change, so 21.3 clusters run on the 21.4 binaries as they are.
+  - **Extensions:** run `ALTER EXTENSION ... UPDATE` for `pg_restapi`, `pg_agentmem` and `pg_graph` where they are used.
+  - **pg_agentmem errors:** the memory functions that take a tenant are now thin wrappers, so error context lines name `agentmem__*_impl`.
 
 ### 21.3.0 — November 2026
 

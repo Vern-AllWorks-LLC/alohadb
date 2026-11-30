@@ -2,8 +2,7 @@
 
 Env: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS,
      optional OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip.
-argv[1] = "json" (OTLP/JSON exporter) or "proto" (protobuf exporter, expected
-          to be rejected), argv[2] = run label stored as an attribute.
+argv[1] = "json" (OTLP/JSON exporter) or "proto" (protobuf exporter, the SDK default), argv[2] = run label stored as an attribute.
 Prints the trace ids it produced, one per line, and "EXPORT <result>".
 """
 import sys

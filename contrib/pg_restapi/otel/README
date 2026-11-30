@@ -2,14 +2,26 @@ End-to-end checks of the OTLP receiver with the real OpenTelemetry Python SDK
 (run manually; not part of installcheck).
 
   python3 -m venv venv && venv/bin/pip install opentelemetry-sdk opentelemetry-distro \
-      opentelemetry-exporter-otlp-json-http opentelemetry-exporter-otlp-proto-http
+      opentelemetry-exporter-otlp-json-http opentelemetry-exporter-otlp-proto-http \
+      opentelemetry-exporter-otlp-proto-grpc h2
   export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:<port>/v1/traces
   export OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>
 
   venv/bin/python otel_e2e.py json run1     # GenAI spans incl. an error; expect EXPORT SUCCESS,...
   OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip venv/bin/python otel_e2e.py json run2
-  venv/bin/python otel_e2e.py proto run3    # protobuf: expect HTTP 415, EXPORT FAILURE
+  venv/bin/python otel_e2e.py proto run3    # protobuf (the SDK default): expect EXPORT SUCCESS,...
   OTEL_BSP_MAX_QUEUE_SIZE=20000 OTEL_SERVICE_NAME=batch-app OTEL_TRACES_EXPORTER=otlp_json_http \
       OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none \
       venv/bin/opentelemetry-instrument venv/bin/python batch_app.py 5000
       # expect 15000 spans / 5000 traces / sum(input_tokens)=514995 for service batch-app
+
+OTLP/gRPC (pg_restapi.otlp_grpc_port set; superuser PGHOST/PGPORT/PGUSER for psql):
+
+  OTEL_GRPC_ENDPOINT=http://127.0.0.1:<grpc-port> venv/bin/python otel_pb_equiv.py
+      # expect EQUIVALENT 6 spans (protobuf, protobuf+gzip, json, grpc, grpc+gzip)
+  venv/bin/python otel_grpc_h2.py <grpc-port> <token>
+      # raw HTTP/2 protocol and error tests (needs pg_restapi.max_body_size = 8MB);
+      # expect "# all tests passed"
+
+The HTTP/2 frame parser and HPACK decoder have a fuzz harness in ../fuzz
+(run_fuzz.sh <pg_config> <workdir> [iterations] [valgrind-iterations]).
