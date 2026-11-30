@@ -39,3 +39,56 @@ CREATE TYPE pg_restapi_http_response AS (status int, headers jsonb, body text);
 
 COMMENT ON TYPE pg_restapi_http_response IS
 'Full HTTP response from a /functions/v1 function: status, headers (Content-Type is honoured), body';
+
+-- ================================================================
+-- 1.2: Realtime (Supabase-compatible WebSocket endpoint
+-- /realtime/v1/websocket).  See restapi_realtime*.c.
+-- ================================================================
+
+-- Tables in this publication send postgres_changes events (opt-in as in
+-- Supabase: ALTER PUBLICATION supabase_realtime ADD TABLE t).  Not part of
+-- the extension, so DROP EXTENSION keeps it.
+DO $rt$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_publication
+                   WHERE pubname = 'supabase_realtime') THEN
+        CREATE PUBLICATION supabase_realtime;
+    END IF;
+END
+$rt$;
+
+CREATE SCHEMA IF NOT EXISTS realtime;
+GRANT USAGE ON SCHEMA realtime TO PUBLIC;
+
+-- Authorization table for private channels: write RLS policies on it.
+-- SELECT allowed = may receive, INSERT allowed = may send, per topic
+-- (realtime.topic()) and extension ('broadcast' or 'presence').  The
+-- worker only evaluates the policies on probe rows that it rolls back;
+-- messages are not stored here.
+CREATE TABLE realtime.messages (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    topic       text NOT NULL,
+    extension   text NOT NULL CHECK (extension IN ('broadcast', 'presence')),
+    event       text,
+    payload     jsonb,
+    private     boolean NOT NULL DEFAULT true,
+    inserted_at timestamptz NOT NULL DEFAULT pg_catalog.now()
+);
+ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT ON realtime.messages TO PUBLIC;
+
+-- The topic of the channel being authorised (for policies).
+CREATE FUNCTION realtime.topic() RETURNS text
+LANGUAGE sql STABLE
+AS $$ SELECT pg_catalog.current_setting('realtime.topic', true) $$;
+
+-- Broadcast to the channels of a topic from SQL; delivered at commit.
+CREATE FUNCTION realtime.send(payload jsonb, event text, topic text,
+                              private boolean DEFAULT true)
+RETURNS void
+AS 'MODULE_PATHNAME', 'pg_restapi_realtime_send'
+LANGUAGE C VOLATILE;
+REVOKE ALL ON FUNCTION realtime.send(jsonb, text, text, boolean) FROM PUBLIC;
+
+COMMENT ON FUNCTION realtime.send(jsonb, text, text, boolean) IS
+'Broadcast {event, payload} to Realtime channel "realtime:<topic>" (private or public channels) when the transaction commits';

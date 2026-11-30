@@ -18,6 +18,13 @@ OBJS = \
 	restapi_postgrest.o \
 	restapi_pgrst_parse.o \
 	restapi_auth.o
+# Realtime (Supabase-compatible WebSocket endpoint)
+OBJS += \
+	restapi_ws.o \
+	restapi_ws_frame.o \
+	restapi_realtime.o \
+	restapi_realtime_cdc.o \
+	restapi_realtime_send.o
 
 EXTENSION = pg_restapi
 DATA = pg_restapi--1.0.sql pg_restapi--1.0--1.1.sql pg_restapi--1.1--1.2.sql

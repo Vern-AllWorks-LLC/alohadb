@@ -72,6 +72,7 @@ char	   *restapi_jwt_aud = NULL;
 char	   *restapi_jwt_roles = NULL;
 int			restapi_jwt_leeway = 30;
 int			restapi_otlp_grpc_port = 0;
+int			restapi_max_connections = RESTAPI_DEFAULT_MAX_CONNECTIONS;
 
 /* PostgREST-compatible API (/rest/v1) */
 char	   *restapi_rest_schemas = NULL;
@@ -281,6 +282,20 @@ _PG_init(void)
 							 PGC_SIGHUP,
 							 0,
 							 NULL, NULL, NULL);
+	/* ---- Realtime (WebSocket) and connection limit ---- */
+	DefineCustomIntVariable("pg_restapi.max_connections",
+							"Maximum simultaneous client connections of the pg_restapi worker.",
+							"Read when the background worker starts (server restart).  "
+							"Realtime WebSocket clients keep their connection open.  "
+							"Always at most 56 on Windows.",
+							&restapi_max_connections,
+							RESTAPI_DEFAULT_MAX_CONNECTIONS,
+							8,
+							100000,
+							PGC_SIGHUP,	/* see pg_restapi.otlp_grpc_port */
+							0,
+							NULL, NULL, NULL);
+	restapi_realtime_define_gucs();
 
 	if (!process_shared_preload_libraries_in_progress)
 		return;

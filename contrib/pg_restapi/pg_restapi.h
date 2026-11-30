@@ -30,11 +30,13 @@
 
 #define RESTAPI_DEFAULT_PORT		8432
 #ifdef WIN32
-/* WaitForMultipleObjects() waits on at most 64 handles, a few are taken */
+/* WaitForMultipleObjects() waits on at most 64 handles, a few are taken;
+ * pg_restapi.max_connections is capped to this */
 #define RESTAPI_MAX_CONNECTIONS		56
 #else
-#define RESTAPI_MAX_CONNECTIONS		64
+#define RESTAPI_MAX_CONNECTIONS		64	/* unused: pg_restapi.max_connections */
 #endif
+#define RESTAPI_DEFAULT_MAX_CONNECTIONS	256
 #define RESTAPI_PATH_PREFIX			"/api/"
 #define RESTAPI_PATH_PREFIX_LEN		5
 #define RESTAPI_MAX_HEADER_SIZE		(64 * 1024)		/* request line + headers */
@@ -43,7 +45,7 @@
 #define RESTAPI_MAX_MAX_BODY_KB		(512 * 1024)	/* stays below MaxAllocSize */
 #define RESTAPI_READ_BUF_SIZE		8192
 #define RESTAPI_WRITE_BUF_SIZE		(1024 * 1024)
-#define RESTAPI_LISTEN_BACKLOG		16
+#define RESTAPI_LISTEN_BACKLOG		128
 #define RESTAPI_POLL_TIMEOUT_MS		1000
 #define RESTAPI_DEFAULT_LIMIT		100
 #define RESTAPI_OTLP_TRACES_PATH	"/v1/traces"
@@ -126,6 +128,7 @@ typedef struct RestApiConn
 	int				body_limit;		/* max body bytes for this request (set
 									 * once the headers are in) */
 	struct RestApiH2 *h2;			/* HTTP/2 (gRPC) state, NULL for HTTP/1.1 */
+	struct RestApiWs *ws;			/* WebSocket (Realtime) state, or NULL */
 } RestApiConn;
 
 /* ----------------------------------------------------------------
@@ -296,5 +299,21 @@ extern int	restapi_rest_max_rows;
 extern bool restapi_rest_aggregates;
 
 extern RestApiResponse *restapi_handle_postgrest(RestApiRequest *req, MemoryContext resp_cxt);
+
+/* ----------------------------------------------------------------
+ * Realtime: WebSocket endpoint /realtime/v1/websocket (restapi_ws.c,
+ * restapi_realtime*.c)
+ * ---------------------------------------------------------------- */
+
+extern int	restapi_max_connections;	/* pg_restapi.max_connections */
+
+extern bool restapi_ws_is_upgrade_path(const char *path);
+extern RestApiResponse *restapi_ws_upgrade(RestApiConn *conn, RestApiRequest *req);
+extern uint32 restapi_ws_wait_events(RestApiConn *conn);
+extern bool restapi_ws_read(RestApiConn *conn);
+extern bool restapi_ws_write(RestApiConn *conn);
+extern void restapi_ws_free(RestApiConn *conn);
+extern void restapi_realtime_define_gucs(void);
+extern long restapi_realtime_tick(void);	/* returns ms until the next tick */
 
 #endif							/* ALOHADB_RESTAPI_H */

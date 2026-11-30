@@ -17,6 +17,14 @@ pg_restapi_sources = files(
   'restapi_multipart.c',
   'restapi_auth.c',
 )
+# Realtime (Supabase-compatible WebSocket endpoint)
+pg_restapi_sources += files(
+  'restapi_ws.c',
+  'restapi_ws_frame.c',
+  'restapi_realtime.c',
+  'restapi_realtime_cdc.c',
+  'restapi_realtime_send.c',
+)
 
 if host_system == 'windows'
   pg_restapi_sources += rc_lib_gen.process(win32ver_rc, extra_args: [

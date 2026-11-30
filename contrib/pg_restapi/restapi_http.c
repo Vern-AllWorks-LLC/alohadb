@@ -699,6 +699,7 @@ restapi_conn_init(RestApiConn *conn, pgsocket fd)
 	conn->error_status = 0;
 	conn->body_limit = RESTAPI_MAX_BODY_BYTES();
 	conn->h2 = NULL;
+	conn->ws = NULL;
 }
 
 static void
@@ -710,6 +711,12 @@ restapi_conn_close(RestApiConn *conn)
 	if (conn->h2)
 	{
 		restapi_h2_free(conn);
+		drain = true;
+	}
+	/* WebSocket (Realtime): leave its channels; unread frames may follow */
+	if (conn->ws)
+	{
+		restapi_ws_free(conn);
 		drain = true;
 	}
 	if (conn->fd != PGINVALID_SOCKET)
@@ -1045,7 +1052,7 @@ restapi_process_conn(RestApiConn *conn)
 	MemoryContext work_cxt;
 	MemoryContext old_cxt;
 	RestApiRequest req;
-	RestApiResponse *resp;
+	RestApiResponse *resp = NULL;
 	bool		head = false;
 
 	conn->state = RESTAPI_CONN_PROCESSING;
@@ -1116,6 +1123,16 @@ restapi_process_conn(RestApiConn *conn)
 		resp = palloc0(sizeof(RestApiResponse));
 		resp->status_code = 204;
 	}
+	else if (restapi_ws_is_upgrade_path(req.path) &&
+			 (resp = restapi_ws_upgrade(conn, &req)) == NULL)
+	{
+		/* now a WebSocket connection (restapi_ws.c), 101 queued */
+		MemoryContextSwitchTo(old_cxt);
+		MemoryContextDelete(work_cxt);
+		return;
+	}
+	else if (resp != NULL)
+		;						/* WebSocket handshake refused */
 	else if (strcmp(req.path, RESTAPI_OTLP_TRACES_PATH) == 0)
 		resp = restapi_handle_otlp(&req, work_cxt);
 	else if (strncmp(req.path, "/functions/v1/", 14) == 0)
@@ -1250,55 +1267,61 @@ restapi_listen_socket(int port, bool required)
 	return fd;
 }
 
-/* Accept one connection from listen_fd into a free slot. */
+/*
+ * Accept pending connections from listen_fd into free slots (up to 64 per
+ * round, so a burst of clients is not taken one wait at a time).
+ */
 static void
-restapi_accept(pgsocket listen_fd, RestApiConn *conns, bool http2)
+restapi_accept(pgsocket listen_fd, RestApiConn *conns, int nconns, bool http2)
 {
-	struct sockaddr_in client_addr;
-	socklen_t	client_len = sizeof(client_addr);
-	pgsocket	client_fd;
-	int			slot;
-	int			i;
-
-	client_fd = accept(listen_fd, (struct sockaddr *) &client_addr,
-					   &client_len);
-
-	if (client_fd == PGINVALID_SOCKET)
+	for (int round = 0; round < 64; round++)
 	{
-		if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-			elog(WARNING, "pg_restapi: accept() error: %m");
-		return;
-	}
+		struct sockaddr_in client_addr;
+		socklen_t	client_len = sizeof(client_addr);
+		pgsocket	client_fd;
+		int			slot;
+		int			i;
 
-	/* Find a free connection slot */
-	slot = -1;
-	for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
-	{
-		if (conns[i].fd == PGINVALID_SOCKET)
+		client_fd = accept(listen_fd, (struct sockaddr *) &client_addr,
+						   &client_len);
+
+		if (client_fd == PGINVALID_SOCKET)
 		{
-			slot = i;
-			break;
+			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+				elog(WARNING, "pg_restapi: accept() error: %m");
+			return;
 		}
-	}
 
-	if (slot < 0)
-	{
-		elog(WARNING, "pg_restapi: max connections reached, rejecting");
-		closesocket(client_fd);
-	}
-	else if (!pg_set_noblock(client_fd))
-	{
-		elog(WARNING, "pg_restapi: could not set client non-blocking: %m");
-		closesocket(client_fd);
-	}
-	else
-	{
-		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		/* Find a free connection slot */
+		slot = -1;
+		for (i = 0; i < nconns; i++)
+		{
+			if (conns[i].fd == PGINVALID_SOCKET)
+			{
+				slot = i;
+				break;
+			}
+		}
 
-		restapi_conn_init(&conns[slot], client_fd);
-		if (http2)
-			restapi_h2_init(&conns[slot]);
-		MemoryContextSwitchTo(old);
+		if (slot < 0)
+		{
+			elog(WARNING, "pg_restapi: max connections reached, rejecting");
+			closesocket(client_fd);
+		}
+		else if (!pg_set_noblock(client_fd))
+		{
+			elog(WARNING, "pg_restapi: could not set client non-blocking: %m");
+			closesocket(client_fd);
+		}
+		else
+		{
+			MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+
+			restapi_conn_init(&conns[slot], client_fd);
+			if (http2)
+				restapi_h2_init(&conns[slot]);
+			MemoryContextSwitchTo(old);
+		}
 	}
 }
 
@@ -1316,8 +1339,9 @@ pg_restapi_worker_main(Datum main_arg)
 {
 	pgsocket			listen_fd = PGINVALID_SOCKET;
 	pgsocket			grpc_fd = PGINVALID_SOCKET;
-	RestApiConn			conns[RESTAPI_MAX_CONNECTIONS];
-	WaitEvent			events[RESTAPI_MAX_CONNECTIONS + 4];
+	RestApiConn		   *conns;
+	WaitEvent		   *events;
+	int					nconns;
 	int					i;
 
 	/* Establish signal handlers */
@@ -1343,8 +1367,18 @@ pg_restapi_worker_main(Datum main_arg)
 		 restapi_database ? restapi_database : "postgres",
 		 restapi_schema ? restapi_schema : "public");
 
-	/* Initialize connection slots */
-	for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
+	/*
+	 * Connection slots: pg_restapi.max_connections (Realtime clients keep
+	 * theirs open); on Windows at most RESTAPI_MAX_CONNECTIONS, the handle
+	 * limit of WaitForMultipleObjects().
+	 */
+	nconns = restapi_max_connections;
+#ifdef WIN32
+	nconns = Min(nconns, RESTAPI_MAX_CONNECTIONS);
+#endif
+	conns = MemoryContextAllocZero(TopMemoryContext, sizeof(RestApiConn) * nconns);
+	events = MemoryContextAllocZero(TopMemoryContext, sizeof(WaitEvent) * (nconns + 4));
+	for (i = 0; i < nconns; i++)
 	{
 		conns[i].fd = PGINVALID_SOCKET;
 		conns[i].state = RESTAPI_CONN_DONE;
@@ -1352,6 +1386,7 @@ pg_restapi_worker_main(Datum main_arg)
 		conns[i].write_buf = NULL;
 		conns[i].error_status = 0;
 		conns[i].h2 = NULL;
+		conns[i].ws = NULL;
 	}
 
 	listen_fd = restapi_listen_socket(restapi_port, true);
@@ -1378,6 +1413,7 @@ pg_restapi_worker_main(Datum main_arg)
 	{
 		WaitEventSet *wes;
 		int			nevents;
+		long		timeout;
 		bool		accept_ready = false;
 		bool		grpc_accept_ready = false;
 
@@ -1394,6 +1430,9 @@ pg_restapi_worker_main(Datum main_arg)
 				 restapi_schema ? restapi_schema : "public");
 		}
 
+		/* Realtime: server broadcasts, change polling, timeouts */
+		timeout = restapi_realtime_tick();
+
 		/*
 		 * Build the wait set: latch, postmaster death, the listen socket(s),
 		 * then each open connection (user_data points at its slot).  The
@@ -1402,13 +1441,13 @@ pg_restapi_worker_main(Datum main_arg)
 		 * sockets/handles plus the signal event, within the 64 handles of
 		 * WaitForMultipleObjects().
 		 */
-		wes = CreateWaitEventSet(NULL, RESTAPI_MAX_CONNECTIONS + 4);
+		wes = CreateWaitEventSet(NULL, nconns + 4);
 		AddWaitEventToSet(wes, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
 		AddWaitEventToSet(wes, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
 		AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, listen_fd, NULL, NULL);
 		if (grpc_fd != PGINVALID_SOCKET)
 			AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, grpc_fd, NULL, NULL);
-		for (i = 0; i < RESTAPI_MAX_CONNECTIONS; i++)
+		for (i = 0; i < nconns; i++)
 		{
 			uint32		ev;
 
@@ -1424,6 +1463,16 @@ pg_restapi_worker_main(Datum main_arg)
 					continue;
 				}
 			}
+			else if (conns[i].ws)
+			{
+				/* WebSocket: readable, and writable while output is queued */
+				ev = restapi_ws_wait_events(&conns[i]);
+				if (ev == 0)
+				{
+					restapi_conn_close(&conns[i]);
+					continue;
+				}
+			}
 			else if (conns[i].state == RESTAPI_CONN_READING)
 				ev = WL_SOCKET_READABLE;
 			else if (conns[i].state == RESTAPI_CONN_WRITING)
@@ -1433,8 +1482,8 @@ pg_restapi_worker_main(Datum main_arg)
 			AddWaitEventToSet(wes, ev, conns[i].fd, NULL, &conns[i]);
 		}
 
-		nevents = WaitEventSetWait(wes, RESTAPI_POLL_TIMEOUT_MS, events,
-								   lengthof(events), PG_WAIT_EXTENSION);
+		nevents = WaitEventSetWait(wes, timeout, events,
+								   nconns + 4, PG_WAIT_EXTENSION);
 		FreeWaitEventSet(wes);
 
 		/*
@@ -1475,6 +1524,19 @@ pg_restapi_worker_main(Datum main_arg)
 				continue;
 			}
 
+			if (conn->ws)
+			{
+				bool		ok = true;
+
+				if (we->events & WL_SOCKET_READABLE)
+					ok = restapi_ws_read(conn);
+				if (ok && (we->events & WL_SOCKET_WRITEABLE))
+					ok = restapi_ws_write(conn);
+				if (!ok)
+					restapi_conn_close(conn);
+				continue;
+			}
+
 			/* readable also covers EOF and errors: recv() reports those */
 			if ((we->events & WL_SOCKET_READABLE) &&
 				conn->state == RESTAPI_CONN_READING)
@@ -1501,8 +1563,8 @@ pg_restapi_worker_main(Datum main_arg)
 		 * Accept new connections.
 		 */
 		if (accept_ready)
-			restapi_accept(listen_fd, conns, false);
+			restapi_accept(listen_fd, conns, nconns, false);
 		if (grpc_accept_ready)
-			restapi_accept(grpc_fd, conns, true);
+			restapi_accept(grpc_fd, conns, nconns, true);
 	}
 }
