@@ -1682,6 +1682,37 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
+### 21.5.0 — November 2026
+
+**A Supabase-compatible backend.** The official `@supabase/supabase-js` and `supabase-py` clients work against AlohaDB unchanged. Every piece is a clean-room implementation written from public documentation and the requests the clients send; see *Supabase-compatible backend* above.
+
+- **REST** (`/rest/v1`): PostgREST-compatible: embedded relations, every filter operator, counts, upserts, `Prefer` headers and an OpenAPI description, with row-level security applied.
+- **Auth** (`/auth/v1`, new extension `pg_auth`): GoTrue-compatible.
+  - Sign-up and sign-in with e-mail and password, magic links and one-time codes, phone sign-in by SMS or WhatsApp.
+  - OAuth / OpenID Connect sign-in, and SAML 2.0 single sign-on (`signInWithSSO`) with the SSO provider admin API.
+  - Multi-factor authentication with TOTP, phone and WebAuthn factors.
+  - Built-in SMS providers: Twilio, Twilio Verify, MessageBird, Vonage, Textlocal, a signed webhook or an SQL hook.
+  - Anonymous sign-in, refresh-token rotation and the admin API.
+  - HS256 JWTs; `auth.uid()` and `auth.jwt()` work in row-level-security policies.
+- **Storage** (`/storage/v1`, new extension `pg_storage`).
+  - All storage-js calls, signed URLs and signed uploads, and range requests.
+  - Resumable tus uploads, including deferred length and concatenation.
+  - Files are stored on disk, in the database or in any S3-compatible object store (`pg_restapi.storage_backend = s3`, AWS Signature V4).
+  - Image transformations (resize, quality, WebP/JPEG/PNG output). Only royalty-free formats are handled; AVIF, HEIC and JPEG XL are refused.
+- **Realtime** (`/realtime/v1/websocket`): Phoenix channels.
+  - Database change events filtered by each user's row-level security, now including `TRUNCATE`.
+  - Broadcast, including Broadcast from the database and replay of stored messages.
+  - Presence, `replication_ready`, and permessage-deflate compression.
+  - Needs `wal_level = logical`.
+- **Edge-function equivalent** (`/functions/v1/<name>`): calls a database function, so `supabase.functions.invoke()` works.
+- **Native TLS:** `pg_restapi.ssl = on` serves `https://` and `wss://`, plus gRPC over TLS on the OTLP port, without a proxy. Certificates reload on SIGHUP.
+- **CLI:** `alohadb migration new|up|status|repair`, `alohadb gen types typescript` and `alohadb gen keys` (`pip install "alohadb[cli]"`).
+- **Not supported:** the Studio dashboard, `signInWithIdToken`, passkey sign-in (WebAuthn works as a second factor), SAML encrypted assertions and Single Logout.
+- **Behaviour change for TRUNCATE:** realtime subscribers to `*` now also receive `TRUNCATE` events.
+- **Behaviour change for MFA:** once a user has a verified factor, enrolling or removing a factor needs an `aal2` session.
+- **Release builds:** they now include libxml2 (SAML), libpng, libjpeg-turbo and libwebp (image transformations).
+- **Upgrading:** a binary swap from 21.4.x, with no catalog change. Run `ALTER EXTENSION pg_restapi UPDATE` where it is used; `pg_auth` and `pg_storage` are new (`CREATE EXTENSION`).
+
 ### 21.4.1 — November 2026
 
 - **`pg_restapi`:** `pg_restapi_rpc()`, the SQL form of the RPC API, failed on every call with arguments ("invalid input syntax for type json"), because it read its `jsonb` argument incorrectly. The HTTP `/rpc` endpoint, the SDKs and the MCP server were not affected. Its errors now carry the plain message.
