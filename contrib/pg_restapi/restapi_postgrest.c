@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
  *
- * restapi_rest.c
+ * restapi_postgrest.c
  *	  Table REST API at /rest/v1.
  *
  *	  Clean-room implementation written from public API documentation.
@@ -32,7 +32,7 @@
  * Copyright (c) 2026, AlohaDB
  *
  * IDENTIFICATION
- *	  contrib/pg_restapi/restapi_rest.c
+ *	  contrib/pg_restapi/restapi_postgrest.c
  *
  *-------------------------------------------------------------------------
  */

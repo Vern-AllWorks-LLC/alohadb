@@ -1,5 +1,5 @@
 -- Test schema for the table REST API (/rest/v1); used by
--- test_rest_http.sh.  Idempotent: drops and recreates everything.
+-- test_postgrest_http.sh.  Idempotent: drops and recreates everything.
 SET client_min_messages = warning;
 CREATE EXTENSION IF NOT EXISTS pg_restapi;
 ALTER EXTENSION pg_restapi UPDATE;

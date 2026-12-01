@@ -259,7 +259,7 @@ _PG_init(void)
 
 	/* Storage API settings (pg_restapi.storage_*, restapi_storage.c) */
 	restapi_storage_define_gucs();
-	/* table REST API (/rest/v1, restapi_rest.c) */
+	/* table REST API (/rest/v1, restapi_postgrest.c) */
 	DefineCustomStringVariable("pg_restapi.rest_schemas",
 							   "Schemas exposed by the table REST API at /rest/v1 (comma-separated).",
 							   "The first is the default; Accept-Profile / Content-Profile select another.  "

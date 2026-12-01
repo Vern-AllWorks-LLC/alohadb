@@ -1,5 +1,5 @@
 """End-to-end check of pg_restapi's /rest/v1 with an unmodified Python client
-library.  Run by test_rest_http.sh after rest_test/setup.sql.
+library.  Run by test_postgrest_http.sh after postgrest/setup.sql.
 
     python py_client_test.py <base-url> <anon-jwt> <alice-jwt> <service-jwt>
 """

@@ -1,5 +1,5 @@
 // End-to-end test of pg_restapi's /rest/v1 with an unmodified JavaScript
-// client library.  Run by test_rest_http.sh after rest_test/setup.sql;
+// client library.  Run by test_postgrest_http.sh after postgrest/setup.sql;
 // needs @supabase/supabase-js in NODE_PATH.
 //
 //   node js_client_test.mjs <base-url> <anon-jwt> <alice-jwt> <bob-jwt> <service-jwt>
