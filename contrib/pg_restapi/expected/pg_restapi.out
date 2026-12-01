@@ -108,7 +108,7 @@ SELECT split_part(:'tok', '.', 1) AS header;
 SELECT pg_restapi_jwt_verify(:'tok' || 'x');                          -- bad signature
 ERROR:  invalid JWT signature
 SELECT pg_restapi_jwt_verify(regexp_replace(:'tok', '^[^.]*', 'eyJhbGciOiJub25lIn0'));   -- alg none
-ERROR:  unsupported JWT algorithm (HS256 required)
+ERROR:  unsupported JWT algorithm (HS256, RS256 or ES256 required)
 SELECT pg_restapi_jwt_verify(pg_restapi_jwt_sign('{"role": "authenticated", "exp": 1000}'));   -- expired
 ERROR:  JWT expired
 SELECT pg_restapi_jwt_verify(pg_restapi_jwt_sign('{"role": "authenticated", "nbf": 4102444800}'));   -- not yet

@@ -11,7 +11,7 @@
  *	  Time Series Database", VLDB 2015).
  *
  *	  These are pure functions from an array to a bytea and back.  They do
- *	  not touch any table; see the patent notes in pg_tsfunc.c.
+ *	  not touch any table; see the notes in pg_tsfunc.c.
  *
  *	  Format (all versions):
  *	    byte 0      codec id: 'T' (timestamps) or 'F' (float8)

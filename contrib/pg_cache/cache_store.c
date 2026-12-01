@@ -547,7 +547,7 @@ cache_ttl(PG_FUNCTION_ARGS)
 
 /*
  * cache_add(key text, value text, ttl interval DEFAULT NULL) RETURNS boolean
- * Store the value only if the key does not exist (like Redis SET NX).  This
+ * Store the value only if the key does not exist (set-if-absent).  This
  * takes effect immediately, even inside a transaction, so it can be used
  * for locks and idempotency keys.
  */

@@ -14,12 +14,12 @@
  *	      private channel the user may write to are stored as well, with an
  *	      optional expiry (persist.ttl);
  *	    - retention: about once a minute the worker deletes rows older
- *	      than pg_restapi.realtime_message_retention (default 3 days, as
- *	      Supabase) and rows past their expires_at, in bounded batches.
+ *	      than pg_restapi.realtime_message_retention (default 3 days) and
+ *	      rows past their expires_at, in bounded batches.
  *	  realtime.send() stores its messages itself (restapi_realtime_send.c).
  *
- *	  Written from the public Supabase Realtime documentation (Broadcast
- *	  replay) and the requests realtime-js sends; no Supabase code was used.
+ *	  Clean-room implementation written from public protocol documentation
+ *	  (Broadcast replay) and the requests the JavaScript client sends.
  *
  * Copyright (c) 2026, AlohaDB
  *

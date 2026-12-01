@@ -2,16 +2,19 @@
  *
  * restapi_jwt.c
  *	  JSON Web Tokens (RFC 7519) for pg_restapi: HS256 signing and
- *	  verification with PostgreSQL's own HMAC-SHA256 (src/common), so no
- *	  extra library is needed.
+ *	  verification with PostgreSQL's own HMAC-SHA256 (src/common), and
+ *	  verification of RS256 and ES256 tokens with the public keys of
+ *	  pg_restapi.jwt_jwks (restapi_jwks.c).
  *
- *	  Verification is strict: the header must say {"alg": "HS256"} (a token
- *	  with "none" or any other algorithm is rejected), the signature is
- *	  compared in constant time, "exp" and "nbf" are enforced (with
- *	  pg_restapi.jwt_leeway seconds of clock skew), and when
- *	  pg_restapi.jwt_aud is set the "aud" claim (string or array) must
- *	  contain it.  The role comes from the "role" claim and must be listed
- *	  in pg_restapi.jwt_roles.
+ *	  Verification is strict: the header's "alg" must be HS256 (checked
+ *	  with pg_restapi.jwt_secret, in constant time), or RS256 or ES256
+ *	  (checked with a key of that algorithm from pg_restapi.jwt_jwks, whose
+ *	  "iss" must then be listed in pg_restapi.jwt_issuers); "none" and every
+ *	  other algorithm are rejected, and so is a "crit" header.  "exp" and
+ *	  "nbf" are enforced (with pg_restapi.jwt_leeway seconds of clock
+ *	  skew), and when pg_restapi.jwt_aud is set the "aud" claim (string or
+ *	  array) must contain it.  The role comes from the "role" claim and must
+ *	  be listed in pg_restapi.jwt_roles.
  *
  * Copyright (c) 2026, AlohaDB
  *
@@ -67,8 +70,8 @@ b64url_encode(const uint8 *data, int len)
 }
 
 /* Returns NULL on invalid input. */
-static uint8 *
-b64url_decode(const char *in, int inlen, int *outlen)
+uint8 *
+restapi_b64url_decode(const char *in, int inlen, int *outlen)
 {
 	StringInfoData s;
 	uint8	   *out;
@@ -176,55 +179,37 @@ role_listed(const char *role)
 }
 
 /* ----------------------------------------------------------------
- * restapi_jwt_verify
+ * restapi_jwt_split
  *
- * Verify an HS256 token against pg_restapi.jwt_secret.  On success return
- * true and set *role (palloc'd, from the "role" claim, which must be in
- * pg_restapi.jwt_roles) and *claims (the payload as JSON text).  On
- * failure return false with *err set to a short reason.  Never throws for
- * bad input.
+ * Decode a compact JWS: header (an object, its "alg" one we know, no
+ * "crit"), payload (an object) and signature.  Never throws for bad input.
  * ---------------------------------------------------------------- */
 bool
-restapi_jwt_verify(const char *token, char **role, char **claims, const char **err)
+restapi_jwt_split(const char *token, RestApiJwtParts *t, const char **err)
 {
-	const char *dot1;
-	const char *dot2;
+	const char *dot1 = strchr(token, '.');
+	const char *dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
 	uint8	   *hdr;
 	uint8	   *payload;
-	uint8	   *sig;
 	int			hdrlen,
-				paylen,
-				siglen;
-	uint8		expect[PG_SHA256_DIGEST_LENGTH];
+				paylen;
 	Jsonb	   *h;
-	Jsonb	   *p;
 	JsonbValue *v;
-	double		now = (double) (GetCurrentTimestamp() / USECS_PER_SEC
-								+ (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY);
-	double		t;
 
-	*err = NULL;
-	if (restapi_jwt_secret == NULL || strlen(restapi_jwt_secret) < 32)
-	{
-		*err = "JWT authentication is not configured (pg_restapi.jwt_secret, at least 32 characters)";
-		return false;
-	}
-	dot1 = strchr(token, '.');
-	dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
+	memset(t, 0, sizeof(*t));
 	if (!dot1 || !dot2 || strchr(dot2 + 1, '.') || strlen(token) > 16384)
 	{
 		*err = "malformed JWT";
 		return false;
 	}
-	hdr = b64url_decode(token, dot1 - token, &hdrlen);
-	payload = b64url_decode(dot1 + 1, dot2 - dot1 - 1, &paylen);
-	sig = b64url_decode(dot2 + 1, strlen(dot2 + 1), &siglen);
-	if (!hdr || !payload || !sig || memchr(hdr, 0, hdrlen) || memchr(payload, 0, paylen))
+	hdr = restapi_b64url_decode(token, dot1 - token, &hdrlen);
+	payload = restapi_b64url_decode(dot1 + 1, dot2 - dot1 - 1, &paylen);
+	t->sig = restapi_b64url_decode(dot2 + 1, strlen(dot2 + 1), &t->siglen);
+	if (!hdr || !payload || !t->sig || memchr(hdr, 0, hdrlen) || memchr(payload, 0, paylen))
 	{
 		*err = "malformed JWT";
 		return false;
 	}
-
 	h = parse_json_object((char *) hdr);
 	if (h == NULL)
 	{
@@ -232,27 +217,47 @@ restapi_jwt_verify(const char *token, char **role, char **claims, const char **e
 		return false;
 	}
 	v = jb_get(h, "alg");
-	if (v == NULL || v->type != jbvString || v->val.string.len != 5 ||
-		strncmp(v->val.string.val, "HS256", 5) != 0)
+	if (v == NULL || v->type != jbvString ||
+		(t->alg = restapi_jwt_alg_from_name(v->val.string.val, v->val.string.len)) == 0)
 	{
-		*err = "unsupported JWT algorithm (HS256 required)";
+		*err = "unsupported JWT algorithm (HS256, RS256 or ES256 required)";
 		return false;
 	}
-
-	if (!hs256(restapi_jwt_secret, strlen(restapi_jwt_secret), token, dot2 - token, expect) ||
-		siglen != PG_SHA256_DIGEST_LENGTH ||
-		timingsafe_bcmp(expect, sig, PG_SHA256_DIGEST_LENGTH) != 0)
+	if (jb_get(h, "crit") != NULL)
 	{
-		*err = "invalid JWT signature";
+		*err = "unsupported JWT header parameter \"crit\"";
 		return false;
 	}
-
-	p = parse_json_object((char *) payload);
-	if (p == NULL)
+	v = jb_get(h, "kid");
+	if (v != NULL)
+	{
+		if (v->type != jbvString || v->val.string.len > 255 ||
+			memchr(v->val.string.val, 0, v->val.string.len))
+		{
+			*err = "malformed JWT header";
+			return false;
+		}
+		t->kid = pnstrdup(v->val.string.val, v->val.string.len);
+	}
+	t->payload = parse_json_object((char *) payload);
+	if (t->payload == NULL)
 	{
 		*err = "malformed JWT payload";
 		return false;
 	}
+	t->signed_len = dot2 - token;
+	return true;
+}
+
+/* "exp" and "nbf" of a payload, with pg_restapi.jwt_leeway */
+bool
+restapi_jwt_check_times(Jsonb *p, const char **err)
+{
+	JsonbValue *v;
+	double		now = (double) (GetCurrentTimestamp() / USECS_PER_SEC
+								+ (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY);
+	double		t;
+
 	if ((v = jb_get(p, "exp")) != NULL)
 	{
 		if (!jb_numeric_seconds(v, &t))
@@ -276,6 +281,91 @@ restapi_jwt_verify(const char *token, char **role, char **claims, const char **e
 		if (now + restapi_jwt_leeway < t)
 		{
 			*err = "JWT not yet valid";
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Can request tokens be verified at all? */
+bool
+restapi_jwt_configured(void)
+{
+	return (restapi_jwt_secret != NULL && strlen(restapi_jwt_secret) >= 32) ||
+		restapi_jwks_configured();
+}
+
+/* ----------------------------------------------------------------
+ * restapi_jwt_verify
+ *
+ * Verify a request token: HS256 against pg_restapi.jwt_secret, RS256 and
+ * ES256 against the keys of pg_restapi.jwt_jwks.  On success return true
+ * and set *role (palloc'd, from the "role" claim, which must be in
+ * pg_restapi.jwt_roles) and *claims (the payload as JSON text).  On
+ * failure return false with *err set to a short reason.  Never throws for
+ * bad input.
+ * ---------------------------------------------------------------- */
+bool
+restapi_jwt_verify(const char *token, char **role, char **claims, const char **err)
+{
+	RestApiJwtParts t;
+	Jsonb	   *p;
+	JsonbValue *v;
+
+	*err = NULL;
+	if (!restapi_jwt_configured())
+	{
+		*err = "JWT authentication is not configured (pg_restapi.jwt_secret, at least 32 characters, or pg_restapi.jwt_jwks)";
+		return false;
+	}
+	if (!restapi_jwt_split(token, &t, err))
+		return false;
+
+	if (t.alg == RESTAPI_JWT_HS256)
+	{
+		uint8		expect[PG_SHA256_DIGEST_LENGTH];
+
+		if (restapi_jwt_secret == NULL || strlen(restapi_jwt_secret) < 32)
+		{
+			*err = "HS256 tokens are not accepted (pg_restapi.jwt_secret is not set)";
+			return false;
+		}
+		if (!hs256(restapi_jwt_secret, strlen(restapi_jwt_secret), token, t.signed_len, expect) ||
+			t.siglen != PG_SHA256_DIGEST_LENGTH ||
+			timingsafe_bcmp(expect, t.sig, PG_SHA256_DIGEST_LENGTH) != 0)
+		{
+			*err = "invalid JWT signature";
+			return false;
+		}
+	}
+	else
+	{
+		if (!restapi_jwks_configured())
+		{
+			*err = "RS256 and ES256 tokens are not accepted (pg_restapi.jwt_jwks is not set)";
+			return false;
+		}
+		if (!restapi_jwks_verify_configured(t.alg, t.kid, (const uint8 *) token, t.signed_len,
+											t.sig, t.siglen, err))
+			return false;
+	}
+
+	p = t.payload;
+	if (!restapi_jwt_check_times(p, err))
+		return false;
+	if (t.alg != RESTAPI_JWT_HS256)
+	{
+		/* a provider's keys may sign tokens for others: check who issued it */
+		if (restapi_jwt_issuers == NULL || restapi_jwt_issuers[0] == '\0')
+		{
+			*err = "RS256 and ES256 tokens need pg_restapi.jwt_issuers";
+			return false;
+		}
+		v = jb_get(p, "iss");
+		if (!restapi_jwt_issuer_ok(v && v->type == jbvString ? v->val.string.val : NULL,
+								   v && v->type == jbvString ? v->val.string.len : 0))
+		{
+			*err = "JWT issuer not accepted (see pg_restapi.jwt_issuers)";
 			return false;
 		}
 	}
@@ -414,9 +504,9 @@ restapi_jwt_decode(const char *token, const char *secret,
 	*err = "malformed token";
 	if (!dot1 || !dot2 || strchr(dot2 + 1, '.') || strlen(token) > 16384)
 		return false;
-	hdr = b64url_decode(token, dot1 - token, &hdrlen);
-	payload = b64url_decode(dot1 + 1, dot2 - dot1 - 1, &paylen);
-	sig = b64url_decode(dot2 + 1, strlen(dot2 + 1), &siglen);
+	hdr = restapi_b64url_decode(token, dot1 - token, &hdrlen);
+	payload = restapi_b64url_decode(dot1 + 1, dot2 - dot1 - 1, &paylen);
+	sig = restapi_b64url_decode(dot2 + 1, strlen(dot2 + 1), &siglen);
 	if (!hdr || !payload || !sig || memchr(hdr, 0, hdrlen) || memchr(payload, 0, paylen))
 		return false;
 	h = parse_json_object((char *) hdr);

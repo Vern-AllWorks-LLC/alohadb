@@ -11,8 +11,7 @@
  *
  *	  Must be loaded via shared_preload_libraries.
  *
- * Prior art: pgAudit (2014), Oracle Audit Vault (2006), IBM Guardium,
- *            PostgreSQL log_statement, NIST AES-256-GCM (SP 800-38D, 2007).
+ *	  Encryption follows NIST AES-256-GCM (SP 800-38D, 2007).
  *
  * Copyright (c) 2025-2026, OpenCAN / AlohaDB
  *
@@ -327,8 +326,7 @@ audit_decrypt_line(const char *encrypted, const unsigned char *key)
 /* ----------------------------------------------------------------
  * Password redaction patterns (applied on decrypt, not on write).
  *
- * Same approach as pgAudit log redaction, Oracle Data Redaction,
- * PostgreSQL log_min_error_statement filtering.
+ * Same approach as PostgreSQL log_min_error_statement filtering.
  * ---------------------------------------------------------------- */
 static char *
 audit_redact_passwords(const char *line)
@@ -913,7 +911,6 @@ chain:
  *
  * Captures CREATE ROLE, ALTER ROLE, DROP ROLE, GRANT, REVOKE,
  * CREATE/ALTER/DROP DATABASE, and other DDL statements.
- * Same pattern as pgAudit (2014).
  * ---------------------------------------------------------------- */
 static void
 audit_ProcessUtility(PlannedStmt *pstmt,

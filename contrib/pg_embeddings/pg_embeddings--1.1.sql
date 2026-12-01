@@ -28,7 +28,7 @@
  *   - The trigger -> work queue -> worker (FOR UPDATE SKIP LOCKED) pattern
  *     is a generic database job-queue idiom, not any vendor's specific
  *     claimed design.
- * Deliberately NOT implemented: product quantization, anisotropic (ScaNN)
+ * Deliberately NOT implemented: product quantization, anisotropic
  * quantization, RaBitQ, DiskANN / Vamana / filtered-DiskANN graph indexes.
  * ANN indexes use only the core server's existing hnsw / ivfflat AMs.
  */
@@ -776,9 +776,9 @@ $$;
 -- directly (dimension check still applies).
 --
 -- Background scheduling (no dependency on pg_cronjobs; any scheduler that
--- runs SQL works), e.g. with pg_cronjobs / pg_cron-style syntax:
---   SELECT cron.schedule('embed-worker', '* * * * *',
---                        'SELECT embedding_process(500)');
+-- runs SQL works), e.g. with pg_cronjobs:
+--   SELECT cron_schedule_named('embed-worker', '* * * * *',
+--                              'SELECT embedding_process(500)');
 -- Several workers may run concurrently; each call commits as one transaction,
 -- so keep max_rows moderate when embed_fn is slow (e.g. a remote API).
 CREATE FUNCTION embedding_process(max_rows int DEFAULT 100, source regclass DEFAULT NULL)
@@ -1004,7 +1004,7 @@ END;
 $$;
 
 -- Model predicate for queries on a store table.  Current AlohaDB builds ship
--- the pgvector-based hnsw / ivfflat access methods, whose ordering operators
+-- built-in hnsw / ivfflat access methods, whose ordering operators
 -- declare a float8 sort family, so `model_id = N` lets the planner use the
 -- per-model partial ANN index.  Older AlohaDB builds lacked the sort family
 -- (pg_amop.amopsortfamily = 0) and their ANN indexes could not serve ORDER BY

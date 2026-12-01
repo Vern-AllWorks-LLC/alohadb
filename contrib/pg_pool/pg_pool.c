@@ -62,7 +62,7 @@ PG_FUNCTION_INFO_V1(pool_settings);
  * GUC variables
  * ---------------------------------------------------------------- */
 
-/* TCP port the pooler listens on; default 6432 (pgbouncer convention) */
+/* TCP port the pooler listens on; default 6432 (the customary pooler port) */
 static int	pool_port_guc = 6432;
 
 /* Default pool size (max backend connections per pool) */

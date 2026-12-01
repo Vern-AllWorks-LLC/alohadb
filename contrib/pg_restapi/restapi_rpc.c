@@ -235,7 +235,7 @@ restapi_authenticate(RestApiRequest *req, const char *what)
 	char	   *claims = NULL;
 	char	   *cmd;
 
-	/* Supabase clients send the anon/service key as "apikey" and the user
+	/* Client libraries send the anon/service key as "apikey" and the user
 	 * session as "Authorization: Bearer"; the latter wins when present. */
 	if (token == NULL && req->apikey[0] != '\0')
 		token = req->apikey;
@@ -246,8 +246,7 @@ restapi_authenticate(RestApiRequest *req, const char *what)
 		if (role == NULL)
 			return restapi_error_response(401, "invalid, expired or revoked API key");
 	}
-	else if (token && looks_like_jwt(token) &&
-			 restapi_jwt_secret && restapi_jwt_secret[0] != '\0')
+	else if (token && looks_like_jwt(token) && restapi_jwt_configured())
 	{
 		const char *err;
 
@@ -285,7 +284,7 @@ restapi_authenticate(RestApiRequest *req, const char *what)
 
 /*
  * Make the JWT claims visible to SQL for the rest of the transaction,
- * PostgREST-style: request.jwt.claims (JSON) and request.jwt.claim.sub /
+ * as request.jwt.claims (JSON) and request.jwt.claim.sub /
  * .role / .email.  Without a JWT they are set to empty values, so a policy
  * can never see claims left over from another request.
  */

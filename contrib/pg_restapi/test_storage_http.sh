@@ -1,6 +1,6 @@
 #!/bin/bash
-# End-to-end test of the Supabase-compatible Storage API (/storage/v1) with
-# the official @supabase/supabase-js client.
+# End-to-end test of the Storage API (/storage/v1) with an unmodified
+# JavaScript client library.
 #
 #   test_storage_http.sh <http-port> <node_modules-dir> [file|database|s3]
 #
@@ -26,7 +26,7 @@ export PGOPTIONS='-c client_min_messages=warning'
 q() { psql -X -At -q -d "$DB" -c "$1"; }
 fail=0
 
-# ---- roles, schema, policies (Supabase-style)
+# ---- roles, schema, policies
 q "DO \$\$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
    DO \$\$BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
    DO \$\$BEGIN CREATE ROLE service_role NOLOGIN BYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
@@ -53,18 +53,18 @@ USER_A=11111111-1111-4111-8111-111111111111
 USER_B=22222222-2222-4222-8222-222222222222
 tok() { q "SELECT pg_restapi_jwt_sign(jsonb_build_object('role', '$1', 'sub', '$2', 'exp', extract(epoch FROM now())::bigint + $3))"; }
 # RESTAPI_URL overrides the origin (https: also set NODE_EXTRA_CA_CERTS)
-export SB_URL=${RESTAPI_URL:-http://127.0.0.1:$HTTP}
-export SB_ANON=$(tok anon '' 3600)
-export SB_SERVICE=$(tok service_role '' 3600)
-export SB_USER_A=$(tok authenticated $USER_A 3600)
-export SB_USER_B=$(tok authenticated $USER_B 3600)
-export SB_EXPIRED=$(tok authenticated $USER_A -3600)
-export SB_SUPER=$(q "SELECT pg_restapi_jwt_sign('{\"role\": \"storage_super\"}')")
+export API_URL=${RESTAPI_URL:-http://127.0.0.1:$HTTP}
+export API_ANON=$(tok anon '' 3600)
+export API_SERVICE=$(tok service_role '' 3600)
+export API_USER_A=$(tok authenticated $USER_A 3600)
+export API_USER_B=$(tok authenticated $USER_B 3600)
+export API_EXPIRED=$(tok authenticated $USER_A -3600)
+export API_SUPER=$(q "SELECT pg_restapi_jwt_sign('{\"role\": \"storage_super\"}')")
 export USER_A USER_B
 export STORAGE_PATH=$(q "SHOW pg_restapi.storage_path")
 export DBOID=$(q "SELECT oid FROM pg_database WHERE datname = current_database()")
 
-export SB_BACKEND=$BACKEND
+export API_BACKEND=$BACKEND
 q "ALTER SYSTEM SET pg_restapi.storage_backend = '$BACKEND'" >/dev/null
 # let a JWT name a superuser role, to see the API refuse it
 q "ALTER SYSTEM SET pg_restapi.jwt_roles = 'anon, authenticated, service_role, storage_super'" && q "SELECT pg_reload_conf()" >/dev/null

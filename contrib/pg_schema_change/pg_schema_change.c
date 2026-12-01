@@ -4,7 +4,7 @@
  *	  Main entry point for the pg_schema_change extension.
  *
  *	  Implements online DDL (schema change) capability using the
- *	  copy-swap technique (similar to pg_repack / gh-ost).
+ *	  copy-swap technique.
  *
  *	  The approach:
  *	  1. Create shadow table with new schema

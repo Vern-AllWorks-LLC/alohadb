@@ -8,10 +8,6 @@
  *	  Designed for AI-native development where agents read/write code
  *	  via SQL instead of filesystem calls.
  *
- *	  Prior art: Pgfs (Linux Journal, 1996), Oracle DBFS (2009),
- *	  AgentFS/Turso (2024), Unison lang (2013), Dolt (2019),
- *	  PGFs (2023), pgfs FUSE (2023), WinFS (2003), libsqlfs.
- *
  * Copyright (c) 2026, OpenCan.ai / AlohaDB
  *
  * IDENTIFICATION

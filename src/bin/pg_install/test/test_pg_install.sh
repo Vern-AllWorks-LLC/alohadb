@@ -156,14 +156,14 @@ expect_ok "delete the package" PI --delete -y pi_multi
 HAVE_PG_HTTP=0
 [ -e "$SHARE/extension/pg_http.control" ] && HAVE_PG_HTTP=1
 if [ $HAVE_PG_HTTP = 1 ]; then
-expect_ok "pack a stand-in for pgsql-http" PI --pack "$HERE/fake_http" -o "$W/pkgs/http.zip"
+expect_ok "pack a stand-in for an external http extension" PI --pack "$HERE/fake_http" -o "$W/pkgs/http.zip"
 expect_fail "a package conflicting with a built-in is refused" "conflicts with the built-in extension \"pg_http\"" PI "$W/pkgs/http.zip"
 cp "$HERE/fake_http/extension/"* "$SHARE/extension/"
 expect_fail "the server refuses CREATE EXTENSION of a conflicting extension" \
   "conflicts with the built-in extension \"pg_http\"" sql "CREATE EXTENSION http"
 rm -f "$SHARE/extension/http.control" "$SHARE/extension/http--1.6.sql"
 fi
-expect_ok "pack a stand-in for pgvector" PI --pack "$HERE/fake_vector" -o "$W/pkgs/vector.zip"
+expect_ok "pack a stand-in for an external vector extension" PI --pack "$HERE/fake_vector" -o "$W/pkgs/vector.zip"
 expect_fail "a package conflicting with the core server is refused" "conflicts with the AlohaDB core server" PI "$W/pkgs/vector.zip"
 cp "$HERE/fake_vector/extension/"* "$SHARE/extension/"
 expect_fail "the server refuses CREATE EXTENSION vector" "conflicts with the AlohaDB core server" sql "CREATE EXTENSION vector"

@@ -3227,7 +3227,7 @@
   amoprighttype => 'point', amopstrategy => '7', amopopr => '@>(box,point)',
   amopmethod => 'brin' },
 
-# hnsw / ivfflat ordering operators (pgvector layout: strategy 1 per family)
+# hnsw / ivfflat ordering operators (strategy 1 per family)
 { amopfamily => 'hnsw/vector_l2_ops', amoplefttype => 'vector',
   amoprighttype => 'vector', amopstrategy => '1',
   amopopr => '<->(vector,vector)', amopmethod => 'hnsw',

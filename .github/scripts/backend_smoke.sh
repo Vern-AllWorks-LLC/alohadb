@@ -1,6 +1,7 @@
 #!/bin/bash
-# Smoke test of the Supabase-compatible endpoints in a release package.
-#   supabase_smoke.sh <bindir> <datadir> <psql-host> <psql-port>
+# Smoke test of the backend endpoints (storage, auth, image transformations,
+# TLS) in a release package.
+#   backend_smoke.sh <bindir> <datadir> <psql-host> <psql-port>
 # Run after otlp_smoke.sh (pg_restapi is preloaded and listening on 18089).
 # Checks that pg_storage and pg_auth install, that SAML (libxml2 + OpenSSL)
 # is compiled in, that Storage image transformations decode PNG and encode
@@ -69,4 +70,4 @@ if command -v openssl >/dev/null 2>&1; then
 else
   echo "openssl command not found: skipping the TLS check"
 fi
-echo "supabase smoke: ok"
+echo "backend smoke: ok"

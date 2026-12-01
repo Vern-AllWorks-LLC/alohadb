@@ -9,10 +9,10 @@ OBJS = \
 	auth_saml.o
 
 EXTENSION = pg_auth
-DATA = pg_auth--1.0.sql
-PGFILEDESC = "pg_auth - Supabase-compatible authentication"
+DATA = pg_auth--1.0.sql pg_auth--1.0--1.1.sql
+PGFILEDESC = "pg_auth - authentication API for pg_restapi (/auth/v1)"
 
-REGRESS = pg_auth pg_auth_webauthn pg_auth_saml
+REGRESS = pg_auth pg_auth_webauthn pg_auth_saml pg_auth_upgrade
 
 # libcurl (optional): SMTP delivery, SMS providers and the OAuth code
 # exchange; OpenSSL (optional): WebAuthn.  Expanded lazily: with_libcurl and

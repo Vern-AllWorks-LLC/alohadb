@@ -1,6 +1,6 @@
 // End-to-end test of SAML 2.0 single sign-on in pg_auth (/auth/v1/sso,
-// /sso/saml/metadata, /sso/saml/acs, /admin/sso/providers) with the official
-// supabase-js client and a local identity provider (saml_idp.py, run with
+// /sso/saml/metadata, /sso/saml/acs, /admin/sso/providers) with the js
+// client library and a local identity provider (saml_idp.py, run with
 // $SAML_PYTHON: a Python with signxml, lxml and cryptography).  Server
 // requirements as for e2e.mjs (see run.sh); recreates the pg_auth extension.
 //
@@ -224,8 +224,8 @@ samlTest('admin API: metadata_url (fetched with libcurl), domain conflict, delet
 });
 
 samlTest('signInWithSSO (PKCE, by domain) -> IdP -> ACS -> exchangeCodeForSession', async () => {
-  const sb = client('pkce');
-  const { data, error } = await sb.auth.signInWithSSO({ domain: 'EXAMPLE.org',
+  const cli = client('pkce');
+  const { data, error } = await cli.auth.signInWithSSO({ domain: 'EXAMPLE.org',
     options: { redirectTo: `${SITE}/cb`, skipBrowserRedirect: true } });
   assert.equal(error, null);
   assert.ok(data.url.startsWith(`${IDP}/sso?SAMLRequest=`));
@@ -243,7 +243,7 @@ samlTest('signInWithSSO (PKCE, by domain) -> IdP -> ACS -> exchangeCodeForSessio
   const code = await accepted(resp);
   assert.ok(resp.headers.get('location').startsWith(`${SITE}/cb?code=`));
 
-  const ex = await sb.auth.exchangeCodeForSession(code);
+  const ex = await cli.auth.exchangeCodeForSession(code);
   assert.equal(ex.error, null);
   const u = ex.data.user;
   assert.equal(u.email, 'alice@example.org');
@@ -258,7 +258,7 @@ samlTest('signInWithSSO (PKCE, by domain) -> IdP -> ACS -> exchangeCodeForSessio
   assert.equal(u.user_metadata.iss, IDP_ENTITY);
   const claims = JSON.parse(Buffer.from(ex.data.session.access_token.split('.')[1], 'base64url'));
   assert.equal(claims.amr[0].method, 'sso/saml');
-  assert.equal((await sb.auth.getUser()).data.user.id, u.id);
+  assert.equal((await cli.auth.getUser()).data.user.id, u.id);
 
   // the code is single use, the relay state too
   assert.ok((await client('pkce').auth.exchangeCodeForSession(code)).error);
@@ -266,8 +266,8 @@ samlTest('signInWithSSO (PKCE, by domain) -> IdP -> ACS -> exchangeCodeForSessio
 });
 
 samlTest('signInWithSSO (implicit, by providerId); same NameID -> same user', async () => {
-  const sb = client('implicit');
-  const { data, error } = await sb.auth.signInWithSSO({ providerId, options: { redirectTo: `${SITE}/home`, skipBrowserRedirect: true } });
+  const cli = client('implicit');
+  const { data, error } = await cli.auth.signInWithSSO({ providerId, options: { redirectTo: `${SITE}/home`, skipBrowserRedirect: true } });
   assert.equal(error, null);
   const page = await (await fetch(data.url)).text();
   const field = (n) => page.match(new RegExp(`name="${n}" value="([^"]*)"`))[1];
@@ -277,11 +277,11 @@ samlTest('signInWithSSO (implicit, by providerId); same NameID -> same user', as
   assert.equal(loc.origin + loc.pathname, `${SITE}/home`);
   const frag = new URLSearchParams(loc.hash.slice(1));
   assert.ok(frag.get('access_token'));
-  const { data: s } = await sb.auth.setSession({ access_token: frag.get('access_token'), refresh_token: frag.get('refresh_token') });
+  const { data: s } = await cli.auth.setSession({ access_token: frag.get('access_token'), refresh_token: frag.get('refresh_token') });
   assert.equal(s.user.email, 'alice@example.org');
   assert.equal(sql(`SELECT count(*) FROM auth.users WHERE is_sso_user`), '1');
   // refresh works
-  const rr = await sb.auth.refreshSession();
+  const rr = await cli.auth.refreshSession();
   assert.equal(rr.error, null);
 });
 
@@ -321,7 +321,7 @@ samlTest('accepted variants: signed Response only, both signed, ECDSA, Inclusive
 samlTest('comment injection in NameID: the whole value is used', async () => {
   await idp.setUser({ name_id: 'bob@example.org.evil.test', name_id_format: 'urn:oasis:names:tc:SAML:2.0:nameid-format:persistent',
     attributes: {} });
-  const sb = client();
+  const cli = client();
   const req = await startRequest();
   const f = await idp.forge({ in_response_to: req.requestId, mutate: ['comment_nameid'] });
   assert.match(f.xml, /bob@example\.org<!-- injected -->\.evil\.test/);
@@ -332,7 +332,7 @@ samlTest('comment injection in NameID: the whole value is used', async () => {
   assert.equal(sql(`SELECT count(*) FROM auth.identities WHERE provider_id = 'bob@example.org'`), '0');
   await idp.setUser({ name_id: 'alice@example.org', name_id_format: 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
     attributes: { mail: ['alice@example.org'], givenName: ['Alice'], groups: ['staff', 'admins'] } });
-  void sb;
+  void cli;
 });
 
 // ---------------------------------------------------------------- negative tests

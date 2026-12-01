@@ -2,7 +2,7 @@
  *
  * restapi_ws.c
  *	  WebSocket (RFC 6455) connections of the pg_restapi worker, used by the
- *	  Supabase-Realtime-compatible endpoint GET /realtime/v1/websocket.
+ *	  Realtime endpoint GET /realtime/v1/websocket.
  *
  *	  An HTTP/1.1 request on that path with "Upgrade: websocket" is answered
  *	  with 101 Switching Protocols (Sec-WebSocket-Accept = base64(SHA-1(key +

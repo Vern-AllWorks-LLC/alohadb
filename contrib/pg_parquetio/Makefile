@@ -16,7 +16,8 @@ OBJS = \
 EXTENSION = pg_parquetio
 DATA = pg_parquetio--1.0.sql \
 	pg_parquetio--1.0--1.1.sql \
-	pg_parquetio--1.1--1.2.sql
+	pg_parquetio--1.1--1.2.sql \
+	pg_parquetio--1.2--1.3.sql
 PGFILEDESC = "pg_parquetio - Parquet, CSV, and JSON reader; Parquet and Arrow writer"
 
 REGRESS = parquet_v11 parquet_write

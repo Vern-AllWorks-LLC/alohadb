@@ -8,8 +8,8 @@
  *	  All query optimization is delegated to PostgreSQL's native
  *	  planner via GIN indexes and jsonb_path_ops.
  *
- *	  This extension uses its own terminology and is NOT a
- *	  MongoDB-compatible layer.
+ *	  This extension uses its own terminology and API; it is not a
+ *	  wire- or API-compatible layer for any other document database.
  *
  * Copyright (c) 2025, AlohaDB
  *

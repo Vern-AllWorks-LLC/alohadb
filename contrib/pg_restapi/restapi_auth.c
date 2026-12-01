@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * restapi_auth.c
- *	  /auth/v1: Supabase-compatible authentication API, served by the
+ *	  /auth/v1: authentication API, served by the
  *	  pg_auth extension.
  *
  *	  This file is only the HTTP glue.  It hands every /auth/v1 request

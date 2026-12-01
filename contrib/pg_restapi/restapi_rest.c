@@ -1,13 +1,11 @@
 /*-------------------------------------------------------------------------
  *
- * restapi_postgrest.c
- *	  PostgREST-compatible REST API at /rest/v1 (for supabase-js /
- *	  postgrest-js and supabase-py).
+ * restapi_rest.c
+ *	  Table REST API at /rest/v1.
  *
- *	  Implemented from PostgREST's public documentation and the requests
- *	  the official clients send; no PostgREST or postgrest-js code was
- *	  used.  The URL syntax, headers, status codes and JSON shapes match
- *	  PostgREST v12 so unmodified clients work.
+ *	  Clean-room implementation written from public API documentation.
+ *	  The URL syntax, headers, status codes and JSON shapes follow that
+ *	  API so unmodified clients work.
  *
  *	    GET/HEAD  /rest/v1/                OpenAPI (Swagger 2.0) description
  *	    GET/HEAD  /rest/v1/<table|view>    read (select=, filters, order=, ...)
@@ -34,7 +32,7 @@
  * Copyright (c) 2026, AlohaDB
  *
  * IDENTIFICATION
- *	  contrib/pg_restapi/restapi_postgrest.c
+ *	  contrib/pg_restapi/restapi_rest.c
  *
  *-------------------------------------------------------------------------
  */
@@ -141,10 +139,10 @@ typedef struct Ctx
 	bool		rollback;
 } Ctx;
 
-/* alias of the root relation: its name (as in PostgREST's error messages) */
+/* alias of the root relation: its name (as used in error messages) */
 #define ALIAS_ROOT (c->ra)
 
-/* let browser clients read the PostgREST response headers */
+/* let browser clients read the API's response headers */
 #define EXPOSE_HEADERS \
 	"Access-Control-Expose-Headers: Content-Range, Content-Profile, Location, " \
 	"Preference-Applied, Range-Unit\r\n"
@@ -201,7 +199,7 @@ fail_parse(Ctx *c, const char *what, const char *input, const char *details)
 				psprintf("\"failed to parse %s (%s)\"", what, input), details, NULL);
 }
 
-/* HTTP status for a SQLSTATE, as PostgREST documents it */
+/* HTTP status for a SQLSTATE, as the API documents it */
 static int
 status_for_sqlstate(const char *s, bool anon)
 {
@@ -955,7 +953,7 @@ resolve_link(Ctx *c, QNode *parent, QNode *child)
 /*
  * "rel(count)" (a bare "count" in an embed whose relation has no such
  * column) counts the embedded rows, as count() does; it is allowed without
- * pg_restapi.rest_aggregates, like in PostgREST.
+ * pg_restapi.rest_aggregates.
  */
 static void
 mark_implicit_counts(QNode *n)
@@ -2955,7 +2953,7 @@ handle_rpc(Ctx *c, const char *fname)
 	"  'swagger', '2.0', " \
 	"  'info', pg_catalog.jsonb_build_object('title', 'AlohaDB REST API (pg_restapi)', " \
 	"     'description', COALESCE(pg_catalog.obj_description((SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1), 'pg_namespace'), ''), " \
-	"     'version', '12.0.0 (PostgREST-compatible)'), " \
+	"     'version', '12.0.0'), " \
 	"  'host', $2, 'basePath', $3, 'schemes', pg_catalog.jsonb_build_array('http', 'https'), " \
 	"  'consumes', pg_catalog.jsonb_build_array('application/json', 'application/vnd.pgrst.object+json'), " \
 	"  'produces', pg_catalog.jsonb_build_array('application/json', 'application/vnd.pgrst.object+json', 'text/csv'), " \
@@ -3092,7 +3090,7 @@ headers_json(RestApiRequest *req)
 	return b.data;
 }
 
-/* response.status / response.headers set by SQL code (PostgREST-style) */
+/* response.status / response.headers set by SQL code */
 static void
 apply_response_gucs(Ctx *c, RestApiResponse *r)
 {
@@ -3276,7 +3274,7 @@ dispatch(Ctx *c, const char *rest)
 	}
 }
 
-/* turn an authentication failure ({"error": ...}) into the PostgREST shape */
+/* turn an authentication failure ({"error": ...}) into the API's error shape */
 static RestApiResponse *
 auth_error(RestApiRequest *req, RestApiResponse *r)
 {
@@ -3294,7 +3292,7 @@ auth_error(RestApiRequest *req, RestApiResponse *r)
 }
 
 RestApiResponse *
-restapi_handle_postgrest(RestApiRequest *req, MemoryContext resp_cxt)
+restapi_handle_rest(RestApiRequest *req, MemoryContext resp_cxt)
 {
 	RestApiResponse *volatile resp = NULL;
 	ErrorData  *volatile edata = NULL;

@@ -1,2 +1,2 @@
-comment = 'stand-in for pgvector'
+comment = 'stand-in for an external vector extension'
 default_version = '0.8.1'

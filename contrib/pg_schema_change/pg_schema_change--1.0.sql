@@ -32,4 +32,4 @@ LANGUAGE C
 AS 'MODULE_PATHNAME', 'online_alter_cancel';
 
 COMMENT ON FUNCTION online_alter_table(text) IS
-    'Perform DDL online using copy-swap technique (like pg_repack)';
+    'Perform DDL online using a copy-and-swap technique';

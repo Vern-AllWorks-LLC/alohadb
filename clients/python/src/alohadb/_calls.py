@@ -92,7 +92,7 @@ def remember(scope: Scope, content: str, *, kind: Optional[str], metadata: Optio
 
 
 def _vec(v: Optional[Sequence[float]]) -> Optional[str]:
-    # pgvector's text form; a JSON array would be converted as a SQL array
+    # the vector type's text form ('[1,2,3]'); a JSON array would be converted as a SQL array
     return None if v is None else "[" + ",".join(repr(float(x)) for x in v) + "]"
 
 

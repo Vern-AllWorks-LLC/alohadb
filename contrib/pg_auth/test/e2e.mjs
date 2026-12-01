@@ -1,12 +1,13 @@
-// End-to-end test of pg_auth's /auth/v1 API with the official supabase-js
-// client.  Needs a running server with pg_restapi (and pg_auth for the mail
+// End-to-end test of pg_auth's /auth/v1 API with the js client
+// library.  Needs a running server with pg_restapi (and pg_auth for the mail
 // worker) preloaded and pg_auth installable in $PGDATABASE; see run.sh.
 //
-//   AUTH_BASE   http://127.0.0.1:18891   (pg_restapi; supabase-js appends /auth/v1)
+//   AUTH_BASE   http://127.0.0.1:18891   (pg_restapi; the client appends /auth/v1)
 // A local SMTP sink and a fake OpenID Connect provider are started on free
 // loopback ports; nothing leaves the machine.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 import { sql, sqlAsync, startSmtpSink, startOidcProvider, totp, followRedirects } from './helpers.mjs';
 
@@ -84,8 +85,8 @@ const alice = { email: `alice-${uniq()}@example.test`, password: 'correct-horse-
 let aliceSession;
 
 test('signUp sends a confirmation; verifyOtp confirms and signs in', async () => {
-  const sb = client();
-  const { data, error } = await sb.auth.signUp({ ...alice, options: { data: { name: 'Alice' }, emailRedirectTo: `${SITE}/welcome` } });
+  const cli = client();
+  const { data, error } = await cli.auth.signUp({ ...alice, options: { data: { name: 'Alice' }, emailRedirectTo: `${SITE}/welcome` } });
   assert.equal(error, null);
   assert.equal(data.session, null);
   assert.equal(data.user.email, alice.email);
@@ -97,15 +98,15 @@ test('signUp sends a confirmation; verifyOtp confirms and signs in', async () =>
   assert.match(decodeURIComponent(mail.link), /redirect_to=http:\/\/localhost:3000\/welcome/);
 
   // not confirmed yet
-  const early = await sb.auth.signInWithPassword(alice);
+  const early = await cli.auth.signInWithPassword(alice);
   assert.equal(early.error?.code, 'email_not_confirmed');
 
-  const v = await sb.auth.verifyOtp({ email: alice.email, token: mail.code, type: 'signup' });
+  const v = await cli.auth.verifyOtp({ email: alice.email, token: mail.code, type: 'signup' });
   assert.equal(v.error, null);
   assert.ok(v.data.session.access_token);
   assert.ok(v.data.user.email_confirmed_at);
   // the code is single-use
-  const again = await sb.auth.verifyOtp({ email: alice.email, token: mail.code, type: 'signup' });
+  const again = await cli.auth.verifyOtp({ email: alice.email, token: mail.code, type: 'signup' });
   assert.equal(again.error?.code, 'otp_expired');
 });
 
@@ -117,14 +118,14 @@ test('no account enumeration on sign-up of an existing address', async () => {
 });
 
 test('signInWithPassword, getUser, updateUser', async () => {
-  const sb = client();
-  const bad = await sb.auth.signInWithPassword({ email: alice.email, password: 'nope' });
+  const cli = client();
+  const bad = await cli.auth.signInWithPassword({ email: alice.email, password: 'nope' });
   assert.equal(bad.error?.status, 400);
   assert.equal(bad.error?.code, 'invalid_credentials');
-  const unknown = await sb.auth.signInWithPassword({ email: `nobody-${uniq()}@example.test`, password: 'nope' });
+  const unknown = await cli.auth.signInWithPassword({ email: `nobody-${uniq()}@example.test`, password: 'nope' });
   assert.equal(unknown.error?.code, 'invalid_credentials');
 
-  const { data, error } = await sb.auth.signInWithPassword(alice);
+  const { data, error } = await cli.auth.signInWithPassword(alice);
   assert.equal(error, null);
   aliceSession = data.session;
   assert.equal(data.session.token_type, 'bearer');
@@ -138,17 +139,17 @@ test('signInWithPassword, getUser, updateUser', async () => {
   assert.ok(claims.session_id);
   assert.equal(claims.iss, `${BASE}/auth/v1`);
 
-  const u = await sb.auth.getUser();
+  const u = await cli.auth.getUser();
   assert.equal(u.data.user.id, data.user.id);
-  const up = await sb.auth.updateUser({ data: { theme: 'dark', name: null } });
+  const up = await cli.auth.updateUser({ data: { theme: 'dark', name: null } });
   assert.equal(up.error, null);
   assert.deepEqual(up.data.user.user_metadata, { theme: 'dark' });
 
-  const gc = await sb.auth.getClaims();
+  const gc = await cli.auth.getClaims();
   assert.equal(gc.error, null);
   assert.equal(gc.data.claims.sub, data.user.id);
 
-  const weak = await sb.auth.updateUser({ password: 'x' });
+  const weak = await cli.auth.updateUser({ password: 'x' });
   assert.equal(weak.error?.code, 'weak_password');
   assert.deepEqual(weak.error?.reasons, ['length']);
 });
@@ -156,19 +157,19 @@ test('signInWithPassword, getUser, updateUser', async () => {
 test('brute-force protection on one account', async () => {
   const victim = { email: `victim-${uniq()}@example.test`, password: 'victim-pass-1' };
   await admin.auth.admin.createUser({ ...victim, email_confirm: true });
-  const sb = client();
+  const cli = client();
   for (let i = 0; i < 3; i++) {
-    assert.equal((await sb.auth.signInWithPassword({ email: victim.email, password: 'guess' + i })).error?.code, 'invalid_credentials');
+    assert.equal((await cli.auth.signInWithPassword({ email: victim.email, password: 'guess' + i })).error?.code, 'invalid_credentials');
   }
-  const locked = await sb.auth.signInWithPassword(victim);
+  const locked = await cli.auth.signInWithPassword(victim);
   assert.equal(locked.error?.status, 429);
 });
 
 test('refreshSession rotates; reusing a revoked refresh token ends the session', async () => {
-  const sb = client();
-  const { data } = await sb.auth.signInWithPassword(alice);
+  const cli = client();
+  const { data } = await cli.auth.signInWithPassword(alice);
   const first = data.session.refresh_token;
-  const r1 = await sb.auth.refreshSession();
+  const r1 = await cli.auth.refreshSession();
   assert.equal(r1.error, null);
   assert.notEqual(r1.data.session.refresh_token, first);
   const latest = r1.data.session;
@@ -203,17 +204,17 @@ test('signOut scopes', async () => {
 });
 
 test('resetPasswordForEmail + verifyOtp(recovery) + updateUser(password)', async () => {
-  const sb = client();
-  const { error } = await sb.auth.resetPasswordForEmail(alice.email, { redirectTo: `${SITE}/reset` });
+  const cli = client();
+  const { error } = await cli.auth.resetPasswordForEmail(alice.email, { redirectTo: `${SITE}/reset` });
   assert.equal(error, null);
   // unknown addresses get the same answer
-  assert.equal((await sb.auth.resetPasswordForEmail(`ghost-${uniq()}@example.test`)).error, null);
+  assert.equal((await cli.auth.resetPasswordForEmail(`ghost-${uniq()}@example.test`)).error, null);
   const mail = await smtp.waitFor(alice.email, /Reset/);
-  const v = await sb.auth.verifyOtp({ email: alice.email, token: mail.code, type: 'recovery' });
+  const v = await cli.auth.verifyOtp({ email: alice.email, token: mail.code, type: 'recovery' });
   assert.equal(v.error, null);
   alice.password = 'new-password-2';
-  assert.equal((await sb.auth.updateUser({ password: alice.password })).error, null);
-  const same = await sb.auth.updateUser({ password: alice.password });
+  assert.equal((await cli.auth.updateUser({ password: alice.password })).error, null);
+  const same = await cli.auth.updateUser({ password: alice.password });
   assert.equal(same.error?.code, 'same_password');
   assert.equal((await client().auth.signInWithPassword(alice)).error, null);
 });
@@ -221,15 +222,15 @@ test('resetPasswordForEmail + verifyOtp(recovery) + updateUser(password)', async
 test('secure password change: reauthenticate() nonce', async () => {
   sql(`SELECT auth.configure('secure_password_change', 'true')`);
   try {
-    const sb = client();
-    await sb.auth.signInWithPassword(alice);
-    const no = await sb.auth.updateUser({ password: 'changed-pass-3' });
+    const cli = client();
+    await cli.auth.signInWithPassword(alice);
+    const no = await cli.auth.updateUser({ password: 'changed-pass-3' });
     assert.equal(no.error?.code, 'reauthentication_needed');
-    assert.equal((await sb.auth.reauthenticate()).error, null);
+    assert.equal((await cli.auth.reauthenticate()).error, null);
     const mail = await smtp.waitFor(alice.email, /Confirm it is you/);
-    const bad = await sb.auth.updateUser({ password: 'changed-pass-3', nonce: '000000' === mail.code ? '111111' : '000000' });
+    const bad = await cli.auth.updateUser({ password: 'changed-pass-3', nonce: '000000' === mail.code ? '111111' : '000000' });
     assert.equal(bad.error?.code, 'reauthentication_not_valid');
-    const ok = await sb.auth.updateUser({ password: 'changed-pass-3', nonce: mail.code });
+    const ok = await cli.auth.updateUser({ password: 'changed-pass-3', nonce: mail.code });
     assert.equal(ok.error, null);
     alice.password = 'changed-pass-3';
   } finally {
@@ -238,8 +239,8 @@ test('secure password change: reauthenticate() nonce', async () => {
 });
 
 test('PKCE recovery link: GET /verify redirects with ?code=, exchangeCodeForSession', async () => {
-  const sb = client('pkce');
-  assert.equal((await sb.auth.resetPasswordForEmail(alice.email, { redirectTo: `${SITE}/reset` })).error, null);
+  const cli = client('pkce');
+  assert.equal((await cli.auth.resetPasswordForEmail(alice.email, { redirectTo: `${SITE}/reset` })).error, null);
   const mail = await smtp.waitFor(alice.email, /Reset/);
   assert.match(mail.link, /token=pkce_/);
   const final = await followRedirects(mail.link, (u) => u.startsWith(SITE));
@@ -247,7 +248,7 @@ test('PKCE recovery link: GET /verify redirects with ?code=, exchangeCodeForSess
   assert.equal(url.pathname, '/reset');
   const code = url.searchParams.get('code');
   assert.ok(code);
-  const ex = await sb.auth.exchangeCodeForSession(code);
+  const ex = await cli.auth.exchangeCodeForSession(code);
   assert.equal(ex.error, null);
   assert.equal(ex.data.user.email, alice.email);
   // the code is single-use
@@ -255,15 +256,15 @@ test('PKCE recovery link: GET /verify redirects with ?code=, exchangeCodeForSess
 });
 
 test('signInWithOtp: e-mail code and magic link', async () => {
-  const sb = client();
-  assert.equal((await sb.auth.signInWithOtp({ email: alice.email })).error, null);
+  const cli = client();
+  assert.equal((await cli.auth.signInWithOtp({ email: alice.email })).error, null);
   const mail = await smtp.waitFor(alice.email, /sign-in link/);
-  const v = await sb.auth.verifyOtp({ email: alice.email, token: mail.code, type: 'email' });
+  const v = await cli.auth.verifyOtp({ email: alice.email, token: mail.code, type: 'email' });
   assert.equal(v.error, null);
   assert.equal(v.data.user.email, alice.email);
 
   // magic link (implicit flow): tokens in the URL fragment
-  assert.equal((await sb.auth.signInWithOtp({ email: alice.email, options: { emailRedirectTo: `${SITE}/in` } })).error, null);
+  assert.equal((await cli.auth.signInWithOtp({ email: alice.email, options: { emailRedirectTo: `${SITE}/in` } })).error, null);
   const m2 = await smtp.waitFor(alice.email, /sign-in link/);
   const final = new URL(await followRedirects(m2.link, (u) => u.startsWith(SITE)));
   const frag = new URLSearchParams(final.hash.slice(1));
@@ -273,17 +274,17 @@ test('signInWithOtp: e-mail code and magic link', async () => {
   assert.equal(frag.get('type'), 'magiclink');
 
   // new address with shouldCreateUser: false
-  const no = await sb.auth.signInWithOtp({ email: `new-${uniq()}@example.test`, options: { shouldCreateUser: false } });
+  const no = await cli.auth.signInWithOtp({ email: `new-${uniq()}@example.test`, options: { shouldCreateUser: false } });
   assert.equal(no.error?.code, 'otp_disabled');
   // a wrong code
-  const wrong = await sb.auth.verifyOtp({ email: alice.email, token: '000000', type: 'email' });
+  const wrong = await cli.auth.verifyOtp({ email: alice.email, token: '000000', type: 'email' });
   assert.equal(wrong.error?.code, 'otp_expired');
 });
 
 test('redirect allow-list: a foreign redirect_to falls back to the site URL', async () => {
-  const sb = client();
+  const cli = client();
   const email = `redir-${uniq()}@example.test`;
-  await sb.auth.signUp({ email, password: 'redirect-pass-1', options: { emailRedirectTo: 'https://evil.example/steal' } });
+  await cli.auth.signUp({ email, password: 'redirect-pass-1', options: { emailRedirectTo: 'https://evil.example/steal' } });
   const mail = await smtp.waitFor(email, /Confirm/);
   assert.doesNotMatch(decodeURIComponent(mail.link), /evil/);
   const final = await followRedirects(mail.link + '&redirect_to=' + encodeURIComponent('https://evil.example/x'),
@@ -293,39 +294,114 @@ test('redirect allow-list: a foreign redirect_to falls back to the site URL', as
 
 test('resend (with smtp_max_frequency)', async () => {
   const email = `resend-${uniq()}@example.test`;
-  const sb = client();
-  await sb.auth.signUp({ email, password: 'resend-pass-1' });
+  const cli = client();
+  await cli.auth.signUp({ email, password: 'resend-pass-1' });
   await smtp.waitFor(email, /Confirm/);
-  assert.equal((await sb.auth.resend({ type: 'signup', email })).error, null);
+  assert.equal((await cli.auth.resend({ type: 'signup', email })).error, null);
   const m = await smtp.waitFor(email, /Confirm/);
   sql(`SELECT auth.configure('smtp_max_frequency', '60')`);
   try {
-    const r = await sb.auth.resend({ type: 'signup', email });
+    const r = await cli.auth.resend({ type: 'signup', email });
     assert.equal(r.error?.status, 429);
     assert.equal(r.error?.code, 'over_email_send_rate_limit');
   } finally {
     sql(`SELECT auth.configure('smtp_max_frequency', '0')`);
   }
-  assert.equal((await sb.auth.verifyOtp({ email, token: m.code, type: 'signup' })).error, null);
+  assert.equal((await cli.auth.verifyOtp({ email, token: m.code, type: 'signup' })).error, null);
 });
 
 test('email change needs both confirmations (secure email change)', async () => {
-  const sb = client();
+  const cli = client();
   const user = { email: `change-${uniq()}@example.test`, password: 'change-pass-1' };
   await admin.auth.admin.createUser({ ...user, email_confirm: true });
-  await sb.auth.signInWithPassword(user);
+  await cli.auth.signInWithPassword(user);
   const newEmail = `changed-${uniq()}@example.test`;
-  const up = await sb.auth.updateUser({ email: newEmail });
+  const up = await cli.auth.updateUser({ email: newEmail });
   assert.equal(up.error, null);
   assert.equal(up.data.user.new_email, newEmail);
   const toNew = await smtp.waitFor(newEmail, /new e-mail/);
   const toOld = await smtp.waitFor(user.email, /new e-mail/);
-  const v1 = await sb.auth.verifyOtp({ email: newEmail, token: toNew.code, type: 'email_change' });
+  const v1 = await cli.auth.verifyOtp({ email: newEmail, token: toNew.code, type: 'email_change' });
   assert.equal(v1.error, null);
   assert.equal((await admin.auth.admin.getUserById(up.data.user.id)).data.user.email, user.email);
-  const v2 = await sb.auth.verifyOtp({ email: user.email, token: toOld.code, type: 'email_change' });
+  const v2 = await cli.auth.verifyOtp({ email: user.email, token: toOld.code, type: 'email_change' });
   assert.equal(v2.error, null);
   assert.equal(v2.data.user.email, newEmail);
+});
+
+test('signInWithIdToken: RS256 / ES256 ID tokens checked against the provider keys', async () => {
+  await sqlAsync(`SELECT auth.set_provider('fakeoidc', 'client-1', 'secret-1', kind => 'oidc',
+         issuer => '${oidc.issuer}', discover => true, id_token_audiences => ARRAY['ios-client'])`);
+  assert.equal(sql(`SELECT jwks_url FROM auth.providers WHERE name = 'fakeoidc'`), `${oidc.issuer}/jwks`);
+  const now = Math.floor(Date.now() / 1000);
+  const nonce = crypto.randomUUID();
+  const hashed = crypto.createHash('sha256').update(nonce).digest('hex');
+  const base = { iss: oidc.issuer, aud: 'client-1', sub: 'idt-user-1', email: 'IdToken.User@example.test',
+                 email_verified: true, name: 'Id Token', iat: now, exp: now + 300, nonce: hashed };
+  const cli = client();
+  const hits0 = oidc.jwksHits();
+  let r = await cli.auth.signInWithIdToken({ provider: 'fakeoidc', token: oidc.signIdToken(base), nonce });
+  assert.equal(r.error, null);
+  assert.equal(r.data.user.email, 'idtoken.user@example.test');
+  assert.ok(r.data.user.email_confirmed_at);
+  assert.equal(r.data.user.app_metadata.provider, 'fakeoidc');
+  assert.equal(r.data.user.identities[0].id, 'idt-user-1');
+  assert.equal((await cli.auth.getUser()).data.user.id, r.data.user.id);
+  const uid = r.data.user.id;
+  // ES256, the "custom:" prefix and an extra audience; the key set is cached
+  r = await client().auth.signInWithIdToken({ provider: 'custom:fakeoidc', nonce,
+    token: oidc.signIdToken({ ...base, aud: 'ios-client' }, { alg: 'ES256' }) });
+  assert.equal(r.error, null);
+  assert.equal(r.data.user.id, uid);
+  assert.equal(oidc.jwksHits() - hits0, 1);
+  // access_token with a matching at_hash is returned as provider_token
+  const access = 'prov-access-token';
+  const atHash = crypto.createHash('sha256').update(access).digest().subarray(0, 16).toString('base64url');
+  r = await client().auth.signInWithIdToken({ provider: 'fakeoidc', nonce, access_token: access,
+    token: oidc.signIdToken({ ...base, at_hash: atHash }) });
+  assert.equal(r.error, null);
+  assert.equal(r.data.session.provider_token, access);
+
+  const refused = async (what, cred, pattern) => {
+    const x = await client().auth.signInWithIdToken({ provider: 'fakeoidc', nonce, ...cred });
+    assert.ok(x.error, `${what}: accepted`);
+    assert.match(x.error.message, pattern, what);
+  };
+  const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+  await refused('signed by another key', { token: oidc.signIdToken(base, { key: other }) }, /invalid JWT signature/);
+  const [h, , sg] = oidc.signIdToken(base).split('.');
+  const forged = `${h}.${Buffer.from(JSON.stringify({ ...base, sub: 'someone-else' })).toString('base64url')}.${sg}`;
+  await refused('changed claims', { token: forged }, /invalid JWT signature/);
+  await refused('unknown key id', { token: oidc.signIdToken(base, { kid: 'nope' }) }, /no key/);
+  await refused('alg none', { token: `${Buffer.from('{"alg":"none"}').toString('base64url')}.${forged.split('.')[1]}.` },
+                /unsupported JWT algorithm/);
+  await refused('another issuer', { token: oidc.signIdToken({ ...base, iss: 'https://evil.test' }) }, /issuer/);
+  await refused('another audience', { token: oidc.signIdToken({ ...base, aud: 'client-2' }) }, /audience/);
+  await refused('expired', { token: oidc.signIdToken({ ...base, exp: now - 3600 }) }, /expired/);
+  await refused('no exp', { token: oidc.signIdToken({ ...base, exp: undefined }) }, /no exp/);
+  await refused('wrong nonce', { token: oidc.signIdToken(base), nonce: 'other-nonce' }, /nonces mismatch/);
+  await refused('the hashed nonce replayed as the nonce', { token: oidc.signIdToken(base), nonce: hashed },
+                /nonces mismatch/);
+  await refused('nonce in the token but not sent', { token: oidc.signIdToken(base), nonce: undefined },
+                /should either both exist or not/);
+  await refused('at_hash of another access token',
+                { token: oidc.signIdToken({ ...base, at_hash: atHash }), access_token: 'other' }, /at_hash/);
+  const unk = await client().auth.signInWithIdToken({ provider: 'nope', token: oidc.signIdToken(base) });
+  assert.equal(unk.error?.code, 'provider_disabled');
+  // a provider without jwks_url cannot take ID tokens
+  await sqlAsync(`UPDATE auth.providers SET jwks_url = NULL WHERE name = 'fakeoidc'`);
+  assert.equal((await client().auth.signInWithIdToken({ provider: 'fakeoidc', nonce, token: oidc.signIdToken(base) })).error?.code,
+               'provider_disabled');
+  // id_token_skip_nonce: tokens with a nonce are taken without one
+  await sqlAsync(`SELECT auth.set_provider('fakeoidc', 'client-1', 'secret-1', kind => 'oidc',
+         issuer => '${oidc.issuer}', discover => true, id_token_skip_nonce => true)`);
+  r = await client().auth.signInWithIdToken({ provider: 'fakeoidc', token: oidc.signIdToken(base) });
+  assert.equal(r.error, null);
+  assert.equal(r.data.user.id, uid);
+  // ID token sessions are pg_auth sessions; an RS256 token is never one
+  assert.equal(sql(`SELECT auth._jwt_claims('${oidc.signIdToken({ ...base, role: 'authenticated' })}') IS NULL`), 't');
+  await sqlAsync(`SELECT auth.set_provider('fakeoidc', 'client-1', 'secret-1', kind => 'oidc',
+         issuer => '${oidc.issuer}', discover => true)`);
 });
 
 test('OAuth / OIDC: authorize -> provider -> callback -> exchangeCodeForSession', async () => {
@@ -334,8 +410,8 @@ test('OAuth / OIDC: authorize -> provider -> callback -> exchangeCodeForSession'
   const s = await (await fetch(`${BASE}/auth/v1/settings`, { headers: { apikey: ANON } })).json();
   assert.equal(s.external.fakeoidc, true);
 
-  const sb = client('pkce');
-  const { data, error } = await sb.auth.signInWithOAuth({
+  const cli = client('pkce');
+  const { data, error } = await cli.auth.signInWithOAuth({
     provider: 'fakeoidc', options: { skipBrowserRedirect: true, redirectTo: `${SITE}/auth/cb`, scopes: 'groups' },
   });
   assert.equal(error, null);
@@ -346,7 +422,7 @@ test('OAuth / OIDC: authorize -> provider -> callback -> exchangeCodeForSession'
   assert.match(oidc.server.lastAuthorize.scope, /groups/);
   assert.ok(oidc.server.lastAuthorize.state.length >= 32);
   assert.equal(final.pathname, '/auth/cb');
-  const ex = await sb.auth.exchangeCodeForSession(final.searchParams.get('code'));
+  const ex = await cli.auth.exchangeCodeForSession(final.searchParams.get('code'));
   assert.equal(ex.error, null);
   assert.equal(ex.data.user.email, oidcUser.email);
   assert.ok(ex.data.user.email_confirmed_at);
@@ -390,32 +466,32 @@ test('OAuth / OIDC: authorize -> provider -> callback -> exchangeCodeForSession'
 });
 
 test('MFA: enroll TOTP, challenge, verify (aal2), unenroll', async () => {
-  const sb = client();
-  await sb.auth.signInWithPassword(alice);
-  const en = await sb.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'phone app' });
+  const cli = client();
+  await cli.auth.signInWithPassword(alice);
+  const en = await cli.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'phone app' });
   assert.equal(en.error, null);
   assert.equal(en.data.type, 'totp');
   assert.match(en.data.totp.uri, /^otpauth:\/\/totp\//);
   const secret = en.data.totp.secret;
-  const dup = await sb.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'phone app' });
+  const dup = await cli.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'phone app' });
   assert.equal(dup.error?.code, 'mfa_factor_name_conflict');
 
-  const ch = await sb.auth.mfa.challenge({ factorId: en.data.id });
+  const ch = await cli.auth.mfa.challenge({ factorId: en.data.id });
   assert.equal(ch.error, null);
-  const wrong = await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: '000000' === totp(secret) ? '111111' : '000000' });
+  const wrong = await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: '000000' === totp(secret) ? '111111' : '000000' });
   assert.equal(wrong.error?.code, 'mfa_verification_failed');
-  const ok = await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: totp(secret) });
+  const ok = await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: totp(secret) });
   assert.equal(ok.error, null);
-  const aal = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
+  const aal = await cli.auth.mfa.getAuthenticatorAssuranceLevel();
   assert.equal(aal.data.currentLevel, 'aal2');
   assert.equal(aal.data.nextLevel, 'aal2');
   assert.ok(aal.data.currentAuthenticationMethods.some((m) => m.method === 'totp'));
   // the same code cannot be used twice
-  const ch2 = await sb.auth.mfa.challenge({ factorId: en.data.id });
-  const replay = await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch2.data.id, code: totp(secret) });
+  const ch2 = await cli.auth.mfa.challenge({ factorId: en.data.id });
+  const replay = await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch2.data.id, code: totp(secret) });
   assert.equal(replay.error?.code, 'mfa_verification_failed');
 
-  const list = await sb.auth.mfa.listFactors();
+  const list = await cli.auth.mfa.listFactors();
   assert.equal(list.data.totp.length, 1);
   assert.equal(list.data.totp[0].status, 'verified');
 
@@ -425,13 +501,13 @@ test('MFA: enroll TOTP, challenge, verify (aal2), unenroll', async () => {
   assert.equal((await other.auth.mfa.getAuthenticatorAssuranceLevel()).data.nextLevel, 'aal2');
   const denied = await other.auth.mfa.unenroll({ factorId: en.data.id });
   assert.equal(denied.error?.code, 'insufficient_aal');
-  assert.equal((await sb.auth.mfa.unenroll({ factorId: en.data.id })).error, null);
-  assert.equal((await sb.auth.mfa.listFactors()).data.totp.length, 0);
+  assert.equal((await cli.auth.mfa.unenroll({ factorId: en.data.id })).error, null);
+  assert.equal((await cli.auth.mfa.listFactors()).data.totp.length, 0);
 });
 
 test('anonymous sign-in', async () => {
-  const sb = client();
-  const { data, error } = await sb.auth.signInAnonymously({ options: { data: { guest: true } } });
+  const cli = client();
+  const { data, error } = await cli.auth.signInAnonymously({ options: { data: { guest: true } } });
   assert.equal(error, null);
   assert.equal(data.user.is_anonymous, true);
   const claims = JSON.parse(Buffer.from(data.session.access_token.split('.')[1], 'base64url'));
@@ -489,8 +565,8 @@ test('admin API', async () => {
   assert.equal(new URLSearchParams(joined.hash.slice(1)).get('type'), 'invite');
 
   // signOut a user's sessions as admin
-  const sb = client();
-  const s = await sb.auth.signInWithPassword({ email, password: 'admin-pass-1' });
+  const cli = client();
+  const s = await cli.auth.signInWithPassword({ email, password: 'admin-pass-1' });
   assert.equal((await admin.auth.admin.signOut(s.data.session.access_token, 'global')).error, null);
   const gone = await fetch(`${BASE}/auth/v1/user`, { headers: { apikey: ANON, authorization: `Bearer ${s.data.session.access_token}` } });
   assert.equal(gone.status, 403);

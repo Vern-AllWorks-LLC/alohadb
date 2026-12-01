@@ -1,4 +1,4 @@
 comment = 'Auto-generated REST API served by a background worker HTTP server'
-default_version = '1.2'
+default_version = '1.3'
 module_pathname = '$libdir/pg_restapi'
 relocatable = true

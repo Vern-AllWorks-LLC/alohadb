@@ -6,7 +6,7 @@
 //    attestation objects, authenticator data and clientDataJSON, X.509
 //    attestation certificates), with fault injection for negative tests;
 //  - a navigator.credentials / PublicKeyCredential stub so that
-//    supabase-js's own mfa.webauthn API runs under node.
+//    the js client's own mfa.webauthn API runs under node.
 import http from 'node:http';
 import crypto from 'node:crypto';
 
@@ -275,7 +275,7 @@ export class SoftAuthenticator {
 }
 
 // Install window.PublicKeyCredential and navigator.credentials, backed by
-// whatever authenticator holder.current is.  auth-js only runs WebAuthn
+// whatever authenticator holder.current is.  The js client only runs WebAuthn
 // ceremonies where it sees a browser (window and document); see asBrowser().
 export function installWebAuthnStub(holder, { origin = 'http://localhost:3000' } = {}) {
   class PublicKeyCredential {}
@@ -289,8 +289,8 @@ export function installWebAuthnStub(holder, { origin = 'http://localhost:3000' }
   Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'node', credentials }, configurable: true, writable: true });
 }
 
-// Run fn with a global `document`, so that auth-js's browserSupportsWebAuthn()
-// is true for its duration.  `document` is not left defined: GoTrueClient
+// Run fn with a global `document`, so that the js client's browserSupportsWebAuthn()
+// is true for its duration.  `document` is not left defined: auth client
 // instances created in "browser mode" would start browser-only machinery
 // (BroadcastChannel, visibility listeners) that keeps node running.
 export async function asBrowser(fn) {

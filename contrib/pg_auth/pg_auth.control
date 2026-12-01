@@ -1,6 +1,6 @@
 # pg_auth extension
-comment = 'Supabase-compatible authentication (users, sessions, JWTs, MFA, OAuth) for /auth/v1 in pg_restapi'
-default_version = '1.0'
+comment = 'Authentication (users, sessions, JWTs, MFA, OAuth, SAML) for /auth/v1 in pg_restapi'
+default_version = '1.1'
 module_pathname = '$libdir/pg_auth'
 relocatable = false
 schema = auth

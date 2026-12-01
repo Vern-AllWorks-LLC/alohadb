@@ -1,7 +1,7 @@
 {
   "name": "pg-restapi-realtime-test",
   "private": true,
-  "description": "End-to-end test of the pg_restapi Realtime endpoint with @supabase/supabase-js (see test_realtime.sh)",
+  "description": "End-to-end test of the pg_restapi Realtime endpoint with a JavaScript client library (see test_realtime.sh)",
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",
     "ws": "^8.18.0"

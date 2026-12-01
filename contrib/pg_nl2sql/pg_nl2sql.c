@@ -4,7 +4,8 @@
  *	  Main entry point for the pg_nl2sql extension.
  *
  *	  Provides SQL functions that translate natural language queries to SQL
- *	  via an external LLM API (Claude, OpenAI, or generic POST endpoint).
+ *	  via an external LLM API (Anthropic Messages API format,
+ *	  OpenAI-compatible chat completions, or a generic POST endpoint).
  *
  *	  UDFs:
  *	    - pg_llm_complete(prompt, ...) RETURNS text (llm_client.c)

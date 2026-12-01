@@ -21,21 +21,21 @@
 #include "common/extension_conflicts.h"
 
 static const ExtensionConflict conflicts[] = {
-	/* pgvector */
+	/* an external "vector" extension */
 	{"vector", "vector", NULL,
 	"the core server already defines the vector type and the hnsw and ivfflat index access methods"},
-	/* pgsql-http */
+	/* an external "http" extension */
 	{"http", "http", "pg_http",
 	"both define http_get(), http_post(), http_put() and http_delete() in the public schema"},
-	/* Hydra columnar */
+	/* an external "columnar" extension */
 	{"columnar", "columnar", "pg_columnar",
 	"both define the \"columnar\" table access method"},
-	/* Citus columnar */
+	/* an external "citus_columnar" extension */
 	{"citus_columnar", "citus_columnar", "pg_columnar",
 	"both define the \"columnar\" table access method"},
-	/* Citus 11.1 and later create citus_columnar along with citus */
+	/* recent versions of "citus" create citus_columnar along with it */
 	{"citus", "citus", "pg_columnar",
-	"Citus installs citus_columnar, which defines the \"columnar\" table access method"},
+	"it installs citus_columnar, which defines the \"columnar\" table access method"},
 };
 
 const ExtensionConflict *

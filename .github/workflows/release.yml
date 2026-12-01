@@ -291,7 +291,7 @@ jobs:
             | tee "$T/out.txt"
           grep -qi "${PKGNAME}.\{1,2\}python" "$T/out.txt" || { echo "PL/Python is not using the bundled runtime"; exit 1; }
           bash .github/scripts/otlp_smoke.sh "$B" "$T/data" "$T" 54329 || { cat "$T/server.log"; exit 1; }
-          bash .github/scripts/supabase_smoke.sh "$B" "$T/data" "$T" 54329 || { cat "$T/server.log"; exit 1; }
+          bash .github/scripts/backend_smoke.sh "$B" "$T/data" "$T" 54329 || { cat "$T/server.log"; exit 1; }
           "$B/pg_ctl" -D "$T/data" -m fast -w stop
           # pg_install: packages, removal, conflicts.  On Linux also libraries
           # built for stock PostgreSQL 18 (from apt.postgresql.org).
@@ -417,7 +417,7 @@ jobs:
           # MSYS2 tools go last on PATH so package DLLs still resolve first.
           PATH="$PATH:/usr/bin" CURL=/usr/bin/curl /usr/bin/bash .github/scripts/otlp_smoke.sh "$B" "$T/data" localhost 54329 \
             || { /usr/bin/cat "$T/server.log"; exit 1; }
-          PATH="$PATH:/usr/bin" CURL=/usr/bin/curl /usr/bin/bash .github/scripts/supabase_smoke.sh "$B" "$T/data" localhost 54329 \
+          PATH="$PATH:/usr/bin" CURL=/usr/bin/curl /usr/bin/bash .github/scripts/backend_smoke.sh "$B" "$T/data" localhost 54329 \
             || { /usr/bin/cat "$T/server.log"; exit 1; }
           "$B/pg_ctl.exe" -D "$T/data" -m fast -w stop
           # pg_install (without building a C extension: PGXS is not tested on Windows)

@@ -901,8 +901,7 @@ vector_scale(PG_FUNCTION_ARGS)
 }
 
 /*
- * Index support functions used by the hnsw and ivfflat access methods
- * (same semantics as pgvector's functions of the same SQL names).
+ * Index support functions used by the hnsw and ivfflat access methods.
  */
 
 /* vector_l2_squared_distance(vector, vector): squared Euclidean distance */
@@ -957,8 +956,8 @@ vector_spherical_distance_op(PG_FUNCTION_ARGS)
  * array_to_vector(integer[] | real[] | double precision[] | numeric[],
  *                 typmod int4, explicit bool)
  *
- * Cast function behind the assignment casts from numeric arrays to vector
- * (same behaviour as pgvector's casts): the array must be one-dimensional
+ * Cast function behind the assignment casts from numeric arrays to vector:
+ * the array must be one-dimensional
  * and contain no NULLs, the element count must match a vector(n) typmod,
  * and every element must be finite after conversion to float4.
  */

@@ -4,7 +4,7 @@
 \echo Use "CREATE EXTENSION pg_auth CASCADE" to load this file. \quit
 
 -- ================================================================
--- pg_auth: Supabase-compatible authentication.
+-- pg_auth: authentication API (/auth/v1).
 --
 -- Users, identities, sessions with rotating refresh tokens, one-time
 -- tokens (confirmation, recovery, magic link, email change, OTP: only
@@ -94,7 +94,7 @@ CREATE TABLE auth.users (
 CREATE UNIQUE INDEX users_email_key ON auth.users (email) WHERE email IS NOT NULL AND deleted_at IS NULL;
 CREATE UNIQUE INDEX users_phone_key ON auth.users (phone) WHERE phone IS NOT NULL AND deleted_at IS NULL;
 CREATE INDEX users_created_at_idx ON auth.users (created_at, id);
-COMMENT ON TABLE auth.users IS 'Supabase-compatible users; one row per account';
+COMMENT ON TABLE auth.users IS 'User accounts; one row per account';
 
 CREATE TABLE auth.identities (
   id              uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
@@ -333,7 +333,7 @@ SELECT pg_catalog.pg_extension_config_dump('auth.email_outbox_id_seq', '');
 CREATE TYPE auth.http_response AS (status int, headers jsonb, body jsonb);
 
 -- ----------------------------------------------------------------
--- RLS helpers (what policies use; Supabase-compatible names)
+-- RLS helpers (what policies use)
 -- ----------------------------------------------------------------
 
 CREATE FUNCTION auth.jwt() RETURNS jsonb
@@ -1811,7 +1811,7 @@ LANGUAGE sql STABLE AS $$
   SELECT auth._ok(pg_catalog.jsonb_build_object(
     'version', (SELECT extversion FROM pg_catalog.pg_extension WHERE extname = 'pg_auth'),
     'name', 'pg_auth',
-    'description', 'pg_auth is a Supabase-compatible authentication API for AlohaDB'))
+    'description', 'pg_auth is an authentication API for AlohaDB'))
 $$;
 
 CREATE FUNCTION auth._h_settings() RETURNS auth.http_response
@@ -3941,7 +3941,7 @@ BEGIN
   RETURN auth._finish(resp);
 END $$;
 COMMENT ON FUNCTION auth.http_request(text, text, jsonb, jsonb, text, text) IS
-'The Supabase-compatible /auth/v1 API; pg_restapi calls it as auth_admin for each request';
+'The /auth/v1 API; pg_restapi calls it as auth_admin for each request';
 
 -- ----------------------------------------------------------------
 -- Administration from SQL
@@ -4049,7 +4049,7 @@ END $$;
 COMMENT ON FUNCTION auth.admin_create_user(jsonb) IS 'Create a user (attributes as for POST /admin/users)';
 
 -- ================================================================
--- SAML 2.0 single sign-on (GoTrue-compatible)
+-- SAML 2.0 single sign-on
 --
 --   POST /sso                         start: {provider_id | domain, redirect_to,
 --                                     code_challenge, ...} -> {url} of the IdP

@@ -1,8 +1,8 @@
-// End-to-end test of pg_restapi's /rest/v1 with the official supabase-js
-// client (postgrest-js), unmodified.  Run by test_postgrest_http.sh after
-// postgrest/setup.sql; needs @supabase/supabase-js in NODE_PATH.
+// End-to-end test of pg_restapi's /rest/v1 with an unmodified JavaScript
+// client library.  Run by test_rest_http.sh after rest_test/setup.sql;
+// needs @supabase/supabase-js in NODE_PATH.
 //
-//   node supabase_js_test.mjs <base-url> <anon-jwt> <alice-jwt> <bob-jwt> <service-jwt>
+//   node js_client_test.mjs <base-url> <anon-jwt> <alice-jwt> <bob-jwt> <service-jwt>
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 
@@ -454,5 +454,5 @@ await test('rpc custom error (RAISE SQLSTATE PGRST)', async () => {
   assert.equal(r.error.hint, 'Upgrade your plan');
 });
 
-console.log(`supabase-js: ${passed} passed, ${failed} failed`);
+console.log(`js client: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

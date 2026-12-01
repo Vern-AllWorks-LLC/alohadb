@@ -1,8 +1,8 @@
 # contrib/pg_storage/Makefile
 
 EXTENSION = pg_storage
-DATA = pg_storage--1.0.sql
-PGFILEDESC = "pg_storage - Supabase-compatible storage schema for pg_restapi"
+DATA = pg_storage--1.0.sql pg_storage--1.0--1.1.sql
+PGFILEDESC = "pg_storage - storage schema for pg_restapi (/storage/v1)"
 
 REGRESS = pg_storage
 

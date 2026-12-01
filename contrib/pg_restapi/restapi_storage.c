@@ -1,20 +1,20 @@
 /*-------------------------------------------------------------------------
  *
  * restapi_storage.c
- *	  Supabase-Storage-compatible file storage API at /storage/v1.
+ *	  File storage API at /storage/v1.
  *
- *	  Implemented from Supabase Storage's public API documentation and the
- *	  observed behaviour of the storage-js client (requests it sends,
- *	  responses it parses); no code from supabase/storage or storage-js.
+ *	  Clean-room implementation written from public API documentation and
+ *	  the observed behaviour of the JavaScript storage client (requests it
+ *	  sends, responses it parses).
  *
  *	  Metadata lives in the "storage" schema of the pg_storage extension
- *	  (storage.buckets, storage.objects, same names as Supabase so access
- *	  policies port over).  Every request runs in one transaction as the
- *	  authenticated role (restapi_authenticate: apikey / JWT / API key /
+ *	  (storage.buckets, storage.objects, the names client tools expect, so
+ *	  access policies port over).  Every request runs in one transaction as
+ *	  the authenticated role (restapi_authenticate: apikey / JWT / API key /
  *	  default role), so the row-level security policies the user wrote on
  *	  storage.objects and storage.buckets decide what it may do.  A few
- *	  lookups that Supabase also does with elevated rights run as the
- *	  worker's own (superuser) role, with search_path = pg_catalog: bucket
+ *	  lookups that need elevated rights run as the worker's own
+ *	  (superuser) role, with search_path = pg_catalog: bucket
  *	  settings for uploads, public-bucket downloads, signed-URL downloads
  *	  and uploads, and the byte store itself.
  *
@@ -1663,7 +1663,7 @@ check_token(StorageReq *sr, const char *token, const char *typ,
 }
 
 /* ----------------------------------------------------------------
- * Bucket settings (looked up as the worker's role, like Supabase)
+ * Bucket settings (looked up as the worker's role)
  * ---------------------------------------------------------------- */
 
 typedef struct BucketCfg
@@ -3029,7 +3029,7 @@ object_sign(StorageReq *sr, const char *bucket, const char *name)
 		RestApiImageTransform t;
 		const char *err;
 
-		/* the transformation becomes part of the token, like Supabase */
+		/* the transformation becomes part of the token */
 		if (tv->type != jbvBinary)
 			return ERR_BAD(sr, "transform must be an object");
 		err = restapi_image_parse_jsonb(&t, JsonbValueToJsonb(tv));
