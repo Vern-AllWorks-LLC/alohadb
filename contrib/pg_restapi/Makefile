@@ -17,7 +17,7 @@ OBJS = \
 	restapi_storage.o \
 	restapi_s3.o \
 	restapi_multipart.o \
-	restapi_rest.o \
+	restapi_postgrest.o \
 	restapi_pgrst_parse.o \
 	restapi_auth.o \
 	restapi_tls.o

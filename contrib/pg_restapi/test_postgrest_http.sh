@@ -1,9 +1,9 @@
 #!/bin/bash
 # End-to-end test of the table REST API at /rest/v1: raw HTTP edge cases with
 # curl, then unmodified JavaScript and Python client libraries
-# (rest_test/js_client_test.mjs, rest_test/py_client_test.py).
+# (postgrest/js_client_test.mjs, postgrest/py_client_test.py).
 #
-#   test_rest_http.sh <http-port>
+#   test_postgrest_http.sh <http-port>
 #
 # Needs a running server with pg_restapi (1.2+) preloaded and:
 #   pg_restapi.port = <http-port>
@@ -38,7 +38,7 @@ q() { psql -X -At -q -d "$DB" -c "$1"; }
 req() { curl -s -g -o "$tmp/out" -D "$tmp/hdr" -w '%{http_code}' --max-time 30 "$@"; }
 js() { python3 -c "import json,sys; d=json.load(open('$tmp/out')); print($1)"; }
 hdr() { grep -i "^$1:" "$tmp/hdr" | head -1 | sed 's/^[^:]*: *//; s/\r$//'; }
-setup() { psql -X -q -d "$DB" -f "$DIR/rest_test/setup.sql" >/dev/null || { echo "setup failed"; exit 1; }; }
+setup() { psql -X -q -d "$DB" -f "$DIR/postgrest/setup.sql" >/dev/null || { echo "setup failed"; exit 1; }; }
 jwt() { q "SELECT pg_restapi_jwt_sign('$1'::jsonb)"; }
 
 setup
@@ -268,13 +268,13 @@ echo "curl: $pass passed$([ $fail = 0 ] || echo ', some FAILED')"
 # ---------------------------------------------------------------- clients
 if [ -n "${NODE_PATH:-}" ] && [ -d "$NODE_PATH/@supabase/supabase-js" ]; then
   setup
-  node "$DIR/rest_test/js_client_test.mjs" "$ORIGIN" "$ANON" "$ALICE" "$BOB" "$SERVICE" || fail=1
+  node "$DIR/postgrest/js_client_test.mjs" "$ORIGIN" "$ANON" "$ALICE" "$BOB" "$SERVICE" || fail=1
 else
   echo "skip - js client (set NODE_PATH to a node_modules with @supabase/supabase-js)"
 fi
 if [ -n "${PYTHON:-}" ] && "$PYTHON" -c 'import supabase' 2>/dev/null; then
   setup
-  "$PYTHON" "$DIR/rest_test/py_client_test.py" "$ORIGIN" "$ANON" "$ALICE" "$SERVICE" || fail=1
+  "$PYTHON" "$DIR/postgrest/py_client_test.py" "$ORIGIN" "$ANON" "$ALICE" "$SERVICE" || fail=1
 else
   echo "skip - py client (set PYTHON to a python with the supabase package)"
 fi

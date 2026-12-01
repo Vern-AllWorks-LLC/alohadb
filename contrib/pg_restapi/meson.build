@@ -9,7 +9,7 @@ pg_restapi_sources = files(
   'restapi_otlp.c',
   'restapi_otlp_pb.c',
   'restapi_rpc.c',
-  'restapi_rest.c',
+  'restapi_postgrest.c',
   'restapi_pgrst_parse.c',
   'restapi_jwt.c',
   'restapi_jwks.c',

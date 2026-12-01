@@ -352,7 +352,7 @@ extern bool restapi_h2_write(RestApiConn *conn);
 extern void restapi_h2_free(RestApiConn *conn);
 
 /* ----------------------------------------------------------------
- * table REST API at /rest/v1 (restapi_rest.c)
+ * table REST API at /rest/v1 (restapi_postgrest.c)
  * ---------------------------------------------------------------- */
 
 #define RESTAPI_REST_PATH	"/rest/v1"
