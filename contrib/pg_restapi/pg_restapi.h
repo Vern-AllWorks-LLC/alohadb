@@ -9,8 +9,6 @@
  *	  plus an optional OTLP trace receiver: OTLP/HTTP at /v1/traces and,
  *	  on pg_restapi.otlp_grpc_port, OTLP/gRPC over cleartext HTTP/2.
  *
- *	  Patent note: PostgREST (MIT, 2014) is extensive prior art.
- *
  * Copyright (c) 2025, AlohaDB
  *
  * contrib/pg_restapi/pg_restapi.h
@@ -23,6 +21,8 @@
 
 #include "postgres.h"
 #include "fmgr.h"
+#include "utils/jsonb.h"
+#include "utils/timestamp.h"
 
 /* ----------------------------------------------------------------
  * Constants
@@ -79,7 +79,7 @@ typedef struct RestApiRequest
 	char		content_type[128];	/* Content-Type header */
 	char		content_encoding[64];	/* Content-Encoding header */
 	char		authorization[8192];	/* Authorization header (JWTs can be long) */
-	char		apikey[8192];		/* apikey header (Supabase-style anon/service key) */
+	char		apikey[8192];		/* apikey header (anon/service key) */
 	char	   *target;				/* full request target incl. query (palloc'd);
 									 * path[] may be truncated for /storage/v1/ */
 	char	   *query;				/* query string after '?' (palloc'd), or NULL */
@@ -131,6 +131,11 @@ typedef struct RestApiConn
 	struct RestApiH2 *h2;			/* HTTP/2 (gRPC) state, NULL for HTTP/1.1 */
 	struct RestApiWs *ws;			/* WebSocket (Realtime) state, or NULL */
 	struct RestApiTls *tls;			/* TLS state (restapi_tls.c), or NULL */
+	int				request_len;	/* bytes of the current request, once
+									 * complete (more may follow: pipelining) */
+	bool			keep_alive;		/* keep the connection after the response */
+	int				requests;		/* responses sent on this connection */
+	TimestampTz		idle_since;		/* when it started waiting for a request */
 } RestApiConn;
 
 /* ----------------------------------------------------------------
@@ -154,6 +159,8 @@ extern char *restapi_jwt_aud;
 extern char *restapi_jwt_roles;
 extern int	restapi_jwt_leeway;
 extern int	restapi_otlp_grpc_port;
+extern int	restapi_keepalive_timeout;	/* s, 0 = Connection: close */
+extern int	restapi_keepalive_requests;
 
 /* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
 extern bool restapi_bearer_ok(const char *authorization, const char *token);
@@ -184,7 +191,7 @@ extern Datum pg_restapi_endpoints(PG_FUNCTION_ARGS);
 
 extern bool http_parse_request(const char *raw, int raw_len,
 							   RestApiRequest *req);
-extern char *http_format_response(RestApiResponse *resp, int *out_len);
+extern char *http_format_response(RestApiResponse *resp, int keepalive_secs, int *out_len);
 extern char *http_header_value(RestApiRequest *req, const char *name);
 extern char *restapi_req_header(RestApiRequest *req, const char *name);
 
@@ -248,16 +255,69 @@ extern RestApiResponse *restapi_error_from_edata(ErrorData *edata);
 extern RestApiResponse *restapi_handle_functions(RestApiRequest *req, MemoryContext resp_cxt);
 
 /* JSON Web Tokens (restapi_jwt.c) */
+#define RESTAPI_JWT_HS256	1
+#define RESTAPI_JWT_RS256	2
+#define RESTAPI_JWT_ES256	3
+
+/* a decoded compact JWS (restapi_jwt_split) */
+typedef struct RestApiJwtParts
+{
+	int			alg;			/* RESTAPI_JWT_* */
+	char	   *kid;			/* header "kid", or NULL */
+	Jsonb	   *payload;		/* claims (an object) */
+	uint8	   *sig;
+	int			siglen;
+	int			signed_len;		/* bytes of the token that are signed */
+} RestApiJwtParts;
+
 extern bool restapi_jwt_verify(const char *token, char **role, char **claims, const char **err);
+extern bool restapi_jwt_configured(void);
+extern bool restapi_jwt_split(const char *token, RestApiJwtParts *t, const char **err);
+extern bool restapi_jwt_check_times(Jsonb *payload, const char **err);
+extern uint8 *restapi_b64url_decode(const char *in, int inlen, int *outlen);
 extern char *restapi_jwt_sign(const char *payload_json, const char *secret);
+
+/* RS256 / ES256 keys from JSON Web Key Sets (restapi_jwks.c) */
+typedef struct RestApiJwk
+{
+	char	   *kid;			/* or NULL */
+	int			alg;			/* the one algorithm the key is used for */
+	void	   *pkey;			/* EVP_PKEY */
+} RestApiJwk;
+
+typedef struct RestApiJwkSet
+{
+	MemoryContext cxt;			/* where keys[] and the kids live */
+	int			nkeys;
+	RestApiJwk *keys;
+	int			nskipped;		/* supported keys that could not be used */
+	const char *skip_reason;	/* why the first of them was skipped */
+} RestApiJwkSet;
+
+extern char *restapi_jwt_jwks;
+extern char *restapi_jwt_issuers;
+extern int	restapi_jwt_jwks_refresh;
+
+extern void restapi_jwks_define_gucs(void);
+extern int	restapi_jwt_alg_from_name(const char *name, int len);
+extern bool restapi_jwks_parse(const char *json, RestApiJwkSet *set, const char **err);
+extern void restapi_jwks_free(RestApiJwkSet *set);
+extern bool restapi_jwks_verify(const RestApiJwkSet *set, int alg, const char *kid,
+								const uint8 *msg, size_t msglen,
+								const uint8 *sig, size_t siglen, int *candidates);
+extern bool restapi_jwks_configured(void);
+extern bool restapi_jwks_verify_configured(int alg, const char *kid,
+										   const uint8 *msg, size_t msglen,
+										   const uint8 *sig, size_t siglen, const char **err);
+extern bool restapi_jwt_issuer_ok(const char *iss, int len);
 extern RestApiResponse *restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt);
 
-/* Supabase-compatible /auth/v1, served by pg_auth (restapi_auth.c) */
+/* authentication API at /auth/v1, served by pg_auth (restapi_auth.c) */
 extern RestApiResponse *restapi_handle_auth(RestApiRequest *req, RestApiConn *conn,
 											MemoryContext resp_cxt);
 
 /* ----------------------------------------------------------------
- * Supabase-compatible Storage API at /storage/v1 (restapi_storage.c)
+ * Storage API at /storage/v1 (restapi_storage.c)
  * ---------------------------------------------------------------- */
 
 #define RESTAPI_STORAGE_PREFIX	"/storage/v1/"
@@ -292,7 +352,7 @@ extern bool restapi_h2_write(RestApiConn *conn);
 extern void restapi_h2_free(RestApiConn *conn);
 
 /* ----------------------------------------------------------------
- * PostgREST-compatible API at /rest/v1 (restapi_postgrest.c)
+ * table REST API at /rest/v1 (restapi_rest.c)
  * ---------------------------------------------------------------- */
 
 #define RESTAPI_REST_PATH	"/rest/v1"
@@ -301,7 +361,7 @@ extern char *restapi_rest_schemas;
 extern int	restapi_rest_max_rows;
 extern bool restapi_rest_aggregates;
 
-extern RestApiResponse *restapi_handle_postgrest(RestApiRequest *req, MemoryContext resp_cxt);
+extern RestApiResponse *restapi_handle_rest(RestApiRequest *req, MemoryContext resp_cxt);
 
 /* ----------------------------------------------------------------
  * Realtime: WebSocket endpoint /realtime/v1/websocket (restapi_ws.c,

@@ -16,10 +16,17 @@
  *	  handshake is driven by this loop and all socket I/O goes through
  *	  restapi_conn_recv()/restapi_conn_send().
  *
- *	  Connection: close is used for simplicity (no keep-alive).  Request
- *	  bodies are framed by Content-Length or Transfer-Encoding: chunked
- *	  and limited by pg_restapi.max_body_size; "Expect: 100-continue" is
- *	  answered so clients that wait for it do not stall.
+ *	  Connections are persistent (HTTP/1.1 keep-alive): after a response
+ *	  the connection waits for the next request, up to
+ *	  pg_restapi.keepalive_timeout idle and pg_restapi.keepalive_requests
+ *	  requests, unless the client asked for "Connection: close" (or spoke
+ *	  HTTP/1.0 without "Connection: keep-alive") or the request could not
+ *	  be read completely.  Pipelined requests are answered in order.  When
+ *	  all connection slots are taken, the longest-idle connection is closed
+ *	  to make room for a new one.  Request bodies are framed by
+ *	  Content-Length or Transfer-Encoding: chunked and limited by
+ *	  pg_restapi.max_body_size; "Expect: 100-continue" is answered so
+ *	  clients that wait for it do not stall.
  *
  * Copyright (c) 2025, AlohaDB
  *
@@ -62,6 +69,7 @@
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 #include "utils/varlena.h"
 
 #include "pg_restapi.h"
@@ -76,6 +84,8 @@ static bool restapi_conn_read(RestApiConn *conn);
 static bool restapi_conn_write(RestApiConn *conn);
 static bool restapi_request_complete(RestApiConn *conn);
 static void restapi_process_conn(RestApiConn *conn);
+static void restapi_conn_next_request(RestApiConn *conn);
+static bool restapi_conn_idle(RestApiConn *conn);
 static const char *http_status_reason(int status);
 static int	find_header_end(const char *buf, int len);
 static int	chunked_scan(const char *p, int len, char *out, int *out_len);
@@ -333,7 +343,75 @@ typedef struct HttpFraming
 	int			content_length;
 	bool		chunked;
 	bool		expect_continue;
+	bool		keep_alive;		/* the client lets the connection persist */
 } HttpFraming;
+
+/* Does a Connection header value (a comma-separated list) contain token? */
+static bool
+connection_has(const char *val, int vlen, const char *token)
+{
+	int			tlen = strlen(token);
+	int			i = 0;
+
+	while (i < vlen)
+	{
+		int			start,
+					end;
+
+		while (i < vlen && (val[i] == ' ' || val[i] == '\t' || val[i] == ','))
+			i++;
+		start = i;
+		while (i < vlen && val[i] != ',')
+			i++;
+		end = i;
+		while (end > start && (val[end - 1] == ' ' || val[end - 1] == '\t'))
+			end--;
+		if (end - start == tlen && pg_strncasecmp(val + start, token, tlen) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Is the header block (raw .. raw+hlen, ending in the blank line) well
+ * formed?  Every line ends in CRLF (no bare CR or LF, no NUL), and every
+ * header line is "name: value" with a name of token characters (no
+ * whitespace before the colon, no obsolete line folding).  Such requests
+ * are refused (RFC 9112 5.1, 5.2) rather than read leniently, so that a
+ * proxy in front cannot frame a request differently than this server does.
+ */
+static bool
+headers_well_formed(const char *raw, int hlen)
+{
+	const char *line;
+	const char *end = raw + hlen - 2;	/* the blank line's CRLF */
+
+	for (int i = 0; i < hlen; i++)
+	{
+		if (raw[i] == '\0' ||
+			(raw[i] == '\r' && (i + 1 >= hlen || raw[i + 1] != '\n')) ||
+			(raw[i] == '\n' && (i == 0 || raw[i - 1] != '\r')))
+			return false;
+	}
+	line = memchr(raw, '\r', hlen);
+	if (line == NULL)
+		return false;
+	line += 2;
+	while (line < end)
+	{
+		const char *nl = memchr(line, '\r', end + 1 - line);
+		const char *p = line;
+
+		if (nl == NULL)
+			return false;
+		while (p < nl && (isalnum((unsigned char) *p) || strchr("!#$%&'*+-.^_`|~", *p) != NULL))
+			p++;
+		if (p == line || p >= nl || *p != ':')
+			return false;
+		line = nl + 2;
+	}
+	return true;
+}
 
 /*
  * Parse the framing headers of a header block (raw .. raw+hlen).
@@ -344,6 +422,7 @@ typedef struct HttpFraming
 static int
 http_parse_framing(const char *raw, int hlen, HttpFraming *f)
 {
+	bool		close = false;
 	const char *pos = memchr(raw, '\r', hlen);
 	const char *end = raw + hlen - 2;
 	const char *name;
@@ -352,11 +431,21 @@ http_parse_framing(const char *raw, int hlen, HttpFraming *f)
 	int			vlen;
 
 	memset(f, 0, sizeof(*f));
-	if (!pos)
+	if (!pos || !headers_well_formed(raw, hlen))
 		return 400;
+	/* HTTP/1.1 connections persist by default, HTTP/1.0 ones only on request */
+	f->keep_alive = (pos - raw >= 8 && strncmp(pos - 8, "HTTP/1.1", 8) == 0);
 	pos += 2;
 	while (next_header(&pos, end, &name, &name_len, &val, &vlen))
 	{
+		if (HDR_IS(name, name_len, "Connection"))
+		{
+			if (connection_has(val, vlen, "close"))
+				close = true;
+			else if (connection_has(val, vlen, "keep-alive"))
+				f->keep_alive = true;
+			continue;
+		}
 		if (HDR_IS(name, name_len, "Content-Length"))
 		{
 			int			len;
@@ -377,6 +466,8 @@ http_parse_framing(const char *raw, int hlen, HttpFraming *f)
 				 vlen == 12 && pg_strncasecmp(val, "100-continue", 12) == 0)
 			f->expect_continue = true;
 	}
+	if (close)
+		f->keep_alive = false;
 	if (f->chunked && f->have_length)
 		return 400;				/* ambiguous framing (RFC 9112 6.3) */
 	return 0;
@@ -629,15 +720,22 @@ restapi_req_header(RestApiRequest *req, const char *name)
  * The result is palloc'd; its length is stored in *out_len.
  * ---------------------------------------------------------------- */
 char *
-http_format_response(RestApiResponse *resp, int *out_len)
+http_format_response(RestApiResponse *resp, int keepalive_secs, int *out_len)
 {
 	StringInfoData buf;
 	const char *reason;
 	int			body_len;
 	int			content_length;
+	char		conn_hdr[64];
 
 	Assert(resp != NULL);
 	Assert(out_len != NULL);
+
+	if (keepalive_secs > 0)
+		snprintf(conn_hdr, sizeof(conn_hdr),
+				 "Connection: keep-alive\r\nKeep-Alive: timeout=%d\r\n", keepalive_secs);
+	else
+		strlcpy(conn_hdr, "Connection: close\r\n", sizeof(conn_hdr));
 
 	reason = http_status_reason(resp->status_code);
 	body_len = (resp->body != NULL) ? resp->body_len : 0;
@@ -656,16 +754,17 @@ http_format_response(RestApiResponse *resp, int *out_len)
 					 "HTTP/1.1 %d %s\r\n"
 					 "Content-Type: %s\r\n"
 					 "Content-Length: %d\r\n"
-					 "Connection: close\r\n"
+					 "%s"
 					 "Access-Control-Allow-Origin: *\r\n"
 					 "Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n"
 					 "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-PG-Role, apikey, Prefer, Range, x-client-info, Accept-Profile, Content-Profile, Range-Unit, x-supabase-api-version\r\n",
 					 resp->status_code, reason,
 					 resp->content_type ? resp->content_type : "application/json",
-					 content_length);
+					 content_length,
+					 conn_hdr);
 	if (resp->status_code == 401)
 		appendStringInfoString(&buf, "WWW-Authenticate: Bearer\r\n");
-	/* request headers of the Storage API (storage-js, tus) */
+	/* request headers of the Storage API (JavaScript storage client, tus) */
 	appendStringInfoString(&buf, "Access-Control-Allow-Headers: x-upsert, cache-control, x-metadata, "
 						   "tus-resumable, upload-length, upload-offset, upload-metadata, upload-defer-length, upload-concat\r\n"
 						   "Access-Control-Allow-Methods: HEAD, PATCH\r\n");
@@ -705,6 +804,45 @@ restapi_conn_init(RestApiConn *conn, pgsocket fd)
 	conn->h2 = NULL;
 	conn->ws = NULL;
 	conn->tls = NULL;
+	conn->request_len = 0;
+	conn->keep_alive = false;
+	conn->requests = 0;
+	conn->idle_since = GetCurrentTimestamp();
+}
+
+/*
+ * Get a persistent connection ready for its next request once a response
+ * has been sent.  Bytes of pipelined requests stay in the read buffer; a
+ * complete one is processed right away.
+ */
+static void
+restapi_conn_next_request(RestApiConn *conn)
+{
+	if (conn->write_buf)
+	{
+		pfree(conn->write_buf);
+		conn->write_buf = NULL;
+	}
+	conn->write_len = conn->write_pos = 0;
+	conn->header_len = 0;
+	conn->content_length = 0;
+	conn->chunked = false;
+	conn->error_status = 0;
+	conn->request_len = 0;
+	conn->keep_alive = false;
+	conn->body_limit = RESTAPI_MAX_BODY_BYTES();
+	conn->idle_since = GetCurrentTimestamp();
+	conn->state = RESTAPI_CONN_READING;
+	if (conn->read_len > 0 && restapi_request_complete(conn))
+		restapi_process_conn(conn);
+}
+
+/* Waiting for a request with nothing of it received (may be closed when idle)? */
+static bool
+restapi_conn_idle(RestApiConn *conn)
+{
+	return conn->fd != PGINVALID_SOCKET && conn->h2 == NULL && conn->ws == NULL &&
+		conn->state == RESTAPI_CONN_READING && conn->read_len == 0;
 }
 
 static void
@@ -909,6 +1047,7 @@ restapi_request_complete(RestApiConn *conn)
 			return true;
 		conn->chunked = f.chunked;
 		conn->content_length = f.content_length;
+		conn->keep_alive = f.keep_alive;
 		expect_continue = f.expect_continue;
 
 		if (!conn->chunked && conn->content_length > max_body)
@@ -956,10 +1095,15 @@ restapi_request_complete(RestApiConn *conn)
 			conn->error_status = 413;
 			return true;
 		}
+		if (r > 0)
+			conn->request_len = conn->header_len + r;
 		return r > 0;
 	}
 
-	return conn->read_len >= conn->header_len + conn->content_length;
+	if (conn->read_len < conn->header_len + conn->content_length)
+		return false;
+	conn->request_len = conn->header_len + conn->content_length;
+	return true;
 }
 
 /*
@@ -1053,7 +1197,8 @@ request_targets_otlp(const char *buf, int len)
 static bool
 conn_parse_request(RestApiConn *conn, RestApiRequest *req)
 {
-	if (!http_parse_request(conn->read_buf, conn->read_len, req))
+	if (!http_parse_request(conn->read_buf,
+							conn->request_len > 0 ? conn->request_len : conn->read_len, req))
 		return false;
 	req->tls = (conn->tls != NULL);
 	return true;
@@ -1156,7 +1301,7 @@ restapi_process_conn(RestApiConn *conn)
 		resp = restapi_handle_functions(&req, work_cxt);
 	else if (strcmp(req.path, RESTAPI_REST_PATH) == 0 ||
 			 strncmp(req.path, RESTAPI_REST_PATH "/", strlen(RESTAPI_REST_PATH) + 1) == 0)
-		resp = restapi_handle_postgrest(&req, work_cxt);
+		resp = restapi_handle_rest(&req, work_cxt);
 	else if (strcmp(req.path, RESTAPI_RPC_PATH) == 0 ||
 			 strncmp(req.path, RESTAPI_RPC_PATH "/", strlen(RESTAPI_RPC_PATH) + 1) == 0)
 		resp = restapi_handle_rpc(&req, work_cxt);
@@ -1176,11 +1321,21 @@ restapi_process_conn(RestApiConn *conn)
 	 * another copy of a possibly large body.
 	 */
 	MemoryContextSwitchTo(TopMemoryContext);
+
+	/*
+	 * Keep the connection for another request?  Not after an error that
+	 * left the request unread, nor past pg_restapi.keepalive_requests.
+	 */
+	if (conn->error_status != 0 || restapi_keepalive_timeout <= 0 ||
+		conn->requests + 1 >= restapi_keepalive_requests ||
+		conn->request_len <= 0 || conn->request_len > conn->read_len)
+		conn->keep_alive = false;
 	{
 		char	   *formatted;
 		int			formatted_len;
 
-		formatted = http_format_response(resp, &formatted_len);
+		formatted = http_format_response(resp, conn->keep_alive ? restapi_keepalive_timeout : 0,
+										 &formatted_len);
 		if (head && resp->body && resp->body_len > 0)
 			formatted_len -= resp->body_len;
 
@@ -1191,8 +1346,24 @@ restapi_process_conn(RestApiConn *conn)
 
 	conn->state = RESTAPI_CONN_WRITING;
 
-	/* the request is no longer needed; release a possibly large buffer */
-	if (conn->read_buf)
+	/*
+	 * The request is no longer needed: release a possibly large buffer,
+	 * keeping the bytes of pipelined requests that followed it.
+	 */
+	if (conn->keep_alive)
+	{
+		int			left = conn->read_len - conn->request_len;
+		int			cap = Max(RESTAPI_READ_BUF_SIZE, left + 1);
+		char	   *buf = MemoryContextAlloc(TopMemoryContext, cap);
+
+		memcpy(buf, conn->read_buf + conn->request_len, left);
+		buf[left] = '\0';
+		pfree(conn->read_buf);
+		conn->read_buf = buf;
+		conn->read_len = left;
+		conn->read_cap = cap;
+	}
+	else if (conn->read_buf)
 	{
 		pfree(conn->read_buf);
 		conn->read_buf = NULL;
@@ -1320,6 +1491,19 @@ restapi_accept(pgsocket listen_fd, RestApiConn *conns, int nconns, bool http2)
 			}
 		}
 
+		/* all taken: close the connection idle the longest */
+		if (slot < 0)
+		{
+			for (i = 0; i < nconns; i++)
+			{
+				if (restapi_conn_idle(&conns[i]) &&
+					(slot < 0 || conns[i].idle_since < conns[slot].idle_since))
+					slot = i;
+			}
+			if (slot >= 0)
+				restapi_conn_close(&conns[slot]);
+		}
+
 		if (slot < 0)
 		{
 			elog(WARNING, "pg_restapi: max connections reached, rejecting");
@@ -1412,6 +1596,15 @@ restapi_conn_dispatch(RestApiConn *conn, uint32 events)
 	if ((events & WL_SOCKET_WRITEABLE) &&
 		conn->state == RESTAPI_CONN_WRITING)
 		(void) restapi_conn_write(conn);
+
+	/* response sent on a persistent connection: wait for the next request */
+	if (conn->state == RESTAPI_CONN_DONE && conn->keep_alive &&
+		conn->fd != PGINVALID_SOCKET && conn->write_len > 0 &&
+		conn->write_pos >= conn->write_len)
+	{
+		conn->requests++;
+		restapi_conn_next_request(conn);
+	}
 
 	if (conn->state == RESTAPI_CONN_DONE)
 		restapi_conn_close(conn);
@@ -1515,6 +1708,7 @@ pg_restapi_worker_main(Datum main_arg)
 		long		timeout;
 		bool		accept_ready = false;
 		bool		grpc_accept_ready = false;
+		TimestampTz now;
 
 		CHECK_FOR_INTERRUPTS();
 
@@ -1548,6 +1742,7 @@ pg_restapi_worker_main(Datum main_arg)
 		AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, listen_fd, NULL, NULL);
 		if (grpc_fd != PGINVALID_SOCKET)
 			AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, grpc_fd, NULL, NULL);
+		now = GetCurrentTimestamp();
 		for (i = 0; i < nconns; i++)
 		{
 			int64		wanted;
@@ -1555,6 +1750,21 @@ pg_restapi_worker_main(Datum main_arg)
 
 			if (conns[i].fd == PGINVALID_SOCKET)
 				continue;
+			/* idle connections are closed after pg_restapi.keepalive_timeout */
+			if (restapi_keepalive_timeout > 0 && restapi_conn_idle(&conns[i]))
+			{
+				TimestampTz deadline = TimestampTzPlusSeconds(conns[i].idle_since,
+															  restapi_keepalive_timeout);
+				long		ms = TimestampDifferenceMilliseconds(now, deadline);
+
+				if (now >= deadline)
+				{
+					restapi_conn_close(&conns[i]);
+					continue;
+				}
+				if (timeout < 0 || ms + 1 < timeout)
+					timeout = ms + 1;
+			}
 			wanted = restapi_conn_wanted(&conns[i]);
 			if (wanted < 0)
 				continue;

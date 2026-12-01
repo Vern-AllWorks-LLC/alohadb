@@ -12,23 +12,16 @@
  *	                             timestamp arrays
  *	  The value codecs (ts_encode_* / ts_decode_*) live in tscodec.c.
  *
- *	  Prior art / patent notes: LTTB is from Sveinn Steinarsson, "Downsampling
+ *	  Algorithm notes: LTTB is from Sveinn Steinarsson, "Downsampling
  *	  Time Series for Visual Representation" (MSc thesis, University of
- *	  Iceland, 2013; MIT-licensed reference code).  Min/max-per-bucket
- *	  downsampling is a long-standing charting technique (cf. M4, Jugel et
- *	  al., VLDB 2014).  As-of joins are long established (kdb+ "aj",
- *	  pandas merge_asof).  The codecs in tscodec.c implement the openly
- *	  published Gorilla scheme (Pelkonen et al., VLDB 2015), which is also
- *	  implemented in Prometheus, InfluxDB and M3.  To stay clear of
- *	  Timescale's US patents 10,936,562 / 11,138,175 (moving batches of rows
- *	  into a compressed second table and routing queries between the two),
- *	  10,073,903 / 10,509,785 (insert-time chunk creation and chunk
- *	  policies), 11,030,189 (continuous aggregates via invalidation regions)
- *	  and 11,995,084 (tiering chunks to object storage), this extension
- *	  provides ONLY pure value-level functions: it never creates, moves,
- *	  compresses or deletes rows of any table, runs no background policy,
- *	  performs no query routing, creates no partitions and tracks no
- *	  invalidations.
+ *	  Iceland, 2013).  Min/max-per-bucket downsampling is a long-standing
+ *	  charting technique (cf. M4, Jugel et al., VLDB 2014).  As-of joins
+ *	  are a long-established operation.  The codecs in tscodec.c implement
+ *	  the openly published Gorilla scheme (Pelkonen et al., VLDB 2015).
+ *	  By design this extension provides ONLY pure value-level functions: it
+ *	  never creates, moves, compresses or deletes rows of any table, runs
+ *	  no background policy, performs no query routing, creates no
+ *	  partitions and tracks no invalidations.
  *
  * Copyright (c) 2026, AlohaDB
  *

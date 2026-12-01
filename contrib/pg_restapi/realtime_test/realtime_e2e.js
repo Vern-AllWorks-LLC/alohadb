@@ -1,6 +1,5 @@
-// End-to-end test of pg_restapi's Supabase-compatible Realtime endpoint with
-// the official @supabase/supabase-js client (and raw WebSockets for the
-// protocol edges).  Run by test_realtime.sh, which documents the setup.
+// End-to-end test of pg_restapi's Realtime endpoint with an unmodified
+// JavaScript client library (and raw WebSockets for the protocol edges).  Run by test_realtime.sh, which documents the setup.
 //
 //   node realtime_e2e.js            (env: RT_HTTP or RT_URL, PGHOST, PGPORT, PGDATA_DIR, PGLOG)
 'use strict';
@@ -45,7 +44,7 @@ const sign = (claims) => psql(`SELECT pg_restapi_jwt_sign('${JSON.stringify(clai
 const ANON = sign({ role: 'anon' });
 const tok = (sub, extra = {}) => sign({ role: 'authenticated', sub, exp: now() + 3600, ...extra });
 
-// a supabase-js client acting with the token in ref.token (third-party auth
+// a client-library instance acting with the token in ref.token (third-party auth
 // style); setAuth() first, or the first join races the async token fetch and
 // goes out with only the apikey
 async function client(ref) {
@@ -495,10 +494,10 @@ async function testReplay() {
   const cd = B.channel('private-alice-x', { config: { private: true, broadcast: { replay: { since } } } });
   check('replay: unauthorized topic refused', await subscribe(cd) === 'CHANNEL_ERROR', String(cd._lastError));
 
-  // public channels: refused by supabase-js and by the server
+  // public channels: refused by the client library and by the server
   let threw = null;
   try { A.channel('replay-pub', { config: { broadcast: { replay: { since } } } }); } catch (e) { threw = String(e); }
-  check('replay: supabase-js refuses replay on a public channel', /public channel/.test(threw || ''), threw);
+  check('replay: the client library refuses replay on a public channel', /public channel/.test(threw || ''), threw);
   const w = await raw('vsn=2.0.0', tok('alice'));
   w.send(JSON.stringify(['1', '1', 'realtime:replay-pub', 'phx_join', { config: { broadcast: { replay: { since } } } }]));
   w.send(JSON.stringify(['2', '2', 'realtime:replay-room', 'phx_join', { config: { private: true, broadcast: { replay: { since: 'yesterday' } } } }]));
@@ -685,7 +684,7 @@ async function testCompression() {
       [frame(0x1, m1.slice(0, m1.length - 4), true, true), frame(0x1, m2.slice(0, m2.length - 4), true, true)], 1007);
   }
 
-  // supabase-js over the "ws" package compressing everything it sends
+  // the client library over the "ws" package compressing everything it sends
   class WSZ extends WebSocket {
     constructor(url, protocols) { super(url, protocols, { perMessageDeflate: { threshold: 0 } }); }
   }
@@ -699,7 +698,7 @@ async function testCompression() {
   const gy = [];
   const cx = X.channel('zroom', { config: { broadcast: { ack: true } } });
   const cy = Y.channel('zroom').on('broadcast', { event: 'z' }, (p) => gy.push(p.payload));
-  check('deflate: supabase-js (ws transport, compressing) subscribes', await subscribe(cx) === 'SUBSCRIBED' && await subscribe(cy) === 'SUBSCRIBED');
+  check('deflate: js client (ws transport, compressing) subscribes', await subscribe(cx) === 'SUBSCRIBED' && await subscribe(cy) === 'SUBSCRIBED');
   check('deflate: compressed broadcast acknowledged', await cx.send({ type: 'broadcast', event: 'z', payload: { t: 'x'.repeat(5000) } }) === 'ok');
   check('deflate: compressed broadcast relayed', await waitFor(() => gy.length === 1 && gy[0].t.length === 5000), gy.length);
   await X.removeAllChannels(); await Y.removeAllChannels();
@@ -722,7 +721,7 @@ async function testScale() {
   ws.forEach((w, i) => w.send(JSON.stringify([String(i), String(i), 'realtime:fanout', 'phx_join', { config: {} }])));
   const joined = await waitFor(() => ws.every((w) => w.msgs.some((m) => arr(m).event === 'phx_reply')), 20000);
   check(`${N} concurrent sockets joined`, joined, ws.filter((w) => !w.msgs.length).length);
-  // plus 20 supabase-js clients
+  // plus 20 client-library instances
   const sbs = [];
   const got = [];
   for (let i = 0; i < 20; i++) {
@@ -731,7 +730,7 @@ async function testScale() {
     sbs.push([c, ch]);
   }
   const sts = await Promise.all(sbs.map(([, ch]) => subscribe(ch, 20000)));
-  check('20 supabase-js clients subscribed alongside', sts.every((s) => s === 'SUBSCRIBED'), sts);
+  check('20 js clients subscribed alongside', sts.every((s) => s === 'SUBSCRIBED'), sts);
   psql(`SELECT realtime.send('{"all": true}', 'all', 'fanout', false)`);
   const ok = await waitFor(() => ws.every((w) => w.msgs.some((m) => arr(m).event === 'broadcast')) && got.length === 20, 20000);
   check(`server broadcast reached all ${N + 20} sockets`, ok, [ws.filter((w) => !w.msgs.some((m) => arr(m).event === 'broadcast')).length, got.length]);

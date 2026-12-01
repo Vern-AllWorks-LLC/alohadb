@@ -554,12 +554,15 @@ SELECT pg_temp.sqlstate_of(format($q$SELECT agenttrace_ingest_span('444444444444
 (1 row)
 
 -- one batch may not create more than auto_partition_max_new (4) days
+-- (fixed days well away from the partitions created above, so the result
+-- does not depend on today's date)
+SET agenttrace.auto_partition_past_days = 1000000;
 CREATE FUNCTION pg_temp.days_payload(ndays int) RETURNS jsonb LANGUAGE sql AS $$
 SELECT jsonb_build_object('resourceSpans', jsonb_build_array(jsonb_build_object('scopeSpans',
        jsonb_build_array(jsonb_build_object('spans', jsonb_agg(jsonb_build_object(
          'traceId', lpad(to_hex(1000 + i), 32, '0'), 'spanId', lpad(to_hex(i + 1), 16, '0'),
          'name', 'd' || i,
-         'startTimeUnixNano', ((extract(epoch FROM now() - (i + 2) * interval '1 day') * 1e9)::bigint)::text)))))))
+         'startTimeUnixNano', ((extract(epoch FROM timestamptz '2026-10-15 12:00+00' - i * interval '1 day') * 1e9)::bigint)::text)))))))
   FROM generate_series(1, ndays) i $$;
 SELECT pg_temp.sqlstate_of(format('SELECT agenttrace_ingest_otlp(%L)', pg_temp.days_payload(6))) AS six_new_days;
  six_new_days 
@@ -581,6 +584,7 @@ SELECT agenttrace_ingest_otlp(pg_temp.days_payload(6)) AS six_days_allowed;
 (1 row)
 
 RESET agenttrace.auto_partition_max_new;
+RESET agenttrace.auto_partition_past_days;
 -- a day partly covered by a foreign partition gets its gaps filled
 SET agenttrace.auto_partition_past_days = 1000000;
 SET agenttrace.auto_partition_future_days = 1000000;

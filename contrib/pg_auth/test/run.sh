@@ -15,7 +15,7 @@
 # authenticator.  Set PG_LOG to the server log file to also check that no
 # provider secret was logged.  Nothing leaves the machine.
 #
-# Set PYTHON to a Python with supabase-py installed to also run e2e_py.py.
+# Set PYTHON to a Python with the py client library installed to also run e2e_py.py.
 #
 # SAML 2.0 SSO (saml_e2e.mjs) runs when SAML_PYTHON (default: python3) can
 # import signxml, lxml and cryptography, e.g.

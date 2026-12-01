@@ -4,9 +4,10 @@
 \echo Use "CREATE EXTENSION pg_storage" to load this file. \quit
 
 -- ================================================================
--- Supabase-compatible storage schema, served over HTTP by pg_restapi at
--- /storage/v1.  Table and column names follow Supabase Storage, so
--- row-level security policies written for it port over unchanged.  Rows
+-- Storage schema (buckets, objects), served over HTTP by pg_restapi at
+-- /storage/v1.  Table and column names are those that storage API
+-- clients expect, so existing row-level security policies on them port
+-- over unchanged.  Rows
 -- hold metadata only; the bytes are kept by pg_restapi under
 -- pg_restapi.storage_path (or in storage.object_blobs).
 -- ================================================================
@@ -24,7 +25,7 @@ CREATE TABLE storage.buckets (
 );
 
 COMMENT ON TABLE storage.buckets IS
-'Storage buckets (Supabase-compatible).  Access is decided by row-level security policies.';
+'Storage buckets.  Access is decided by row-level security policies.';
 
 CREATE TABLE storage.objects (
     id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -43,7 +44,7 @@ CREATE TABLE storage.objects (
 );
 
 COMMENT ON TABLE storage.objects IS
-'Stored objects (Supabase-compatible).  metadata holds size, mimetype, cacheControl, eTag, '
+'Stored objects.  metadata holds size, mimetype, cacheControl, eTag, '
 'lastModified, contentLength; user_metadata the metadata given at upload.  Access is decided '
 'by row-level security policies.';
 
@@ -111,7 +112,7 @@ ALTER TABLE storage.resumable_upload_chunks ENABLE ROW LEVEL SECURITY; -- no pol
 REVOKE ALL ON storage.object_blobs, storage.resumable_uploads, storage.resumable_upload_chunks FROM PUBLIC;
 
 -- ----------------------------------------------------------------
--- Helpers for policies (same names and results as Supabase)
+-- Helpers for policies
 -- ----------------------------------------------------------------
 
 -- Folders of an object name: storage.foldername('a/b/c.png') = {a,b}
@@ -148,7 +149,7 @@ RETURN pg_catalog.replace(pg_catalog.replace(pg_catalog.replace(s, '\', '\\'), '
 -- ----------------------------------------------------------------
 
 -- Entries directly below a folder: files, and sub-folders (id and
--- metadata NULL), like Supabase's list.  search filters entry names
+-- metadata NULL).  search filters entry names
 -- (case-insensitive substring).
 CREATE FUNCTION storage.list_objects(bucket text, prefix text DEFAULT '', search text DEFAULT '',
                                      lim integer DEFAULT 100, offs integer DEFAULT 0,
@@ -258,7 +259,8 @@ SET search_path = pg_catalog, pg_temp;
 REVOKE ALL ON FUNCTION storage.gc(interval) FROM PUBLIC;
 
 -- ----------------------------------------------------------------
--- Privileges: the usual Supabase API roles, when they exist.  Access to
+-- Privileges: the usual API roles (anon, authenticated, service_role),
+-- when they exist.  Access to
 -- rows is then decided by the policies you write.  For other roles:
 --   GRANT USAGE ON SCHEMA storage TO r;
 --   GRANT SELECT, INSERT, UPDATE, DELETE ON storage.buckets, storage.objects TO r;

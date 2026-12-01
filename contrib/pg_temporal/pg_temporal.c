@@ -8,9 +8,8 @@
  *	  and DELETE.  Time-travel query functions allow querying the
  *	  state of a table at any past point in time.
  *
- *	  Uses the trigger+history table approach from MariaDB (GPL prior
- *	  art).  Oracle Flashback patent expired March 2024.  SQL:2011
- *	  temporal tables are an ISO standard.
+ *	  Uses the trigger+history table approach.  SQL:2011 temporal
+ *	  tables are an ISO standard.
  *
  * Copyright (c) 2025, AlohaDB
  *

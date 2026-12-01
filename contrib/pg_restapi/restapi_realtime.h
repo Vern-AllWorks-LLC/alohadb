@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * restapi_realtime.h
- *	  Supabase-Realtime-compatible WebSocket endpoint of pg_restapi:
+ *	  Realtime WebSocket endpoint of pg_restapi:
  *	  declarations shared by restapi_ws.c (WebSocket connections),
  *	  restapi_realtime.c (Phoenix channels, broadcast, presence),
  *	  restapi_realtime_cdc.c (postgres_changes) and restapi_realtime_send.c

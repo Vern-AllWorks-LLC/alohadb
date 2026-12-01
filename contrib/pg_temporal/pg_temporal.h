@@ -5,9 +5,8 @@
  *
  *	  Provides SQL:2011-style system-versioned temporal tables with
  *	  automatic history tracking and time-travel queries.  Uses the
- *	  trigger+history table approach (MariaDB GPL prior art).
+ *	  trigger+history table approach.
  *
- *	  Oracle Flashback patent expired March 2024.
  *	  SQL:2011 temporal tables are an ISO standard.
  *
  * Copyright (c) 2025, AlohaDB

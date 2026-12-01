@@ -1,4 +1,4 @@
-// End-to-end test of /storage/v1 with the real @supabase/supabase-js client.
+// End-to-end test of /storage/v1 with an unmodified JavaScript client library.
 // Run by test_storage_http.sh (which sets up roles, policies and tokens).
 'use strict';
 const { createClient } = require('@supabase/supabase-js');
@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
 
-const URL_ = process.env.SB_URL;
+const URL_ = process.env.API_URL;
 const A = process.env.USER_A;
 const B = process.env.USER_B;
 let failed = 0;
@@ -17,7 +17,7 @@ function check(name, cond, extra) {
   else { failed++; console.log(`FAIL - ${name}${extra !== undefined ? ': ' + JSON.stringify(extra) : ''}`); }
 }
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
-const client = (token) => createClient(URL_, process.env.SB_ANON, {
+const client = (token) => createClient(URL_, process.env.API_ANON, {
   auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   global: token ? { headers: { Authorization: `Bearer ${token}` } } : {},
 });
@@ -39,10 +39,10 @@ function raw(method, path, headers = {}, body = null) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
-  const svc = client(process.env.SB_SERVICE).storage;
+  const svc = client(process.env.API_SERVICE).storage;
   const anon = client(null).storage;
-  const ua = client(process.env.SB_USER_A).storage;
-  const ub = client(process.env.SB_USER_B).storage;
+  const ua = client(process.env.API_USER_A).storage;
+  const ub = client(process.env.API_USER_B).storage;
   let r;
 
   // ---------------- buckets
@@ -113,9 +113,9 @@ async function main() {
   check("upload into another user's folder refused by RLS (403)", r.error && r.error.status === 403, r.error);
   r = await ua.from('nobucket').upload(`${A}/x.txt`, 'x');
   check('upload to missing bucket -> 404', r.error && r.error.status === 404, r.error);
-  r = await client(process.env.SB_EXPIRED).storage.from('private').download(`${A}/hello.txt`);
+  r = await client(process.env.API_EXPIRED).storage.from('private').download(`${A}/hello.txt`);
   check('expired JWT -> 401', r.error && r.error.status === 401, r.error);
-  r = await client(process.env.SB_SUPER).storage.listBuckets();
+  r = await client(process.env.API_SUPER).storage.listBuckets();
   check('superuser role refused (403)', r.error && r.error.status === 403, r.error);
 
   // ---------------- isolation between users
@@ -203,7 +203,7 @@ async function main() {
     check('token claims edited -> 400', res.status === 400, res.status);
     res = await fetch(`${URL_}/storage/v1/object/sign/private/${A}/blob.bin?token=${u.searchParams.get('token')}`);
     check('token for another object -> 400', res.status === 400, res.status);
-    res = await fetch(`${URL_}/storage/v1/object/sign/private/${A}/raw.bin?token=${process.env.SB_USER_A}`);
+    res = await fetch(`${URL_}/storage/v1/object/sign/private/${A}/raw.bin?token=${process.env.API_USER_A}`);
     check('login JWT is not a signed-URL token -> 400', res.status === 400, res.status);
   }
   r = await ua.from('private').createSignedUrl(`${A}/raw.bin`, 60, { download: 'report.bin' });
@@ -246,7 +246,7 @@ async function main() {
   check('signed upsert replaced bytes', !r.error && sha(await blobBytes(r.data)) === sha(bin), r.error);
 
   // ---------------- range, HEAD, conditional requests
-  const authz = { Authorization: `Bearer ${process.env.SB_USER_A}`, apikey: process.env.SB_ANON };
+  const authz = { Authorization: `Bearer ${process.env.API_USER_A}`, apikey: process.env.API_ANON };
   const objUrl = `${URL_}/storage/v1/object/private/${A}/blob.bin`;
   res = await fetch(objUrl, { headers: { ...authz, Range: 'bytes=10-19' } });
   let body = Buffer.from(await res.arrayBuffer());
@@ -318,7 +318,7 @@ async function main() {
     const tusData = crypto.randomBytes(3 * 1024 * 1024 + 5);
     const b64 = (s) => Buffer.from(s).toString('base64');
     const h = { ...authz, 'Tus-Resumable': '1.0.0' };
-    const hB = { Authorization: `Bearer ${process.env.SB_USER_B}`, 'Tus-Resumable': '1.0.0' };
+    const hB = { Authorization: `Bearer ${process.env.API_USER_B}`, 'Tus-Resumable': '1.0.0' };
     const octet = { 'Content-Type': 'application/offset+octet-stream' };
     const meta = (bucket, name, extra = '') => `bucketName ${b64(bucket)},objectName ${b64(name)}${extra}`;
     const tusPost = (headers) => fetch(`${URL_}/storage/v1/upload/resumable`, { method: 'POST', headers });
@@ -496,7 +496,7 @@ async function main() {
   }
 
   // ---------------- path safety (raw requests: fetch would normalise them)
-  const auth = { Authorization: `Bearer ${process.env.SB_SERVICE}`, 'Content-Type': 'text/plain' };
+  const auth = { Authorization: `Bearer ${process.env.API_SERVICE}`, 'Content-Type': 'text/plain' };
   for (const p of [`private/${A}/../${B}/x.txt`, `private/${A}/%2e%2e/${B}/x.txt`, `private/${A}/..%2f${B}/x.txt`,
     `private/${A}/a%00b.txt`, `private/${A}/a\\b.txt`, `private/${A}//x.txt`, `private/./x.txt`, `..%2fprivate/x.txt`,
     `%2e%2e/x.txt`, `private/${A}/%zz.txt`]) {
@@ -532,7 +532,7 @@ async function main() {
   r = await ua.deleteBucket('pub');
   check('deleteBucket refused for user', r.error && (r.error.status === 403 || r.error.status === 409), r.error);
 
-  console.log(`# storage-js e2e: ${passed} passed, ${failed} failed`);
+  console.log(`# storage e2e: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }
 

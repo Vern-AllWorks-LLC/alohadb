@@ -16,7 +16,7 @@
 
 #include "utils/jsonb.h"
 
-/* largest width/height a client may ask for (Supabase's documented limit) */
+/* largest width/height a client may ask for (the API's documented limit) */
 #define RESTAPI_IMAGE_MAX_DIMENSION		3000
 #define RESTAPI_IMAGE_DEFAULT_QUALITY	80
 

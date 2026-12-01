@@ -10,7 +10,7 @@ pg_auth_sources = files(
 if host_system == 'windows'
   pg_auth_sources += rc_lib_gen.process(win32ver_rc, extra_args: [
     '--NAME', 'pg_auth',
-    '--FILEDESC', 'pg_auth - Supabase-compatible authentication',])
+    '--FILEDESC', 'pg_auth - authentication API for pg_restapi (/auth/v1)',])
 endif
 
 # libcurl (optional): SMTP delivery and the OAuth code exchange
@@ -40,6 +40,7 @@ contrib_targets += pg_auth
 install_data(
   'pg_auth.control',
   'pg_auth--1.0.sql',
+  'pg_auth--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )
 
@@ -52,6 +53,7 @@ tests += {
       'pg_auth',
       'pg_auth_webauthn',
       'pg_auth_saml',
+      'pg_auth_upgrade',
     ],
   },
 }

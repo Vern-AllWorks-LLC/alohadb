@@ -1,4 +1,4 @@
-"""Smaller end-to-end check of pg_auth with supabase-py (run after e2e.mjs,
+"""Smaller end-to-end check of pg_auth with the py client (run after e2e.mjs,
 which installs and configures pg_auth; see run.sh)."""
 import base64
 import json
@@ -32,24 +32,24 @@ created = admin.auth.admin.create_user({"email": email, "password": password, "e
                                         "user_metadata": {"lang": "py"}})
 assert created.user.email == email
 
-sb = create_client(BASE, anon)
+client = create_client(BASE, anon)
 try:
-    sb.auth.sign_in_with_password({"email": email, "password": "wrong"})
+    client.auth.sign_in_with_password({"email": email, "password": "wrong"})
     raise AssertionError("wrong password accepted")
 except AuthApiError as e:
     assert e.status == 400 and e.code == "invalid_credentials", (e.status, e.code)
 
-res = sb.auth.sign_in_with_password({"email": email, "password": password})
+res = client.auth.sign_in_with_password({"email": email, "password": password})
 assert res.session.access_token and res.user.id == created.user.id
 c = claims(res.session.access_token)
 assert c["sub"] == created.user.id and c["role"] == "authenticated" and c["aal"] == "aal1"
 
-assert sb.auth.get_user().user.email == email
-upd = sb.auth.update_user({"data": {"lang": "python", "x": 1}})
+assert client.auth.get_user().user.email == email
+upd = client.auth.update_user({"data": {"lang": "python", "x": 1}})
 assert upd.user.user_metadata == {"lang": "python", "x": 1}, upd.user.user_metadata
 
 old_refresh = res.session.refresh_token
-ref = sb.auth.refresh_session()
+ref = client.auth.refresh_session()
 assert ref.session.refresh_token != old_refresh
 
 users = admin.auth.admin.list_users(page=1, per_page=1000)
@@ -58,7 +58,7 @@ assert any(u.email == email for u in users)
 anon_user = create_client(BASE, anon).auth.sign_in_anonymously()
 assert anon_user.user.is_anonymous
 
-sb.auth.sign_out()
-assert sb.auth.get_session() is None
+client.auth.sign_out()
+assert client.auth.get_session() is None
 admin.auth.admin.delete_user(created.user.id)
-print("supabase-py: ok")
+print("py client: ok")

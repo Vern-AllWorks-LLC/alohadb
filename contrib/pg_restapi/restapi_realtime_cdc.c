@@ -12,7 +12,7 @@
  *	  (pg_logical_slot_get_binary_changes(), every
  *	  pg_restapi.realtime_poll_interval, and only when the WAL flush
  *	  position has moved).  Why this and not triggers into a queue table:
- *	    - opting a table in is exactly Supabase's
+ *	    - opting a table in is just
  *	      "ALTER PUBLICATION supabase_realtime ADD TABLE t": no triggers to
  *	      install or keep in sync, no write amplification or queue bloat on
  *	      the application's tables; publication row filters and column
@@ -28,7 +28,7 @@
  *	      when the first subscriber arrives (lock_timeout bounded, retried)
  *	      and dropped after pg_restapi.realtime_slot_idle_timeout without
  *	      subscribers.  Changes made while nobody is subscribed are not
- *	      delivered later (as in Supabase).
+ *	      delivered later.
  *	  It needs wal_level = logical; without it postgres_changes report an
  *	  error to the channel while broadcast and presence keep working.
  *
@@ -47,7 +47,7 @@
  *	  privilege on.  A role without SELECT on the table gets nothing.
  *	  For UPDATE the new row decides; for DELETE the old row, if the table
  *	  has REPLICA IDENTITY FULL; otherwise (only the key is known) the
- *	  delete is sent with only the key columns, as Supabase does.  With RLS
+ *	  delete is sent with only the key columns.  With RLS
  *	  in force, old_record only carries the replica identity (key) columns.
  *	  TRUNCATE (pgoutput 'T' messages) goes to TRUNCATE/"*" subscriptions
  *	  of roles with SELECT on the table, without row data (no RLS, filters
@@ -327,7 +327,7 @@ compile_condition(StringInfo sql, const char *cond, Oid relid, const char *alias
 
 		if (opname[1] == 'l' || opname[0] == 'l')
 		{
-			/* PostgREST style: * is the wildcard */
+			/* as in /rest/v1 filters: * is the wildcard */
 			for (char *p = pat; *p; p++)
 				if (*p == '*')
 					*p = '%';
@@ -1236,7 +1236,7 @@ deliver_change(MemoryContext change_cxt, char op, RtRel *rel, RtTuple *newt,
 				bool		ident = j >= 0 && rel->attkey[j];
 				bool		pk = ci->has_pk ? ci->pk[i] : ident;
 
-				/* with RLS in force only the primary key (as Supabase) */
+				/* with RLS in force only the primary key */
 				if (hidden || unselected || !old_present[i] ||
 					(oldkind == 'K' && !ident) ||
 					(!ai->bypass && !pk))

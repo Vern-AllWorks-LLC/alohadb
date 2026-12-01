@@ -18,7 +18,7 @@
 # test writes (the server's OS user); DB defaults to postgres
 # (= pg_restapi.database).  Everything else (TLS, JWT secret, storage,
 # functions, OTLP) is set with ALTER SYSTEM + reload and reset at the end.
-# Uses curl, openssl, python3 and psql; the supabase-js tests (REST, auth,
+# Uses curl, openssl, python3 and psql; the js client tests (REST, auth,
 # storage, functions, Realtime over wss) run when NODE_MODULES names a
 # node_modules with @supabase/supabase-js.  pg_auth and pg_agenttrace are
 # used when installed; OTEL_PYTHON (a python with the OpenTelemetry gRPC
@@ -222,7 +222,7 @@ check "no ALPN still accepted" "Verify return code: 0 (ok)" "$(sclient | grep -o
 check "TLSv1.1 refused" "" "$(proto -tls1_1 | grep TLS)"
 check "TLSv1.2 accepted" "New, TLSv1.2" "$(proto -tls1_2)"
 check "TLSv1.3 accepted" "New, TLSv1.3" "$(proto -tls1_3)"
-check "close_notify sent" 1 "$( (printf 'GET /rest/v1/ HTTP/1.1\r\nHost: x\r\n\r\n'; sleep 2) | \
+check "close_notify sent" 1 "$( (printf 'GET /rest/v1/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'; sleep 2) | \
   timeout 10 openssl s_client -connect 127.0.0.1:$HTTP -CAfile "$TLS_DIR/ca.crt" -ign_eof 2>&1 | \
   grep -c 'closed\|close notify\|DONE' | awk '{print ($1 > 0)}')"
 q "ALTER SYSTEM SET pg_restapi.ssl_min_protocol_version = 'TLSv1.3'" >/dev/null; reload
@@ -309,7 +309,7 @@ def https_ok():
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
             with ctx.wrap_socket(raw, server_hostname="localhost") as s:
-                s.sendall(b"GET /rest/v1/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                s.sendall(b"GET /rest/v1/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 data = b""
                 while True:
                     d = s.recv(65536)
@@ -385,16 +385,19 @@ s.sendall(b"Host: x\r\n\r\n")
 data = s.recv(100)
 check("request split across TLS records", data.startswith(b"HTTP/1.1 "), data[:40])
 s.close()
-# pipelined second request in the same TLS record is ignored (Connection: close)
+# pipelined requests in the same TLS record (decrypted together, so the
+# second one waits inside OpenSSL): all answered in order, then the
+# "Connection: close" of the last one closes the connection
 with ctx.wrap_socket(conn(), server_hostname="localhost") as s:
-    s.sendall(b"GET /rest/v1/ HTTP/1.1\r\nHost: x\r\n\r\nGET /rest/v1/ HTTP/1.1\r\nHost: x\r\n\r\n")
+    s.sendall(b"GET /rest/v1/ HTTP/1.1\r\nHost: x\r\n\r\nGET /rest/v1/ HTTP/1.1\r\nHost: x\r\n\r\n"
+              b"GET /rest/v1/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
     data = b""
     while True:
         d = s.recv(65536)
         if not d:
             break
         data += d
-check("pipelined requests: one answer, then close", data.count(b"HTTP/1.1 ") == 1, data.count(b"HTTP/1.1 "))
+check("pipelined requests: three answers, then close", data.count(b"HTTP/1.1 ") == 3, data.count(b"HTTP/1.1 "))
 check("https still works after the abuse", https_ok())
 sys.exit(1 if fails else 0)
 PY
@@ -479,12 +482,12 @@ s.close()
 sys.exit(1 if fails else 0)
 PY
 
-# ---------------------------------------------------------------- supabase-js over https / wss
+# ---------------------------------------------------------------- js client over https / wss
 if [ -n "${NODE_MODULES:-}" ] && [ -d "$NODE_MODULES/@supabase/supabase-js" ]; then
-  SB_URL=$H SB_ANON=$ANON SB_SERVICE=$SERVICE SB_AUTH=$AUTH DB=$DB NODE_PATH=$NODE_MODULES \
+  API_URL=$H API_ANON=$ANON API_SERVICE=$SERVICE API_AUTH=$AUTH DB=$DB NODE_PATH=$NODE_MODULES \
     NODE_EXTRA_CA_CERTS="$TLS_DIR/ca.crt" node "$DIR/test_tls_http.mjs" || fail=1
 else
-  echo "# NODE_MODULES not set: supabase-js tests skipped"
+  echo "# NODE_MODULES not set: js client tests skipped"
 fi
 check "worker still the same process" "$PID1" "$(worker_pid)"
 

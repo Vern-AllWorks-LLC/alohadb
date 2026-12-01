@@ -4,7 +4,8 @@
 \echo Use "ALTER EXTENSION pg_restapi UPDATE TO '1.2'" to load this file. \quit
 
 -- ================================================================
--- 1.2: JSON Web Tokens (HS256) and Supabase-compatible APIs.
+-- 1.2: JSON Web Tokens (HS256) and the /rest/v1, /auth/v1, /storage/v1
+-- and /functions/v1 APIs.
 -- ================================================================
 
 -- Sign claims with pg_restapi.jwt_secret (or the given secret).  Not for
@@ -41,12 +42,12 @@ COMMENT ON TYPE pg_restapi_http_response IS
 'Full HTTP response from a /functions/v1 function: status, headers (Content-Type is honoured), body';
 
 -- ================================================================
--- 1.2: Realtime (Supabase-compatible WebSocket endpoint
+-- 1.2: Realtime (WebSocket endpoint
 -- /realtime/v1/websocket).  See restapi_realtime*.c.
 -- ================================================================
 
--- Tables in this publication send postgres_changes events (opt-in as in
--- Supabase: ALTER PUBLICATION supabase_realtime ADD TABLE t).  Not part of
+-- Tables in this publication send postgres_changes events (opt-in with
+-- ALTER PUBLICATION supabase_realtime ADD TABLE t).  Not part of
 -- the extension, so DROP EXTENSION keeps it.
 -- (Its warning about wal_level is silenced: postgres_changes report that
 -- themselves, and broadcast/presence do not need logical decoding.)
@@ -113,7 +114,7 @@ REVOKE ALL ON FUNCTION realtime.send(jsonb, text, text, boolean) FROM PUBLIC;
 COMMENT ON FUNCTION realtime.send(jsonb, text, text, boolean) IS
 'Broadcast {event, payload} to Realtime channel "realtime:<topic>" (private or public channels) when the transaction commits; stored in realtime.messages for replay';
 
--- Broadcast a row change from a trigger, as Supabase's helper: the payload
+-- Broadcast a row change from a trigger: the payload
 -- is {schema, table, operation, record, old_record} (records are NULL for
 -- level 'STATEMENT'), sent to a private channel.  Typical use, in a
 -- SECURITY DEFINER trigger function owned by a role allowed to call

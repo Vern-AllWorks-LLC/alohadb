@@ -171,4 +171,4 @@ alohadb gen types typescript --out database.types.ts       # Database type for c
 alohadb gen keys                           # anon and service_role API keys (superuser connection)
 ```
 
-Applied migrations are recorded with a SHA-256 checksum in `alohadb_migrations.schema_migrations`; `up` refuses to run while an applied file has changed, and a failing migration is rolled back. The generated TypeScript follows the layout of Supabase's generated types (Tables with Row/Insert/Update and Relationships, Views, Functions, Enums), so `supabase-js` infers column, embedded-relation and RPC types from it; identity-always and generated columns are typed `never` on insert.
+Applied migrations are recorded with a SHA-256 checksum in `alohadb_migrations.schema_migrations`; `up` refuses to run while an applied file has changed, and a failing migration is rolled back. The generated TypeScript uses the common `Database` type layout (Tables with Row/Insert/Update and Relationships, Views, Functions, Enums), so a typed client (`createClient<Database>()`) infers column, embedded-relation and RPC types from it; identity-always and generated columns are typed `never` on insert.

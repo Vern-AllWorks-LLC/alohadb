@@ -1,4 +1,5 @@
-// End-to-end test of Storage image transformations with supabase-js.
+// End-to-end test of Storage image transformations with the JavaScript
+// client library.
 // Run by test_storage_image.sh (roles, policies, tokens, test images).
 'use strict';
 const { createClient } = require('@supabase/supabase-js');
@@ -7,7 +8,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const URL_ = process.env.SB_URL;
+const URL_ = process.env.API_URL;
 const A = process.env.USER_A;
 const IMG = process.env.IMG_DIR;
 const PY = process.env.PYTHON;
@@ -20,7 +21,7 @@ function check(name, cond, extra) {
   else { failed++; console.log(`FAIL - ${name}${extra !== undefined ? ': ' + JSON.stringify(extra) : ''}`); }
 }
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
-const client = (token) => createClient(URL_, process.env.SB_ANON, {
+const client = (token) => createClient(URL_, process.env.API_ANON, {
   auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   global: token ? { headers: { Authorization: `Bearer ${token}` } } : {},
 });
@@ -40,10 +41,10 @@ const WEBP = { Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' };
 const NOWEBP = { Accept: 'image/png,image/jpeg,*/*' };
 
 async function main() {
-  const svc = client(process.env.SB_SERVICE).storage;
+  const svc = client(process.env.API_SERVICE).storage;
   const anon = client(null).storage;
-  const ua = client(process.env.SB_USER_A).storage;
-  const ub = client(process.env.SB_USER_B).storage;
+  const ua = client(process.env.API_USER_A).storage;
+  const ub = client(process.env.API_USER_B).storage;
   let r, res, info;
 
   r = await svc.createBucket('imgpub', { public: true });
@@ -74,7 +75,7 @@ async function main() {
 
   const pub = (n, transform, opts = {}) => svc.from('imgpub').getPublicUrl(n, { transform, ...opts }).data.publicUrl;
 
-  // ---------------- URLs as storage-js builds them
+  // ---------------- URLs as the client library builds them
   const u = pub('photo.jpg', { width: 100 });
   check('getPublicUrl with transform uses /render/image/public/',
     u.includes('/storage/v1/render/image/public/imgpub/photo.jpg?width=100'), u);
@@ -193,7 +194,7 @@ async function main() {
   check('download() with transform refused by RLS for another user', r.error && [400, 404].includes(r.error.status), r.error);
   r = await anon.from('imgpriv').download(`${A}/photo.jpg`, { transform: { width: 64 } });
   check('anon download() with transform refused', r.error && [400, 404].includes(r.error.status), r.error);
-  res = await get(`${URL_}/storage/v1/render/image/authenticated/imgpriv/${A}/photo.jpg?width=10`, { Authorization: `Bearer ${process.env.SB_EXPIRED}`, apikey: process.env.SB_ANON });
+  res = await get(`${URL_}/storage/v1/render/image/authenticated/imgpriv/${A}/photo.jpg?width=10`, { Authorization: `Bearer ${process.env.API_EXPIRED}`, apikey: process.env.API_ANON });
   check('expired JWT on render/image/authenticated -> 4xx', res.status >= 400 && res.status < 500, res.status);
   res = await get(`${URL_}/storage/v1/render/image/public/imgpriv/secret.png?width=10`);
   check('render/image/public on a private bucket -> 404', res.status === 404, res.status);

@@ -17,3 +17,10 @@ Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
 Portions Copyright (c) 1994, The Regents of the University of California
 
 See the COPYRIGHT file for the full PostgreSQL license text.
+
+Vector index access methods (src/backend/access/hnsw and
+src/backend/access/ivfflat) are ported from pgvector 0.8.7
+(https://github.com/pgvector/pgvector), released under the PostgreSQL License:
+
+Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+Portions Copyright (c) 1994, The Regents of the University of California

@@ -9,9 +9,10 @@ pg_restapi_sources = files(
   'restapi_otlp.c',
   'restapi_otlp_pb.c',
   'restapi_rpc.c',
-  'restapi_postgrest.c',
+  'restapi_rest.c',
   'restapi_pgrst_parse.c',
   'restapi_jwt.c',
+  'restapi_jwks.c',
   'restapi_functions.c',
   'restapi_storage.c',
   'restapi_s3.c',
@@ -19,7 +20,7 @@ pg_restapi_sources = files(
   'restapi_auth.c',
   'restapi_tls.c',
 )
-# Realtime (Supabase-compatible WebSocket endpoint)
+# Realtime (WebSocket endpoint)
 pg_restapi_sources += files(
   'restapi_ws.c',
   'restapi_ws_frame.c',
@@ -82,6 +83,7 @@ install_data(
   'pg_restapi--1.0.sql',
   'pg_restapi--1.0--1.1.sql',
   'pg_restapi--1.1--1.2.sql',
+  'pg_restapi--1.2--1.3.sql',
   kwargs: contrib_data_args,
 )
 
@@ -92,6 +94,7 @@ tests += {
   'regress': {
     'sql': [
       'pg_restapi',
+      'pg_restapi_jwks',
     ],
   },
 }

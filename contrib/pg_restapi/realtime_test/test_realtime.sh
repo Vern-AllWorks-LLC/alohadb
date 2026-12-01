@@ -1,6 +1,6 @@
 #!/bin/bash
-# End-to-end test of the Supabase-compatible Realtime endpoint of pg_restapi
-# (GET /realtime/v1/websocket) with the official @supabase/supabase-js client.
+# End-to-end test of the Realtime endpoint of pg_restapi
+# (GET /realtime/v1/websocket) with an unmodified JavaScript client library.
 #
 #   test_realtime.sh <http-port> [test-name]
 #
@@ -11,7 +11,7 @@
 #   pg_restapi.listen_address = '127.0.0.1'
 #   pg_restapi.default_role = ''
 #   pg_restapi.jwt_secret = '<at least 32 characters>'
-#   pg_restapi.jwt_roles = 'anon,authenticated'
+#   pg_restapi.jwt_roles = 'anon,authenticated,rt_other'
 #   pg_restapi.max_connections = 400          (the scale test opens 270 sockets)
 # PGHOST/PGPORT/PGUSER must reach it as a superuser (database postgres =
 # pg_restapi.database).  PGDATA_DIR (and PGLOG) enable the server restart

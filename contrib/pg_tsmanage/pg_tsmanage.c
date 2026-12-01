@@ -9,7 +9,6 @@
  *	  (retention) using standard PostgreSQL declarative partitioning.
  *
  *	  Uses standard PG declarative partitioning only.
- *	  pg_partman (PostgreSQL License, 2014) is prior art.
  *
  * Copyright (c) 2025, AlohaDB
  *

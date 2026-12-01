@@ -1,10 +1,10 @@
 // End-to-end tests of pg_auth's SMS providers, phone MFA and WebAuthn MFA
-// with the official supabase-js client.  Same server requirements as
+// with the js client library.  Same server requirements as
 // e2e.mjs (see run.sh); a fake SMS gateway (Twilio, Twilio Verify,
 // MessageBird, Vonage, Textlocal, signed webhook) listens on
 // SMS_FAKE_PORT (default: a free port) and WebAuthn ceremonies run against
 // a software authenticator through a navigator.credentials stub, so
-// supabase-js's own mfa.webauthn.register() / authenticate() are used.
+// the js client's own mfa.webauthn.register() / authenticate() are used.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -49,16 +49,16 @@ function memoryStorage() {
   return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: (k) => m.delete(k) };
 }
 function client() {
-  const sb = createClient(BASE, ANON, {
+  const cli = createClient(BASE, ANON, {
     auth: { storage: memoryStorage(), persistSession: true, autoRefreshToken: false, detectSessionInUrl: false },
   });
-  // auth-js runs WebAuthn ceremonies only where it sees a browser
-  const wa = sb.auth.mfa.webauthn;
+  // the js client runs WebAuthn ceremonies only where it sees a browser
+  const wa = cli.auth.mfa.webauthn;
   for (const k of ['register', 'authenticate', 'challenge']) {
     const f = wa[k];
     wa[k] = (...args) => asBrowser(() => f(...args));
   }
-  return sb;
+  return cli;
 }
 const admin = createClient(BASE, SERVICE, { auth: { persistSession: false, autoRefreshToken: false } });
 const uniq = () => crypto.randomUUID().slice(0, 8);
@@ -69,19 +69,19 @@ async function newUser() {
   const creds = { email: `mfa-${uniq()}@example.test`, password: 'correct horse 1' };
   const { error } = await admin.auth.admin.createUser({ ...creds, email_confirm: true });
   assert.equal(error, null);
-  const sb = client();
-  assert.equal((await sb.auth.signInWithPassword(creds)).error, null);
-  return { sb, creds };
+  const cli = client();
+  assert.equal((await cli.auth.signInWithPassword(creds)).error, null);
+  return { cli, creds };
 }
 async function signInAgain(creds) {
-  const sb = client();
-  assert.equal((await sb.auth.signInWithPassword(creds)).error, null);
-  return sb;
+  const cli = client();
+  assert.equal((await cli.auth.signInWithPassword(creds)).error, null);
+  return cli;
 }
-const aal = async (sb) => (await sb.auth.mfa.getAuthenticatorAssuranceLevel()).data;
-// the HTTP API exactly as auth-js calls it
-async function api(sb, method, path, body) {
-  const { data: { session } } = await sb.auth.getSession();
+const aal = async (cli) => (await cli.auth.mfa.getAuthenticatorAssuranceLevel()).data;
+// the HTTP API exactly as the js client calls it
+async function api(cli, method, path, body) {
+  const { data: { session } } = await cli.auth.getSession();
   const r = await fetch(`${BASE}/auth/v1${path}`, {
     method, headers: { apikey: ANON, authorization: `Bearer ${session.access_token}`, 'content-type': 'application/json' },
     body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
@@ -94,8 +94,8 @@ test('phone sign-in OTP through each SMS provider', async () => {
   for (const prov of ['twilio', 'messagebird', 'vonage', 'textlocal', 'webhook']) {
     configure({ sms_provider: prov });
     const phone = phoneNo();
-    const sb = client();
-    const sent = await sb.auth.signInWithOtp({ phone });
+    const cli = client();
+    const sent = await cli.auth.signInWithOtp({ phone });
     assert.equal(sent.error, null, `${prov}: ${sent.error?.message}`);
     const m = sms.last(phone);
     assert.equal(m?.provider, prov);
@@ -110,9 +110,9 @@ test('phone sign-in OTP through each SMS provider', async () => {
     } else {
       assert.equal(m.to.replace(/^\+/, ''), phone.slice(1));
     }
-    const wrong = await sb.auth.verifyOtp({ phone, token: m.code === '000000' ? '111111' : '000000', type: 'sms' });
+    const wrong = await cli.auth.verifyOtp({ phone, token: m.code === '000000' ? '111111' : '000000', type: 'sms' });
     assert.equal(wrong.error?.code, 'otp_expired');
-    const ok = await sb.auth.verifyOtp({ phone, token: m.code, type: 'sms' });
+    const ok = await cli.auth.verifyOtp({ phone, token: m.code, type: 'sms' });
     assert.equal(ok.error, null, `${prov}: ${ok.error?.message}`);
     assert.equal(ok.data.user.phone, phone.slice(1));
   }
@@ -132,12 +132,12 @@ test('SMS hook function and WhatsApp channel', async () => {
        GRANT EXECUTE ON FUNCTION public.test_sms_hook(text, text, text) TO auth_admin;`);
   configure({ sms_provider: 'hook', sms_hook: 'public.test_sms_hook' });
   const phone = phoneNo();
-  const sb = client();
-  assert.equal((await sb.auth.signInWithOtp({ phone, options: { channel: 'whatsapp' } })).error, null);
+  const cli = client();
+  assert.equal((await cli.auth.signInWithOtp({ phone, options: { channel: 'whatsapp' } })).error, null);
   const row = sql(`SELECT phone || '|' || body || '|' || kind FROM public.sms_sent WHERE phone LIKE '%${phone.slice(1)}'`);
   assert.match(row, new RegExp(`^whatsapp:\\${phone}\\|Your code is (\\d{6})\\|sms$`));
   const code = row.match(/(\d{6})\|sms$/)[1];
-  assert.equal((await sb.auth.verifyOtp({ phone, token: code, type: 'sms' })).error, null);
+  assert.equal((await cli.auth.verifyOtp({ phone, token: code, type: 'sms' })).error, null);
 
   configure({ sms_provider: 'twilio' });
   const p2 = phoneNo();
@@ -153,15 +153,15 @@ test('SMS hook function and WhatsApp channel', async () => {
 test('Twilio Verify: the provider makes and checks the code', async () => {
   configure({ sms_provider: 'twilio_verify' });
   const phone = phoneNo();
-  const sb = client();
-  assert.equal((await sb.auth.signInWithOtp({ phone })).error, null);
+  const cli = client();
+  assert.equal((await cli.auth.signInWithOtp({ phone })).error, null);
   const m = sms.last(phone);
   assert.equal(m.provider, 'twilio_verify');
   assert.equal(m.channel, 'sms');
   assert.equal(sql(`SELECT count(*) FROM auth.one_time_tokens WHERE relates_to = '${phone.slice(1)}' AND otp_hash IS NULL`), '1');
-  const wrong = await sb.auth.verifyOtp({ phone, token: m.code === '000000' ? '111111' : '000000', type: 'sms' });
+  const wrong = await cli.auth.verifyOtp({ phone, token: m.code === '000000' ? '111111' : '000000', type: 'sms' });
   assert.equal(wrong.error?.code, 'otp_expired');
-  const ok = await sb.auth.verifyOtp({ phone, token: m.code, type: 'sms' });
+  const ok = await cli.auth.verifyOtp({ phone, token: m.code, type: 'sms' });
   assert.equal(ok.error, null);
   configure({ sms_provider: 'twilio' });
 });
@@ -212,31 +212,31 @@ test('SMS provider failures, rate limit and secrets', async () => {
 
 // ---------------------------------------------------------------- phone MFA
 test('phone MFA: enroll, challenge, verify (aal2), list, unenroll', async () => {
-  const { sb, creds } = await newUser();
+  const { cli, creds } = await newUser();
   const phone = phoneNo();
-  const en = await sb.auth.mfa.enroll({ factorType: 'phone', phone, friendlyName: 'my phone' });
+  const en = await cli.auth.mfa.enroll({ factorType: 'phone', phone, friendlyName: 'my phone' });
   assert.equal(en.error, null);
   assert.equal(en.data.type, 'phone');
   assert.equal(en.data.phone, phone);
-  const ch = await sb.auth.mfa.challenge({ factorId: en.data.id, channel: 'sms' });
+  const ch = await cli.auth.mfa.challenge({ factorId: en.data.id, channel: 'sms' });
   assert.equal(ch.error, null);
   assert.equal(ch.data.type, 'phone');
   assert.ok(ch.data.expires_at > Date.now() / 1000);
   const m = sms.last(phone);
   assert.match(m.text, /^Your code is \d{6}$/);
-  const bad = await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: m.code === '000000' ? '111111' : '000000' });
+  const bad = await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: m.code === '000000' ? '111111' : '000000' });
   assert.equal(bad.error?.code, 'mfa_verification_failed');
-  const ok = await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: m.code });
+  const ok = await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: m.code });
   assert.equal(ok.error, null);
-  const level = await aal(sb);
+  const level = await aal(cli);
   assert.equal(level.currentLevel, 'aal2');
   assert.ok(level.currentAuthenticationMethods.some((x) => x.method === 'mfa/phone'));
   // a verified challenge cannot be used again
-  const again = await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: m.code });
+  const again = await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: m.code });
   assert.equal(again.error?.code, 'mfa_challenge_not_found');
-  const dup = await sb.auth.mfa.enroll({ factorType: 'phone', phone, friendlyName: 'again' });
+  const dup = await cli.auth.mfa.enroll({ factorType: 'phone', phone, friendlyName: 'again' });
   assert.equal(dup.error?.code, 'phone_exists');
-  const list = await sb.auth.mfa.listFactors();
+  const list = await cli.auth.mfa.listFactors();
   assert.equal(list.data.phone.length, 1);
   assert.equal(list.data.phone[0].phone, phone);
 
@@ -253,84 +253,84 @@ test('phone MFA: enroll, challenge, verify (aal2), list, unenroll', async () => 
   const third = await signInAgain(creds);
   assert.equal((await third.auth.mfa.enroll({ factorType: 'totp' })).error?.code, 'insufficient_aal');
   assert.equal((await third.auth.mfa.unenroll({ factorId: en.data.id })).error?.code, 'insufficient_aal');
-  assert.equal((await sb.auth.mfa.unenroll({ factorId: en.data.id })).error, null);
-  assert.equal((await sb.auth.mfa.listFactors()).data.phone.length, 0);
+  assert.equal((await cli.auth.mfa.unenroll({ factorId: en.data.id })).error, null);
+  assert.equal((await cli.auth.mfa.listFactors()).data.phone.length, 0);
   // an unenrolled factor cannot be challenged or verified
-  assert.equal((await sb.auth.mfa.challenge({ factorId: en.data.id })).error?.code, 'mfa_factor_not_found');
-  assert.equal((await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: '123456' })).error?.code, 'mfa_factor_not_found');
+  assert.equal((await cli.auth.mfa.challenge({ factorId: en.data.id })).error?.code, 'mfa_factor_not_found');
+  assert.equal((await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: '123456' })).error?.code, 'mfa_factor_not_found');
 });
 
 test('phone MFA limits: attempts, expiry, resend frequency, Twilio Verify, disabled', async () => {
-  const { sb } = await newUser();
+  const { cli } = await newUser();
   const phone = phoneNo();
-  const en = await sb.auth.mfa.enroll({ factorType: 'phone', phone });
+  const en = await cli.auth.mfa.enroll({ factorType: 'phone', phone });
   // otp_max_attempts wrong codes void the challenge
-  const ch = await sb.auth.mfa.challenge({ factorId: en.data.id });
+  const ch = await cli.auth.mfa.challenge({ factorId: en.data.id });
   const code = sms.last(phone).code;
   const wrong = code === '000000' ? '111111' : '000000';
   for (let i = 0; i < 5; i++) {
-    assert.equal((await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: wrong })).error?.code, 'mfa_verification_failed');
+    assert.equal((await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code: wrong })).error?.code, 'mfa_verification_failed');
   }
-  assert.equal((await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code })).error?.code, 'mfa_challenge_expired');
+  assert.equal((await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch.data.id, code })).error?.code, 'mfa_challenge_expired');
   // sms_otp_exp
   configure({ sms_otp_exp: '1' });
-  const ch2 = await sb.auth.mfa.challenge({ factorId: en.data.id });
+  const ch2 = await cli.auth.mfa.challenge({ factorId: en.data.id });
   await new Promise((r) => setTimeout(r, 2100));
-  assert.equal((await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch2.data.id, code: sms.last(phone).code })).error?.code, 'mfa_challenge_expired');
+  assert.equal((await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch2.data.id, code: sms.last(phone).code })).error?.code, 'mfa_challenge_expired');
   configure({ sms_otp_exp: null });
   // resend frequency (smtp_max_frequency, as for SMS sign-in codes)
   configure({ smtp_max_frequency: '60' });
-  assert.equal((await sb.auth.mfa.challenge({ factorId: en.data.id })).error?.code, 'over_sms_send_rate_limit');
+  assert.equal((await cli.auth.mfa.challenge({ factorId: en.data.id })).error?.code, 'over_sms_send_rate_limit');
   configure({ smtp_max_frequency: '0' });
   // Twilio Verify texts and checks the code
   configure({ sms_provider: 'twilio_verify' });
-  const ch3 = await sb.auth.mfa.challenge({ factorId: en.data.id });
+  const ch3 = await cli.auth.mfa.challenge({ factorId: en.data.id });
   assert.equal(sms.last(phone).provider, 'twilio_verify');
-  assert.equal((await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch3.data.id, code: wrong })).error?.code, 'mfa_verification_failed');
-  assert.equal((await sb.auth.mfa.verify({ factorId: en.data.id, challengeId: ch3.data.id, code: sms.last(phone).code })).error, null);
+  assert.equal((await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch3.data.id, code: wrong })).error?.code, 'mfa_verification_failed');
+  assert.equal((await cli.auth.mfa.verify({ factorId: en.data.id, challengeId: ch3.data.id, code: sms.last(phone).code })).error, null);
   configure({ sms_provider: 'twilio' });
   // disabled
-  const { sb: sb2 } = await newUser();
+  const { cli: sb2 } = await newUser();
   configure({ mfa_phone_enroll_enabled: 'false' });
   assert.equal((await sb2.auth.mfa.enroll({ factorType: 'phone', phone: phoneNo() })).error?.code, 'mfa_phone_enroll_not_enabled');
   configure({ mfa_phone_enroll_enabled: 'true', mfa_phone_verify_enabled: 'false' });
-  assert.equal((await sb.auth.mfa.challenge({ factorId: en.data.id })).error?.code, 'mfa_phone_verify_not_enabled');
+  assert.equal((await cli.auth.mfa.challenge({ factorId: en.data.id })).error?.code, 'mfa_phone_verify_not_enabled');
   configure({ mfa_phone_verify_enabled: 'true' });
   assert.equal((await sb2.auth.mfa.enroll({ factorType: 'phone', phone: 'not a number' })).error?.code, 'validation_failed');
 });
 
 test('TOTP challengeAndVerify', async () => {
-  const { sb } = await newUser();
-  const en = await sb.auth.mfa.enroll({ factorType: 'totp' });
-  const r = await sb.auth.mfa.challengeAndVerify({ factorId: en.data.id, code: totp(en.data.totp.secret) });
+  const { cli } = await newUser();
+  const en = await cli.auth.mfa.enroll({ factorType: 'totp' });
+  const r = await cli.auth.mfa.challengeAndVerify({ factorId: en.data.id, code: totp(en.data.totp.secret) });
   assert.equal(r.error, null);
-  assert.equal((await aal(sb)).currentLevel, 'aal2');
+  assert.equal((await aal(cli)).currentLevel, 'aal2');
 });
 
 // ---------------------------------------------------------------- WebAuthn MFA
-async function registerWebAuthn(sb, auth, name = `key-${uniq()}`) {
+async function registerWebAuthn(cli, auth, name = `key-${uniq()}`) {
   holder.current = auth;
-  const r = await sb.auth.mfa.webauthn.register({ friendlyName: name, webauthn: RP });
+  const r = await cli.auth.mfa.webauthn.register({ friendlyName: name, webauthn: RP });
   return r;
 }
-const webauthnFactor = async (sb) => (await sb.auth.mfa.listFactors()).data.webauthn[0];
+const webauthnFactor = async (cli) => (await cli.auth.mfa.listFactors()).data.webauthn[0];
 
-test('WebAuthn: register and authenticate with supabase-js (ES256, attestation none)', async () => {
-  const { sb, creds } = await newUser();
-  const stale = await sb.auth.mfa.enroll({ factorType: 'webauthn', friendlyName: 'never finished' });
+test('WebAuthn: register and authenticate with the js client (ES256, attestation none)', async () => {
+  const { cli, creds } = await newUser();
+  const stale = await cli.auth.mfa.enroll({ factorType: 'webauthn', friendlyName: 'never finished' });
   assert.equal(stale.error, null);
   const key = new SoftAuthenticator();
-  const reg = await registerWebAuthn(sb, key, 'yubikey');
+  const reg = await registerWebAuthn(cli, key, 'yubikey');
   assert.equal(reg.error, null, reg.error?.message);
   assert.ok(reg.data.access_token);
   const opts = key.lastOptions;
   assert.equal(opts.rp.id, 'localhost');
   assert.equal(opts.attestation, 'none');
   assert.deepEqual(opts.pubKeyCredParams.map((p) => p.alg), [-7, -8, -257]);
-  let level = await aal(sb);
+  let level = await aal(cli);
   assert.equal(level.currentLevel, 'aal2');
   assert.ok(level.currentAuthenticationMethods.some((x) => x.method === 'mfa/webauthn'));
-  const f = await webauthnFactor(sb);
+  const f = await webauthnFactor(cli);
   assert.equal(f.friendly_name, 'yubikey');
   assert.equal(f.status, 'verified');
   assert.equal(sql(`SELECT attestation_format || ',' || attestation_type || ',' || alg || ',' || sign_count
@@ -357,24 +357,24 @@ test('WebAuthn: register and authenticate with supabase-js (ES256, attestation n
   // ... nor complete a factor left unverified before the first one was verified
   holder.current = new SoftAuthenticator();
   assert.equal((await sb4.auth.mfa.webauthn.challenge({ factorId: stale.data.id, webauthn: RP })).error?.code, 'insufficient_aal');
-  assert.equal((await sb.auth.mfa.webauthn.challenge({ factorId: stale.data.id, webauthn: RP })).error, null);
+  assert.equal((await cli.auth.mfa.webauthn.challenge({ factorId: stale.data.id, webauthn: RP })).error, null);
   // the admin API lists it
   const listed = await admin.auth.admin.mfa.listFactors({ userId: reg.data.user.id });
   assert.equal(listed.data.factors[0].factor_type, 'webauthn');
-  assert.equal((await sb.auth.mfa.unenroll({ factorId: f.id })).error, null);
+  assert.equal((await cli.auth.mfa.unenroll({ factorId: f.id })).error, null);
   assert.equal(sql(`SELECT count(*) FROM auth.mfa_webauthn_credentials WHERE factor_id = '${f.id}'`), '0');
   // unenrolled: gone
-  assert.equal((await sb.auth.mfa.challenge({ factorId: f.id, webauthn: RP })).error?.code, 'mfa_factor_not_found');
+  assert.equal((await cli.auth.mfa.challenge({ factorId: f.id, webauthn: RP })).error?.code, 'mfa_factor_not_found');
 });
 
 test('WebAuthn: algorithms and attestation formats', async () => {
   for (const [alg, fmt] of [['EdDSA', 'none'], ['RS256', 'none'], ['ES256', 'packed-self'], ['EdDSA', 'packed-self'],
     ['RS256', 'packed-self'], ['ES256', 'packed'], ['RS256', 'packed'], ['ES256', 'fido-u2f']]) {
-    const { sb, creds } = await newUser();
+    const { cli, creds } = await newUser();
     const key = new SoftAuthenticator({ alg, fmt });
-    const reg = await registerWebAuthn(sb, key);
+    const reg = await registerWebAuthn(cli, key);
     assert.equal(reg.error, null, `${alg}/${fmt}: ${reg.error?.message}`);
-    const f = await webauthnFactor(sb);
+    const f = await webauthnFactor(cli);
     const row = sql(`SELECT attestation_format || ',' || attestation_type || ',' || alg FROM auth.mfa_webauthn_credentials WHERE factor_id = '${f.id}'`);
     const want = { none: 'none,none', 'packed-self': 'packed,self', packed: 'packed,basic', 'fido-u2f': 'fido-u2f,basic' }[fmt];
     assert.equal(row, `${want},${{ ES256: -7, EdDSA: -8, RS256: -257 }[alg]}`);
@@ -390,45 +390,45 @@ test('WebAuthn: rejected registrations', async () => {
     ['challenge', /challenge does not match/], ['origin', /origin .* not allowed/], ['rpIdHash', /rpIdHash/],
     ['noUP', /user presence/], ['type', /type is wrong/], ['crossOrigin', /cross-origin/], ['signature', /signature/],
   ];
-  const { sb } = await newUser();
+  const { cli } = await newUser();
   for (const [fault, msg] of cases) {
     const key = new SoftAuthenticator({ fmt: fault === 'signature' ? 'packed-self' : 'none' });
     key.fault = fault;
-    const r = await registerWebAuthn(sb, key, `bad-${fault}`);
+    const r = await registerWebAuthn(cli, key, `bad-${fault}`);
     assert.equal(r.error?.code, 'mfa_verification_failed', fault);
     assert.match(r.error.message, msg, fault);
   }
   // UV required by the server, not performed by the authenticator
   configure({ mfa_webauthn_user_verification: 'required' });
-  const r = await registerWebAuthn(sb, new SoftAuthenticator({ uv: false }), 'no-uv');
+  const r = await registerWebAuthn(cli, new SoftAuthenticator({ uv: false }), 'no-uv');
   assert.match(r.error?.message ?? '', /user verification/);
   configure({ mfa_webauthn_user_verification: 'preferred' });
   assert.equal(sql(`SELECT count(*) FROM auth.mfa_factors f JOIN auth.users u ON u.id = f.user_id
                     WHERE f.status = 'verified' AND f.factor_type = 'webauthn' AND f.friendly_name LIKE 'bad-%'`), '0');
   // the server refuses a client-chosen RP ID or origin it was not configured for
-  const en = await sb.auth.mfa.enroll({ factorType: 'webauthn', friendlyName: 'rp-check' });
-  const c1 = await sb.auth.mfa.challenge({ factorId: en.data.id, webauthn: { rpId: 'evil.example', rpOrigins: ['https://evil.example'] } });
+  const en = await cli.auth.mfa.enroll({ factorType: 'webauthn', friendlyName: 'rp-check' });
+  const c1 = await cli.auth.mfa.challenge({ factorId: en.data.id, webauthn: { rpId: 'evil.example', rpOrigins: ['https://evil.example'] } });
   assert.equal(c1.error?.code, 'validation_failed');
-  const c2 = await sb.auth.mfa.challenge({ factorId: en.data.id, webauthn: { rpId: 'localhost', rpOrigins: ['http://localhost:4000'] } });
+  const c2 = await cli.auth.mfa.challenge({ factorId: en.data.id, webauthn: { rpId: 'localhost', rpOrigins: ['http://localhost:4000'] } });
   assert.equal(c2.error?.code, 'validation_failed');
   // a credential can be registered once only (across users)
   const key = new SoftAuthenticator();
-  assert.equal((await registerWebAuthn(sb, key, 'mine')).error, null);
-  const { sb: other } = await newUser();
+  assert.equal((await registerWebAuthn(cli, key, 'mine')).error, null);
+  const { cli: other } = await newUser();
   const stolen = await registerWebAuthn(other, key, 'stolen');
   assert.match(stolen.error?.message ?? '', /already registered/);
   // disabled
-  const { sb: sb3 } = await newUser();
+  const { cli: sb3 } = await newUser();
   configure({ mfa_webauthn_enroll_enabled: 'false' });
   assert.equal((await sb3.auth.mfa.enroll({ factorType: 'webauthn', friendlyName: 'x' })).error?.code, 'mfa_webauthn_enroll_not_enabled');
   configure({ mfa_webauthn_enroll_enabled: 'true' });
 });
 
 test('WebAuthn: rejected assertions, replay and counter regression', async () => {
-  const { sb, creds } = await newUser();
+  const { cli, creds } = await newUser();
   const key = new SoftAuthenticator();
-  assert.equal((await registerWebAuthn(sb, key)).error, null);
-  const f = await webauthnFactor(sb);
+  assert.equal((await registerWebAuthn(cli, key)).error, null);
+  const f = await webauthnFactor(cli);
   const sb2 = await signInAgain(creds);
   holder.current = key;
   for (const [fault, msg] of [['challenge', /challenge/], ['origin', /origin/], ['rpIdHash', /rpIdHash/],
@@ -488,14 +488,14 @@ test('WebAuthn: rejected assertions, replay and counter regression', async () =>
 });
 
 test('WebAuthn: malformed and oversize input (fuzz)', async () => {
-  const { sb } = await newUser();
-  const en = await sb.auth.mfa.enroll({ factorType: 'webauthn', friendlyName: 'fuzz' });
+  const { cli } = await newUser();
+  const en = await cli.auth.mfa.enroll({ factorType: 'webauthn', friendlyName: 'fuzz' });
   const key = new SoftAuthenticator();
   holder.current = key;
   const b64 = (b) => Buffer.from(b).toString('base64url');
   // a valid registration response to mutate
   async function attempt(mutate) {
-    const ch = await api(sb, 'POST', `/factors/${en.data.id}/challenge`, { webauthn: RP });
+    const ch = await api(cli, 'POST', `/factors/${en.data.id}/challenge`, { webauthn: RP });
     assert.equal(ch.status, 200, JSON.stringify(ch.body));
     const pk = ch.body.webauthn.credential_options.publicKey;
     const cred = key.makeCredential({ ...pk, challenge: Buffer.from(pk.challenge, 'base64url'),
@@ -506,7 +506,7 @@ test('WebAuthn: malformed and oversize input (fuzz)', async () => {
     const body = { challenge_id: ch.body.id, webauthn: { type: 'create', ...RP,
       credential_response: { id: cred.id, rawId: cred.id, type: 'public-key', response } } };
     mutate(body.webauthn.credential_response.response, Buffer.from(cred.response.attestationObject), body);
-    return api(sb, 'POST', `/factors/${en.data.id}/verify`, body);
+    return api(cli, 'POST', `/factors/${en.data.id}/verify`, body);
   }
   const rnd = (n) => crypto.randomBytes(n);
   const mutations = [
@@ -555,7 +555,7 @@ test('WebAuthn: malformed and oversize input (fuzz)', async () => {
   // the server is still fine
   assert.equal((await fetch(`${BASE}/auth/v1/health`)).status, 200);
   // a huge body is refused before any crypto
-  const big = await api(sb, 'POST', `/factors/${en.data.id}/verify`, { challenge_id: crypto.randomUUID(),
+  const big = await api(cli, 'POST', `/factors/${en.data.id}/verify`, { challenge_id: crypto.randomUUID(),
     webauthn: { type: 'create', credential_response: { response: { attestationObject: 'A'.repeat(2_000_000) } } } });
   assert.ok(big.status >= 400 && big.status < 500, `HTTP ${big.status}`);
 });

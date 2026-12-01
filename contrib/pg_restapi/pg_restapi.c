@@ -11,8 +11,6 @@
  *	    PUT    -> UPDATE
  *	    DELETE -> DELETE
  *
- *	  Patent note: PostgREST (MIT, 2014) is extensive prior art.
- *
  * Copyright (c) 2025, AlohaDB
  *
  * IDENTIFICATION
@@ -71,10 +69,12 @@ char	   *restapi_functions_schema = NULL;
 char	   *restapi_jwt_aud = NULL;
 char	   *restapi_jwt_roles = NULL;
 int			restapi_jwt_leeway = 30;
+int			restapi_keepalive_timeout = 15;
+int			restapi_keepalive_requests = 1000;
 int			restapi_otlp_grpc_port = 0;
 int			restapi_max_connections = RESTAPI_DEFAULT_MAX_CONNECTIONS;
 
-/* PostgREST-compatible API (/rest/v1) */
+/* table REST API (/rest/v1) */
 char	   *restapi_rest_schemas = NULL;
 int			restapi_rest_max_rows = 1000;
 bool		restapi_rest_aggregates = false;
@@ -236,6 +236,9 @@ _PG_init(void)
 							GUC_UNIT_S,
 							NULL, NULL, NULL);
 
+	/* RS256 / ES256 public keys (restapi_jwks.c) */
+	restapi_jwks_define_gucs();
+
 	DefineCustomIntVariable("pg_restapi.otlp_grpc_port",
 							"TCP port for the OTLP/gRPC trace receiver (HTTP/2, over TLS when pg_restapi.ssl is on); 0 disables it.",
 							"Read when the background worker starts (server restart).  Listens "
@@ -256,9 +259,9 @@ _PG_init(void)
 
 	/* Storage API settings (pg_restapi.storage_*, restapi_storage.c) */
 	restapi_storage_define_gucs();
-	/* PostgREST-compatible API (/rest/v1, restapi_postgrest.c) */
+	/* table REST API (/rest/v1, restapi_rest.c) */
 	DefineCustomStringVariable("pg_restapi.rest_schemas",
-							   "Schemas exposed by the PostgREST-compatible API at /rest/v1 (comma-separated).",
+							   "Schemas exposed by the table REST API at /rest/v1 (comma-separated).",
 							   "The first is the default; Accept-Profile / Content-Profile select another.  "
 							   "Empty disables /rest/v1.",
 							   &restapi_rest_schemas,
@@ -267,7 +270,7 @@ _PG_init(void)
 							   GUC_LIST_INPUT,
 							   NULL, NULL, NULL);
 	DefineCustomIntVariable("pg_restapi.rest_max_rows",
-							"Maximum rows returned by one /rest/v1 read (PostgREST db-max-rows); 0 means no limit.",
+							"Maximum rows returned by one /rest/v1 read; 0 means no limit.",
 							NULL,
 							&restapi_rest_max_rows,
 							1000, 0, INT_MAX,
@@ -275,7 +278,7 @@ _PG_init(void)
 							0,
 							NULL, NULL, NULL);
 	DefineCustomBoolVariable("pg_restapi.rest_aggregates",
-							 "Allow aggregate functions (count(), col.sum(), ...) in /rest/v1 select= (PostgREST db-aggregates-enabled).",
+							 "Allow aggregate functions (count(), col.sum(), ...) in /rest/v1 select=.",
 							 NULL,
 							 &restapi_rest_aggregates,
 							 false,
@@ -293,6 +296,22 @@ _PG_init(void)
 							8,
 							100000,
 							PGC_SIGHUP,	/* see pg_restapi.otlp_grpc_port */
+							0,
+							NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_restapi.keepalive_timeout",
+							"How long an idle HTTP connection is kept open for its next request; 0 closes each connection after one response.",
+							NULL,
+							&restapi_keepalive_timeout,
+							15, 0, 3600,
+							PGC_SIGHUP,
+							GUC_UNIT_S,
+							NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_restapi.keepalive_requests",
+							"Maximum requests served on one HTTP connection before it is closed.",
+							NULL,
+							&restapi_keepalive_requests,
+							1000, 1, 1000000,
+							PGC_SIGHUP,
 							0,
 							NULL, NULL, NULL);
 	restapi_realtime_define_gucs();

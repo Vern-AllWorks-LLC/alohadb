@@ -1,12 +1,12 @@
 /*-------------------------------------------------------------------------
  *
  * restapi_pgrst.h
- *	  Parse trees for the PostgREST-compatible API (/rest/v1).
+ *	  Parse trees for the table REST API (/rest/v1).
  *
  *	  restapi_pgrst_parse.c turns the URL syntax (select=, filters, or=/and=
  *	  trees, order=, Prefer, Range) into these structures; it only uses
  *	  palloc and StringInfo so it can also be built standalone for fuzzing
- *	  (fuzz/pgrst_fuzz.c).  restapi_postgrest.c turns them into SQL.
+ *	  (fuzz/pgrst_fuzz.c).  restapi_rest.c turns them into SQL.
  *
  * Copyright (c) 2026, AlohaDB
  *

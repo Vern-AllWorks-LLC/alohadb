@@ -1,19 +1,18 @@
 /*-------------------------------------------------------------------------
  *
  * restapi_realtime.c
- *	  Supabase-Realtime-compatible channels over WebSocket for pg_restapi:
- *	  the Phoenix channel protocol as the supabase-js realtime client speaks
- *	  it, Broadcast and Presence.  Postgres Changes live in
+ *	  Realtime channels over WebSocket for pg_restapi: Phoenix channels
+ *	  over WebSocket as the JavaScript realtime client speaks them,
+ *	  Broadcast and Presence.  Postgres Changes live in
  *	  restapi_realtime_cdc.c, server-side broadcasts (realtime.send()) in
  *	  restapi_realtime_send.c.
  *
- *	  Written from the public Supabase Realtime protocol documentation, the
- *	  Phoenix channel message format and the frames the client sends; no
- *	  code of Supabase Realtime or realtime-js was used.
+ *	  Clean-room implementation written from public protocol documentation,
+ *	  the Phoenix channel message format and the frames the client sends.
  *
  *	  Wire format: with vsn=1.0.0 (the default) each text frame is a JSON
  *	  object {topic, event, payload, ref, join_ref}; with vsn=2.0.0 (what
- *	  current supabase-js uses) a JSON array [join_ref, ref, topic, event,
+ *	  current JavaScript clients use) a JSON array [join_ref, ref, topic, event,
  *	  payload], and broadcasts may also come as binary frames (type 0x03,
  *	  "user broadcast push"; relayed to other vsn 2 clients as type 0x04
  *	  when the payload is binary).
@@ -34,8 +33,8 @@
  *	  "exp" closes the channel when it passes unless refreshed with an
  *	  access_token message.
  *
- *	  Private channels (config.private = true) are authorised like
- *	  Supabase: by RLS policies on realtime.messages, evaluated for a probe
+ *	  Private channels (config.private = true) are authorised by RLS
+ *	  policies on realtime.messages, evaluated for a probe
  *	  row (topic, extension) with realtime.topic() returning the channel's
  *	  topic: SELECT rights let the channel receive broadcasts/presence,
  *	  INSERT rights let it send them.
@@ -97,7 +96,7 @@ void
 restapi_realtime_define_gucs(void)
 {
 	DefineCustomBoolVariable("pg_restapi.realtime",
-							 "Serve the Supabase-compatible Realtime endpoint (/realtime/v1/websocket).",
+							 "Serve the Realtime endpoint (/realtime/v1/websocket).",
 							 NULL, &rt_enabled, true, PGC_SIGHUP, 0,
 							 NULL, NULL, NULL);
 	DefineCustomStringVariable("pg_restapi.realtime_publication",

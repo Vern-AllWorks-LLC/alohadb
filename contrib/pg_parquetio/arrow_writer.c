@@ -5,9 +5,9 @@
  *	  ("Feather v2"), and arrow_ipc_stream(): return the same data as Arrow
  *	  IPC *stream* messages, one bytea per message.
  *
- *	  The IPC file format is what PyArrow (pyarrow.ipc.open_file /
- *	  pyarrow.memory_map), Polars, DuckDB, etc. can memory-map with zero
- *	  copy, so ML dataloaders can consume exports without an ETL step:
+ *	  The IPC file format is what standard Arrow readers can memory-map
+ *	  with zero copy, so ML dataloaders can consume exports without an
+ *	  ETL step:
  *
  *	    "ARROW1\0\0"
  *	    Schema message
@@ -1168,7 +1168,7 @@ write_arrow(PG_FUNCTION_ARGS)
  *
  * Returns the Arrow IPC stream: schema message, one row per record batch,
  * and the end-of-stream marker.  Concatenating the rows in order yields a
- * valid stream for pyarrow.ipc.open_stream() and friends.  No file access,
+ * valid stream for any Arrow IPC stream reader.  No file access,
  * so no special privileges are required; the query runs as the caller.
  */
 Datum

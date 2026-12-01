@@ -38,8 +38,8 @@
  *	  streaming reductions use textbook algorithms (running sums, and the
  *	  Welford / Chan et al. pairwise update for variance, 1962/1979).
  *	  Blocked matrix multiplication is likewise textbook.  Deliberately NOT
- *	  implemented: sparse fragment / tile-based layouts (TileDB style) and
- *	  overlapping-chunk schemes (SciDB "chunk overlap").
+ *	  implemented: sparse fragment / tile-based layouts and
+ *	  overlapping-chunk schemes.
  *
  * Copyright (c) 2026, AlohaDB
  *

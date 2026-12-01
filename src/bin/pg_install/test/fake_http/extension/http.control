@@ -1,2 +1,2 @@
-comment = 'stand-in for pgsql-http'
+comment = 'stand-in for an external http extension'
 default_version = '1.6'

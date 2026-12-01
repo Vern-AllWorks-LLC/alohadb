@@ -1,8 +1,8 @@
 /*-------------------------------------------------------------------------
  *
  * restapi_functions.c
- *	  HTTP-triggered functions: /functions/v1/<name> (the endpoint Supabase
- *	  clients call with functions.invoke()).
+ *	  HTTP-triggered functions: /functions/v1/<name> (the endpoint client
+ *	  libraries call with functions.invoke()).
  *
  *	  A request calls <pg_restapi.functions_schema>.<name>(request jsonb)
  *	  (dashes in <name> become underscores) as the authenticated role, in

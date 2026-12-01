@@ -498,7 +498,7 @@ SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"gra
 SELECT status, body ->> 'error_code' FROM authtest.call('POST', '/token', '{"grant_type": "id_token"}', '{}');
  status |     ?column?      
 --------+-------------------
-    400 | provider_disabled
+    400 | validation_failed
 (1 row)
 
 -- logout
@@ -860,7 +860,7 @@ SELECT name, kind, authorize_url, token_url, userinfo_url, scopes FROM auth.prov
 
 SELECT auth.set_provider('corp', 'c', 's', authorize_url => 'file:///etc/passwd', token_url => 'https://x/token');
 ERROR:  provider endpoints must be http(s) URLs
-CONTEXT:  PL/pgSQL function auth.set_provider(text,text,text,text,text,text,text,text,text,boolean,boolean,text) line 44 at RAISE
+CONTEXT:  PL/pgSQL function auth.set_provider(text,text,text,text,text,text,text,text,text,boolean,boolean,text,text,text[],boolean) line 47 at RAISE
 SET ROLE auth_admin;
 SELECT status, split_part(headers ->> 'Location', '?', 1),
        headers ->> 'Location' ~ 'code_challenge_method=S256' AS pkce, headers ->> 'Location' ~ 'state=[A-Za-z0-9_-]{43}' AS state

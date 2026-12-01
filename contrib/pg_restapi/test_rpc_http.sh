@@ -136,7 +136,7 @@ q "DROP TABLE IF EXISTS public.rpc_items; CREATE TABLE public.rpc_items (id int 
 check "table API with an API key" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KA" "$BASE/api/rpc_items/1")"
 check "table API without credentials" 403 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/rpc_items/1")"
 
-# ---- JWT (Supabase-style: apikey header + Authorization: Bearer <jwt>)
+# ---- JWT (apikey header + Authorization: Bearer <jwt>)
 q "ALTER EXTENSION pg_restapi UPDATE" >/dev/null
 q "ALTER SYSTEM SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'" >/dev/null
 q "SELECT pg_reload_conf()" >/dev/null

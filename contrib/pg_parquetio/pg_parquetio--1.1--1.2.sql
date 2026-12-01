@@ -38,7 +38,7 @@ AS 'MODULE_PATHNAME', 'arrow_ipc_stream';
 COMMENT ON FUNCTION write_parquet(text, text, text, integer) IS
     'Run a query and write its result to a Parquet file (compression snappy or none); returns rows written';
 COMMENT ON FUNCTION write_arrow(text, text, integer) IS
-    'Run a query and write its result to an Arrow IPC file (memory-mappable by PyArrow, Polars, DuckDB); returns rows written';
+    'Run a query and write its result to an Arrow IPC file (memory-mappable, readable without conversion); returns rows written';
 COMMENT ON FUNCTION arrow_ipc_stream(text, integer) IS
     'Run a query and return its result as Arrow IPC stream messages (schema, record batches, end-of-stream)';
 COMMENT ON FUNCTION read_parquet(text, jsonb) IS

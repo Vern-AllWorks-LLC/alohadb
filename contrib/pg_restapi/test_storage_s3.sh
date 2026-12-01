@@ -8,7 +8,7 @@
 # <python-venv> must have moto's server (python3 -m venv v && v/bin/pip
 # install "moto[server]").  The script starts moto_server on
 # 127.0.0.1:<s3-port>, points pg_restapi.storage_s3_* at it with ALTER
-# SYSTEM, runs the storage-js suite (test_storage_http.sh) with the s3
+# SYSTEM, runs the storage suite (test_storage_http.sh) with the s3
 # backend, then S3-specific checks (multipart objects, ranges, copy,
 # bulk delete, signature errors, garbage collection, S3 down or hanging),
 # and finally stops moto and resets the settings.  Same server
@@ -62,14 +62,14 @@ s3conf() {
 s3conf || exit 1
 check "the secret is never shown" "$(q 'SHOW pg_restapi.storage_s3_secret_access_key')" '********'
 
-# ---- the storage-js suite with the s3 backend (moto checks each signature)
+# ---- the storage suite with the s3 backend (moto checks each signature)
 S3_COUNT_CMD="$VENV/bin/python $DIR/s3_fake.py count $EP $BUCKET $PREFIX" \
   bash "$DIR/test_storage_http.sh" "$HTTP" "$NODE_MODULES" s3 || fail=1
 s3conf || exit 1      # test_storage_http.sh resets the backend
 
 # ---- S3-specific
-export SB_URL=${RESTAPI_URL:-http://127.0.0.1:$HTTP}   # https: also set NODE_EXTRA_CA_CERTS and CURL_CA_BUNDLE
-export SB_SERVICE=$(q "SELECT pg_restapi_jwt_sign(jsonb_build_object('role', 'service_role', 'exp', extract(epoch FROM now())::bigint + 3600))")
+export API_URL=${RESTAPI_URL:-http://127.0.0.1:$HTTP}   # https: also set NODE_EXTRA_CA_CERTS and CURL_CA_BUNDLE
+export API_SERVICE=$(q "SELECT pg_restapi_jwt_sign(jsonb_build_object('role', 'service_role', 'exp', extract(epoch FROM now())::bigint + 3600))")
 NODE_PATH=$NODE_MODULES node "$DIR/test_storage_s3.js" main || fail=1
 key=$(q "SELECT '$PREFIX' || substr(id::text, 1, 2) || '/' || id || '/' || version FROM storage.objects WHERE bucket_id = 's3only' AND name = 'mp.bin'")
 etag=$(fake etag "$key")
@@ -79,14 +79,14 @@ check "S3 keys match storage.objects rows" "$(fake count "$PREFIX")" "$nrows"
 
 # signature errors are not retryable and never reveal the secret
 s3conf "$EP" "wrong-secret-0123456789" || exit 1
-code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $SB_SERVICE" \
-  -H 'Content-Type: text/plain' --data 'x' "$SB_URL/storage/v1/object/s3only/badsig.txt")
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $API_SERVICE" \
+  -H 'Content-Type: text/plain' --data 'x' "$API_URL/storage/v1/object/s3only/badsig.txt")
 check "wrong secret: S3 refuses the signature -> 500" "$code" 500
 # virtual-hosted addressing (<bucket>.localhost resolves to the loopback)
 s3conf "http://localhost:$S3PORT" "$SK" 5s virtual || exit 1
-code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $SB_SERVICE" \
-  -H 'Content-Type: text/plain' --data 'virtual' "$SB_URL/storage/v1/object/s3only/virtual.txt")
-body=$(curl -s -H "Authorization: Bearer $SB_SERVICE" "$SB_URL/storage/v1/object/s3only/virtual.txt")
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $API_SERVICE" \
+  -H 'Content-Type: text/plain' --data 'virtual' "$API_URL/storage/v1/object/s3only/virtual.txt")
+body=$(curl -s -H "Authorization: Bearer $API_SERVICE" "$API_URL/storage/v1/object/s3only/virtual.txt")
 check "virtual-hosted style upload and download" "$code $body" "200 virtual"
 s3conf || exit 1
 key=$(q "SELECT '$PREFIX' || substr(id::text, 1, 2) || '/' || id || '/' || version FROM storage.objects WHERE bucket_id = 's3only' AND name = 'virtual.txt'")
@@ -120,7 +120,7 @@ HANG=$!
 sleep 0.5
 s3conf "$EP" "$SK" 2s || exit 1
 S3_STATE=hanging S3_MAX_MS=4000 NODE_PATH=$NODE_MODULES node "$DIR/test_storage_s3.js" down || fail=1
-code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Authorization: Bearer $SB_SERVICE" "$SB_URL/storage/v1/bucket")
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Authorization: Bearer $API_SERVICE" "$API_URL/storage/v1/bucket")
 check "the worker keeps serving after S3 timeouts" "$code" 200
 
 [ $fail = 0 ] && echo "ALL STORAGE S3 TESTS PASSED" || echo "STORAGE S3 TESTS FAILED"

@@ -121,12 +121,27 @@ export function totp(secret, t = Date.now(), stepOffset = 0) {
 // ---------------------------------------------------------------- fake OIDC provider
 // Authorization code flow with PKCE; /authorize approves at once as the
 // configured user.  Tokens are checked like a real provider would.
+// signIdToken(claims, {alg, kid}) makes ID tokens for signInWithIdToken,
+// signed with the RS256 ("rsa-1") or ES256 ("ec-1") key published at /jwks.
 export async function startOidcProvider({ clientId, clientSecret, user: initialUser }) {
   let user = initialUser;
   let issuer;
   const codes = new Map();
   const tokens = new Map();
   const b64u = (b) => Buffer.from(b).toString('base64url');
+  const keys = {
+    'rsa-1': { alg: 'RS256', ...crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }) },
+    'ec-1': { alg: 'ES256', ...crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }) },
+  };
+  const jwks = { keys: Object.entries(keys).map(([kid, k]) => ({ ...k.publicKey.export({ format: 'jwk' }), kid, alg: k.alg, use: 'sig' })) };
+  let jwksHits = 0;
+  const signIdToken = (claims, { alg = 'RS256', kid, key } = {}) => {
+    kid = kid ?? (alg === 'RS256' ? 'rsa-1' : 'ec-1');
+    const head = `${b64u(JSON.stringify({ alg, kid, typ: 'JWT' }))}.${b64u(JSON.stringify(claims))}`;
+    const priv = key ?? keys[alg === 'RS256' ? 'rsa-1' : 'ec-1'].privateKey;
+    const sig = crypto.sign('sha256', Buffer.from(head), alg === 'ES256' ? { key: priv, dsaEncoding: 'ieee-p1363' } : priv);
+    return `${head}.${b64u(sig)}`;
+  };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, issuer);
     let body = '';
@@ -135,7 +150,11 @@ export async function startOidcProvider({ clientId, clientSecret, user: initialU
       const json = (status, obj) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
       if (url.pathname === '/.well-known/openid-configuration') {
         return json(200, { issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`,
-          userinfo_endpoint: `${issuer}/userinfo`, response_types_supported: ['code'] });
+          userinfo_endpoint: `${issuer}/userinfo`, jwks_uri: `${issuer}/jwks`, response_types_supported: ['code'] });
+      }
+      if (url.pathname === '/jwks') {
+        jwksHits++;
+        return json(200, jwks);
       }
       if (url.pathname === '/authorize') {
         const p = url.searchParams;
@@ -177,7 +196,8 @@ export async function startOidcProvider({ clientId, clientSecret, user: initialU
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   issuer = `http://127.0.0.1:${server.address().port}`;
-  return { issuer, server, setUser: (u) => { user = u; }, close: () => server.close() };
+  return { issuer, server, setUser: (u) => { user = u; }, close: () => server.close(), signIdToken,
+           jwksHits: () => jwksHits };
 }
 
 // Follow redirects by hand (fetch with redirect: 'manual') until a URL

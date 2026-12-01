@@ -3,8 +3,7 @@
  * restapi_s3.c
  *	  Minimal S3 client for the Storage API's "s3" byte backend: AWS
  *	  Signature Version 4 (implemented here, on src/common's SHA-256 and
- *	  HMAC) over libcurl.  Works with AWS S3 and S3-compatible stores
- *	  (MinIO, Cloudflare R2, Ceph RGW, ...).
+ *	  HMAC) over libcurl.  Works with AWS S3 and S3-compatible stores.
  *
  *	  Written from the public Amazon S3 API reference and the Signature
  *	  Version 4 documentation.
@@ -119,12 +118,12 @@ restapi_s3_define_gucs(void)
 {
 	DefineCustomStringVariable("pg_restapi.storage_s3_endpoint",
 							   "S3 endpoint URL for storage_backend = s3 (empty: AWS, https://s3.<region>.amazonaws.com).",
-							   "For example http://127.0.0.1:9000 (MinIO) or https://<account>.r2.cloudflarestorage.com.",
+							   "For example http://127.0.0.1:9000 for a local S3-compatible server.",
 							   &s3_endpoint, "", PGC_SIGHUP, GUC_SUPERUSER_ONLY,
 							   NULL, NULL, NULL);
 	DefineCustomStringVariable("pg_restapi.storage_s3_region",
 							   "S3 region used for request signing.",
-							   "R2 uses \"auto\"; MinIO accepts any region, usually us-east-1.",
+							   "On AWS, the bucket's region; S3-compatible stores often accept any value (some expect \"auto\").",
 							   &s3_region, "us-east-1", PGC_SIGHUP, GUC_SUPERUSER_ONLY,
 							   NULL, NULL, NULL);
 	DefineCustomStringVariable("pg_restapi.storage_s3_bucket",

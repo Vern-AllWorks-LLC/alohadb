@@ -1,11 +1,11 @@
 /*-------------------------------------------------------------------------
  *
  * restapi_pgrst_parse.c
- *	  Parsers for the PostgREST-compatible URL syntax of /rest/v1.
+ *	  Parsers for the URL syntax of the table REST API at /rest/v1.
  *
- *	  Written from PostgREST's public documentation of the API (operators,
- *	  select= / order= grammar, logical trees, Prefer and Range headers);
- *	  no PostgREST code was used.  The parsers only build trees (see
+ *	  Clean-room implementation written from public API documentation
+ *	  (operators, select= / order= grammar, logical trees, Prefer and
+ *	  Range headers).  The parsers only build trees (see
  *	  restapi_pgrst.h); they never produce SQL, so a value cannot reach the
  *	  query text from here.  Errors are reported as "unexpected ...
  *	  expecting ..." strings (the "details" of a PGRST100 error).

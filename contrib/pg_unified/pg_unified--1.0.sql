@@ -3,9 +3,8 @@
 -- -------------------------------------------------------------------------
 -- pg_unified: unified streaming and batch query model
 --
--- Core claim matched (Ali Ghodsi / Databricks):
---   "you can reason about the semantics of streaming and non-streaming
---    in the same way"
+-- Goal: the semantics of streaming and non-streaming data can be reasoned
+-- about in the same way.
 --
 -- Implementation: each registered "unified source" gets a SQL VIEW that
 -- UNION ALLs its batch table with a stream event buffer.  Querying the
@@ -13,15 +12,13 @@
 -- stream events not yet flushed.  The query is identical whether data
 -- is at rest or actively streaming in.
 --
--- Patent-mitigation notes:
---   - Delta Lake (Databricks): patents US10977234, US11243946 cover the
---     log-structured merge-tree storage format and transaction log.
---     We use no log; batch data lives in an ordinary PostgreSQL table and
---     stream events in a simple buffer table.
---   - Spark Structured Streaming: patents cover the micro-batch execution
---     engine, stateful operator graphs, and watermark-based event-time
---     processing.  We implement none of these; our "unified" semantic is
---     a plain SQL UNION ALL view — prior art predates Spark by decades.
+-- Design notes:
+--   - There is no transaction log or log-structured storage format; batch
+--     data lives in an ordinary PostgreSQL table and stream events in a
+--     simple buffer table.
+--   - There is no micro-batch execution engine, stateful operator graph
+--     or watermark-based event-time processing; the "unified" semantic is
+--     a plain SQL UNION ALL view.
 --   - The jsonb_populate_record() approach for schema-mapping is a
 --     standard PostgreSQL built-in (since PG 9.3, 2013).
 -- -------------------------------------------------------------------------

@@ -1,8 +1,8 @@
-// supabase-js over HTTPS / WSS against pg_restapi with pg_restapi.ssl = on.
+// The JavaScript client library over HTTPS / WSS against pg_restapi with pg_restapi.ssl = on.
 // Run by test_tls_http.sh, which sets up the server, the objects and the
 // environment:
-//   SB_URL                https://127.0.0.1:<port>
-//   SB_ANON, SB_SERVICE   JWTs   SB_AUTH=1 when pg_auth is installed
+//   API_URL                https://127.0.0.1:<port>
+//   API_ANON, API_SERVICE   JWTs   API_AUTH=1 when pg_auth is installed
 //   NODE_EXTRA_CA_CERTS   the test CA (node verifies the server certificate)
 //   NODE_PATH             a node_modules with @supabase/supabase-js
 import { createRequire } from 'node:module';
@@ -12,9 +12,9 @@ import crypto from 'node:crypto';
 const require = createRequire(process.env.NODE_PATH ? process.env.NODE_PATH + '/' : import.meta.url);
 const { createClient } = require('@supabase/supabase-js');
 
-const URL_ = process.env.SB_URL;
-const ANON = process.env.SB_ANON;
-const SERVICE = process.env.SB_SERVICE;
+const URL_ = process.env.API_URL;
+const ANON = process.env.API_ANON;
+const SERVICE = process.env.API_SERVICE;
 const opts = { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   realtime: { params: { eventsPerSecond: 1000 } } };
 const anon = createClient(URL_, ANON, opts);
@@ -46,7 +46,7 @@ function subscribe(ch, ms = 8000) {
 async function main() {
   check('base URL is https', URL_.startsWith('https://'), URL_);
 
-  // ---------------- /rest/v1 (postgrest-js)
+  // ---------------- /rest/v1
   let r = await anon.from('tls_items').select('id,name').order('id');
   check('from().select() over https', !r.error && r.data.length === 3 && r.data[0].name === 'one', r.error || r.data);
   r = await service.from('tls_items').insert({ id: 10, name: 'ten' }).select();
@@ -59,7 +59,7 @@ async function main() {
   check('60 parallel requests', many.every((x) => !x.error && x.data.length === 3), many.find((x) => x.error));
 
   // ---------------- /auth/v1
-  if (process.env.SB_AUTH === '1') {
+  if (process.env.API_AUTH === '1') {
     const email = `tls-${crypto.randomUUID().slice(0, 8)}@example.test`;
     r = await service.auth.admin.createUser({ email, password: 'tls-pass-1234', email_confirm: true });
     check('auth.admin.createUser', !r.error && r.data.user && r.data.user.email === email, r.error);

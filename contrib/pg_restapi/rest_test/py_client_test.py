@@ -1,8 +1,7 @@
-"""End-to-end check of pg_restapi's /rest/v1 with the official supabase-py
-client (postgrest-py), unmodified.  Run by test_postgrest_http.sh after
-postgrest/setup.sql.
+"""End-to-end check of pg_restapi's /rest/v1 with an unmodified Python client
+library.  Run by test_rest_http.sh after rest_test/setup.sql.
 
-    python supabase_py_test.py <base-url> <anon-jwt> <alice-jwt> <service-jwt>
+    python py_client_test.py <base-url> <anon-jwt> <alice-jwt> <service-jwt>
 """
 import sys
 
@@ -56,7 +55,7 @@ def single():
 def single_error():
     try:
         anon.table("cities").select("id").single().execute()
-    except Exception as e:  # postgrest.exceptions.APIError
+    except Exception as e:  # the client library's APIError
         assert getattr(e, "code", None) == "PGRST116", e
         return
     raise AssertionError("no error")
@@ -110,5 +109,5 @@ for name, fn in [("select with embed", select_embed),
                  ("error shape", error_shape)]:
     test(name, fn)
 
-print(f"supabase-py: {passed} passed, {failed} failed")
+print(f"py client: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

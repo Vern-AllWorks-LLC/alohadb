@@ -5,9 +5,7 @@
 --
 -- Execution model: all Python runs inside PostgreSQL's built-in plpython3u
 -- language handler (in-process, no subprocess, no new runtime).
--- Python's exec() builtin dispatches user-supplied code strings — a
--- technique with prior art since Python 1.0 (1994), well outside any
--- patent window.
+-- Python's exec() builtin dispatches user-supplied code strings.
 -- -------------------------------------------------------------------------
 
 -- Environment registry: records which packages a script requires.
@@ -82,12 +80,10 @@ SELECT pg_catalog.pg_extension_config_dump('pg_python_executions_exec_id_seq', '
 --   - The value must be JSON-serialisable (or None).
 --   - import statements and helper definitions are allowed anywhere.
 --
--- Patent-mitigation note:
+-- Note:
 --   Using exec() to run dynamic code strings is a Python core-language
---   feature (Python 1.0, 1994). Delegating to plpython3u avoids any new
---   Python runtime; plpython3u has shipped with PostgreSQL since 8.1 (2005).
---   No Databricks/MLflow/notebook patents apply to this single-node,
---   in-process, SQL-managed execution model.
+--   feature. Delegating to plpython3u avoids any new Python runtime;
+--   plpython3u has shipped with PostgreSQL since 8.1 (2005).
 -- -------------------------------------------------------------------------
 CREATE FUNCTION pg_python_runner(p_code text, p_args_json text)
 RETURNS text

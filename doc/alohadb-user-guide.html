@@ -1056,7 +1056,7 @@ SELECT python_exec('calc_discount', '{"price": 250.00, "rate": 0.15}');
 <!-- ================================================================ -->
 <h2 id="ext-unified">pg_unified <span class="badge">v1.0</span></h2>
 
-<p>Unified streaming and batch semantics. Streaming events land in an in-database buffer and are exposed through a dynamic <code>UNION ALL</code> view that combines the batch table with unflushed events. No Spark, Delta Lake, or Databricks-specific code.</p>
+<p>Unified streaming and batch semantics. Streaming events land in an in-database buffer and are exposed through a dynamic <code>UNION ALL</code> view that combines the batch table with unflushed events.</p>
 
 <h3>Install</h3>
 <pre><code>CREATE EXTENSION pg_unified;</code></pre>
@@ -1377,7 +1377,7 @@ END $$;</code></pre>
     <tr><td><code>pg_columnar</code></td><td>Column-oriented storage via custom access method</td></tr>
     <tr><td><code>pg_cronjobs</code></td><td>Background cron job scheduler with standard cron syntax</td></tr>
     <tr><td><code>pg_distributed</code></td><td>Horizontal sharding and distributed query execution</td></tr>
-    <tr><td><code>pg_federated</code></td><td>Query external databases (MySQL, SQLite, REST APIs) via FDW</td></tr>
+    <tr><td><code>pg_federated</code></td><td>Query external data sources and REST APIs via FDW</td></tr>
     <tr><td><code>pg_gpu</code></td><td>GPU-accelerated aggregates via CUDA/ROCm</td></tr>
     <tr><td><code>pg_gql</code></td><td>Auto-generate a GraphQL API from table schemas</td></tr>
     <tr><td><code>pg_http</code></td><td>Make outbound HTTP/HTTPS requests from SQL</td></tr>
@@ -1386,13 +1386,13 @@ END $$;</code></pre>
     <tr><td><code>pg_learned_stats</code></td><td>Learned cardinality estimator for query planning</td></tr>
     <tr><td><code>pg_nl2sql</code></td><td>Natural-language to SQL translation using LLM integration</td></tr>
     <tr><td><code>pg_nosql</code></td><td>Document-store API over PostgreSQL JSONB tables</td></tr>
-    <tr><td><code>pg_pool</code></td><td>Built-in connection pooler (PgBouncer-compatible)</td></tr>
+    <tr><td><code>pg_pool</code></td><td>Built-in connection pooler</td></tr>
     <tr><td><code>pg_query_store</code></td><td>Query performance history and plan capture</td></tr>
     <tr><td><code>pg_queue</code></td><td>Durable transactional job queue</td></tr>
     <tr><td><code>pg_ratelimit</code></td><td>Per-role rate limiting on query throughput</td></tr>
     <tr><td><code>pg_realtime</code></td><td>WebSocket-based live query subscriptions</td></tr>
     <tr><td><code>pg_remote_config</code></td><td>Dynamic configuration management via SQL tables</td></tr>
-    <tr><td><code>pg_restapi</code></td><td>Auto-generated REST API over tables (PostgREST-compatible)</td></tr>
+    <tr><td><code>pg_restapi</code></td><td>Auto-generated REST API over tables</td></tr>
     <tr><td><code>pg_scale</code></td><td>Read replica management and automatic query routing</td></tr>
     <tr><td><code>pg_schema_change</code></td><td>Online schema migrations with zero downtime</td></tr>
     <tr><td><code>pg_ftsearch</code></td><td>Full-text search with BM25 ranking and multi-language support</td></tr>

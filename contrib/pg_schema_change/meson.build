@@ -20,5 +20,6 @@ contrib_targets += pg_schema_change
 install_data(
   'pg_schema_change.control',
   'pg_schema_change--1.0.sql',
+  'pg_schema_change--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )

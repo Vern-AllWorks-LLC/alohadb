@@ -6,6 +6,7 @@
 install_data(
   'pg_storage.control',
   'pg_storage--1.0.sql',
+  'pg_storage--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )
 

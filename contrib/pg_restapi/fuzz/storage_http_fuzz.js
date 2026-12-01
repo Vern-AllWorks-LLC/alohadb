@@ -3,12 +3,12 @@
 // strings, Range / Upload-* / x-metadata headers, JSON and multipart
 // bodies.  Fails on any 5xx answer or a dropped connection.
 //
-//   SB_URL=http://127.0.0.1:PORT SB_TOKEN=<jwt> node storage_http_fuzz.js <iterations> [seed]
+//   API_URL=http://127.0.0.1:PORT API_TOKEN=<jwt> node storage_http_fuzz.js <iterations> [seed]
 'use strict';
 const http = require('http');
 
-const base = new URL(process.env.SB_URL);
-const token = process.env.SB_TOKEN;
+const base = new URL(process.env.API_URL);
+const token = process.env.API_TOKEN;
 const iters = parseInt(process.argv[2] || '2000', 10);
 let seed = parseInt(process.argv[3] || '1', 10) >>> 0 || 1;
 function rnd(n) { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed % n; }

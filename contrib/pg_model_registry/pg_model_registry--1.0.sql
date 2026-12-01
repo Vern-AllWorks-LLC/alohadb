@@ -4,15 +4,14 @@
 -- pg_model_registry: ML model versioning, deployment, experiment tracking
 --
 -- Integrates with pg_inference (loads ONNX models on deploy).
--- Uses standard PostgreSQL versioned tables; no proprietary MLflow or
--- Databricks-specific algorithms.
+-- Uses standard PostgreSQL versioned tables.
 -- -----------------------------------------------------------------------
 
 -- Model catalog
 CREATE TABLE pg_model_registry_models (
     model_id        bigserial   PRIMARY KEY,
     model_name      text        NOT NULL UNIQUE,
-    framework       text        NOT NULL DEFAULT 'onnx',  -- 'onnx' | 'sklearn' | 'pytorch' | etc.
+    framework       text        NOT NULL DEFAULT 'onnx',  -- model format/framework name, e.g. 'onnx'
     description     text,
     tags            jsonb       NOT NULL DEFAULT '{}',
     created_by      text        NOT NULL DEFAULT current_user,

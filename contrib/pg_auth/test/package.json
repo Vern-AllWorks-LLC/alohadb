@@ -2,7 +2,7 @@
   "name": "pg-auth-e2e",
   "private": true,
   "type": "module",
-  "description": "End-to-end tests of pg_auth (/auth/v1 in pg_restapi) with the official Supabase clients",
+  "description": "End-to-end tests of pg_auth (/auth/v1 in pg_restapi) with standard client libraries",
   "scripts": {
     "test": "node --test --test-concurrency=1 e2e.mjs"
   },

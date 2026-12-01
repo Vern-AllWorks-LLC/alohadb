@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * restapi_image.c
- *	  Storage API image transformations (Supabase "render/image"):
+ *	  Storage API image transformations ("render/image"):
  *	  parameters, settings, output format choice and a small cache of
  *	  results.  Access control and routing stay in restapi_storage.c; the
  *	  codecs and resampling are in restapi_image_codec.c.

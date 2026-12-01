@@ -1,6 +1,6 @@
 #!/bin/bash
 # End-to-end test of Storage image transformations (/storage/v1/render/image,
-# transform options) with the official @supabase/supabase-js client.
+# transform options) with an unmodified JavaScript client library.
 #
 #   test_storage_image.sh <http-port> <node_modules-dir> <python>
 #
@@ -36,18 +36,18 @@ q "CREATE POLICY buckets_read ON storage.buckets FOR SELECT TO anon, authenticat
 USER_A=11111111-1111-4111-8111-111111111111
 USER_B=22222222-2222-4222-8222-222222222222
 tok() { q "SELECT pg_restapi_jwt_sign(jsonb_build_object('role', '$1', 'sub', '$2', 'exp', extract(epoch FROM now())::bigint + $3))"; }
-export SB_URL=${RESTAPI_URL:-http://127.0.0.1:$HTTP}   # https: also set NODE_EXTRA_CA_CERTS and CURL_CA_BUNDLE
-export SB_ANON=$(tok anon '' 3600)
-export SB_SERVICE=$(tok service_role '' 3600)
-export SB_USER_A=$(tok authenticated $USER_A 3600)
-export SB_USER_B=$(tok authenticated $USER_B 3600)
-export SB_EXPIRED=$(tok authenticated $USER_A -3600)
+export API_URL=${RESTAPI_URL:-http://127.0.0.1:$HTTP}   # https: also set NODE_EXTRA_CA_CERTS and CURL_CA_BUNDLE
+export API_ANON=$(tok anon '' 3600)
+export API_SERVICE=$(tok service_role '' 3600)
+export API_USER_A=$(tok authenticated $USER_A 3600)
+export API_USER_B=$(tok authenticated $USER_B 3600)
+export API_EXPIRED=$(tok authenticated $USER_A -3600)
 export USER_A USER_B IMG_DIR PYTHON
 
 NODE_PATH=$NODE_MODULES node "$HERE/test_storage_image.js" || fail=1
 
 # ---- settings
-url="$SB_URL/storage/v1/render/image/public/imgpub/photo.jpg?width=10"
+url="$API_URL/storage/v1/render/image/public/imgpub/photo.jpg?width=10"
 status() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
 setting() { q "ALTER SYSTEM SET $1" && q "SELECT pg_reload_conf()" >/dev/null; sleep 1; }
 reset_settings() {
@@ -63,14 +63,14 @@ expect() { # name expected actual
 setting "pg_restapi.storage_image_transformation = off"
 expect "transformations disabled -> 501" 501 "$(status "$url&x=1")"
 expect "plain public download still works when disabled" 200 \
-  "$(status "$SB_URL/storage/v1/object/public/imgpub/photo.jpg")"
+  "$(status "$API_URL/storage/v1/object/public/imgpub/photo.jpg")"
 reset_settings
 setting "pg_restapi.storage_image_max_source_size = '1kB'"
 expect "object above storage_image_max_source_size -> 413" 413 "$(status "${url}1")"
 reset_settings
 setting "pg_restapi.storage_image_max_megapixels = 1"
 expect "3000x2000 above storage_image_max_megapixels = 1 -> 413" 413 \
-  "$(status "$SB_URL/storage/v1/render/image/public/imgpub/big.jpg?width=10&x=3")"
+  "$(status "$API_URL/storage/v1/render/image/public/imgpub/big.jpg?width=10&x=3")"
 reset_settings
 setting "pg_restapi.storage_image_cache_size = 0"
 expect "works without the cache" 200 "$(status "$url&x=4")"

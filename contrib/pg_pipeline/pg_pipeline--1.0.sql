@@ -3,9 +3,7 @@
 -- -----------------------------------------------------------------------
 -- pg_pipeline: DAG-based ETL pipeline orchestration
 --
--- Patent-mitigation: DAG scheduling uses Kahn's topological sort (1962).
--- Dependency-graph state machines predate modern workflow patents by
--- decades. No Airflow, Prefect, or Databricks-specific algorithms used.
+-- DAG scheduling uses Kahn's topological sort (1962).
 -- -----------------------------------------------------------------------
 
 -- Pipeline definitions

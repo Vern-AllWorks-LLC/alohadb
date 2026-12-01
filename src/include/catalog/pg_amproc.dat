@@ -2024,7 +2024,7 @@
 { amprocfamily => 'brin/box_inclusion_ops', amproclefttype => 'box',
   amprocrighttype => 'box', amprocnum => '13', amproc => 'box_contain' },
 
-# hnsw / ivfflat support functions (same as pgvector's operator classes)
+# hnsw / ivfflat support functions
 { amprocfamily => 'hnsw/vector_l2_ops', amproclefttype => 'vector',
   amprocrighttype => 'vector', amprocnum => '1',
   amproc => 'vector_l2_squared_distance' },

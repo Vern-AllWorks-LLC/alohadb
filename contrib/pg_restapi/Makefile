@@ -12,15 +12,16 @@ OBJS = \
 	restapi_otlp_pb.o \
 	restapi_rpc.o \
 	restapi_jwt.o \
+	restapi_jwks.o \
 	restapi_functions.o \
 	restapi_storage.o \
 	restapi_s3.o \
 	restapi_multipart.o \
-	restapi_postgrest.o \
+	restapi_rest.o \
 	restapi_pgrst_parse.o \
 	restapi_auth.o \
 	restapi_tls.o
-# Realtime (Supabase-compatible WebSocket endpoint)
+# Realtime (WebSocket endpoint)
 OBJS += \
 	restapi_ws.o \
 	restapi_ws_frame.o \
@@ -53,10 +54,11 @@ endif
 endif
 
 EXTENSION = pg_restapi
-DATA = pg_restapi--1.0.sql pg_restapi--1.0--1.1.sql pg_restapi--1.1--1.2.sql
+DATA = pg_restapi--1.0.sql pg_restapi--1.0--1.1.sql pg_restapi--1.1--1.2.sql \
+	pg_restapi--1.2--1.3.sql
 PGFILEDESC = "pg_restapi - auto-generated REST API with HTTP background worker"
 
-REGRESS = pg_restapi
+REGRESS = pg_restapi pg_restapi_jwks
 
 # libcurl (optional): the S3 byte backend of the Storage API.  Expanded
 # lazily: with_libcurl comes from Makefile.global, included below.

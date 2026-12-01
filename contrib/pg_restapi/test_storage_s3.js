@@ -1,12 +1,12 @@
 // S3-specific checks of the Storage API's s3 byte backend, run by
-// test_storage_s3.sh after the storage-js suite (test_storage_http.js).
+// test_storage_s3.sh after the storage suite (test_storage_http.js).
 //   node test_storage_s3.js main    multipart objects, ranges, copy, move, bulk remove
 //   node test_storage_s3.js down    S3 unreachable or hanging: 503 within the timeout
 'use strict';
 const { createClient } = require('@supabase/supabase-js');
 const crypto = require('crypto');
 
-const URL_ = process.env.SB_URL;
+const URL_ = process.env.API_URL;
 let failed = 0;
 let passed = 0;
 function check(name, cond, extra) {
@@ -14,10 +14,10 @@ function check(name, cond, extra) {
   else { failed++; console.log(`FAIL - ${name}${extra !== undefined ? ': ' + JSON.stringify(extra) : ''}`); }
 }
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
-const svc = createClient(URL_, process.env.SB_SERVICE, {
+const svc = createClient(URL_, process.env.API_SERVICE, {
   auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
 }).storage;
-const authz = { Authorization: `Bearer ${process.env.SB_SERVICE}`, apikey: process.env.SB_SERVICE };
+const authz = { Authorization: `Bearer ${process.env.API_SERVICE}`, apikey: process.env.API_SERVICE };
 async function bytes(blob) { return Buffer.from(await blob.arrayBuffer()); }
 
 async function main() {

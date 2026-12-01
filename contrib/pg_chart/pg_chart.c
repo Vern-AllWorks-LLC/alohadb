@@ -5,9 +5,7 @@
  *
  *    Renders bar, line, pie, scatter, and area charts as inline SVG text
  *    from arbitrary SELECT statements. No external dependencies.
- *
- *    Prior art: gnuplot (1986), GD library (1994), SVG W3C standard (2001),
- *    Oracle APEX charting (2004), Grafana (2014), pgSVG, pg_svg.
+ *    Output follows the W3C SVG standard.
  *
  * Copyright (c) 2026, OpenCAN / AlohaDB
  *
