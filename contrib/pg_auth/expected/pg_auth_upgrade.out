@@ -22,7 +22,7 @@ ALTER EXTENSION pg_auth UPDATE;
 SELECT extname, extversion FROM pg_extension WHERE extname IN ('pg_auth', 'pg_restapi') ORDER BY 1;
   extname   | extversion 
 ------------+------------
- pg_auth    | 1.1
+ pg_auth    | 1.2
  pg_restapi | 1.3
 (2 rows)
 
