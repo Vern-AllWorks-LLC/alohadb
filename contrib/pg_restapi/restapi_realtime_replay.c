@@ -143,7 +143,16 @@ store_xact(void *arg)
 	vals[2] = CStringGetTextDatum(s->event);
 	vals[3] = CStringGetTextDatum(s->payload);
 	vals[4] = Int64GetDatum(s->ttl_s);
-	/* as the worker: the channel's INSERT rights were checked at join */
+
+	/*
+	 * As the sender (its role, claims and realtime.topic()), so that the
+	 * INSERT policies of realtime.messages check the row actually stored:
+	 * the join only probed a placeholder row, and a policy may look at
+	 * event or payload.
+	 */
+	SPI_execute_with_args("SELECT pg_catalog.set_config('realtime.topic', $1, true)",
+						  1, &types[1], &vals[1], NULL, false, 1);
+	rt_set_identity(s->ch->role, s->ch->claims);
 	if (SPI_execute_with_args("INSERT INTO realtime.messages "
 							  "(id, topic, extension, event, payload, private, expires_at) "
 							  "VALUES ($1::uuid, $2, 'broadcast', $3, $4::jsonb, true, "

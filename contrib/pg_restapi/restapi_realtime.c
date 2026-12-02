@@ -182,6 +182,8 @@ struct RtTopic
 };
 
 static bool rt_json_depth_ok(const char *s, size_t len);
+
+#define RT_MAX_PG_CHANGES_PER_CHANNEL	100
 static MemoryContext RealtimeContext = NULL;
 static MemoryContext rt_msg_cxt = NULL;
 static dlist_head rt_clients = DLIST_STATIC_INIT(rt_clients);
@@ -759,10 +761,26 @@ rt_authenticate(const char *token, MemoryContext cxt, char **role, char **claims
 static void
 rt_set_channel_identity(RtChannel *ch, char *role, char *claims, int64 exp)
 {
+	char	   *old_role = ch->role;
+	char	   *old_claims = ch->claims;
+	char	   *old_ident = ch->ident;
+
 	ch->role = role;
 	ch->claims = claims;
 	ch->ident = MemoryContextStrdup(ch->cxt, psprintf("%s\n%s", role, claims));
 	ch->token_exp = exp;
+
+	/*
+	 * The previous identity (a token refresh): free it, or every
+	 * access_token message would grow the channel's memory for as long
+	 * as the connection lasts.  Nothing else keeps these pointers.
+	 */
+	if (old_role && old_role != role)
+		pfree(old_role);
+	if (old_claims && old_claims != claims)
+		pfree(old_claims);
+	if (old_ident)
+		pfree(old_ident);
 }
 
 static void
@@ -1058,6 +1076,18 @@ rt_handle_join(RtClient *c, const char *join_ref, const char *ref,
 		JsonbContainer *arr = pcv.val.binary.data;
 		int			n = JsonContainerSize(arr);
 
+		/*
+		 * Each entry costs catalog lookups at the join and work for every
+		 * change afterwards: bound them per channel.
+		 */
+		if (n > RT_MAX_PG_CHANGES_PER_CHANNEL)
+		{
+			rt_reply_error(c, join_ref, ref, topic, "reason",
+						   psprintf("too many postgres_changes entries (at most %d per channel)",
+									RT_MAX_PG_CHANGES_PER_CHANNEL));
+			MemoryContextDelete(ch->cxt);
+			return;
+		}
 		for (int i = 0; i < n; i++)
 		{
 			JsonbValue *e = getIthJsonbValueFromContainer(arr, i);

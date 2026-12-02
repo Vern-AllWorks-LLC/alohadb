@@ -54,6 +54,7 @@ DROP POLICY IF EXISTS rt_read ON realtime.messages;
 DROP POLICY IF EXISTS rt_write ON realtime.messages;
 DROP POLICY IF EXISTS rt_replay_read ON realtime.messages;
 DROP POLICY IF EXISTS rt_replay_write ON realtime.messages;
+DROP POLICY IF EXISTS rt_no_forged ON realtime.messages;
 CREATE POLICY rt_read ON realtime.messages FOR SELECT TO authenticated
     USING (realtime.topic() = 'private-shared'
            OR realtime.topic() LIKE 'private-' || current_setting('request.jwt.claim.sub', true) || '%');
@@ -66,6 +67,9 @@ CREATE POLICY rt_replay_read ON realtime.messages FOR SELECT TO authenticated
     USING (realtime.topic() LIKE 'replay-room%'
            AND (event IS DISTINCT FROM 'secret'
                 OR current_setting('request.jwt.claim.sub', true) = 'alice'));
+-- a restrictive policy on the stored content (event), not just the topic
+CREATE POLICY rt_no_forged ON realtime.messages AS RESTRICTIVE FOR INSERT TO authenticated
+    WITH CHECK (event IS DISTINCT FROM 'forged');
 CREATE POLICY rt_replay_write ON realtime.messages FOR INSERT TO authenticated
     WITH CHECK (realtime.topic() LIKE 'replay-room%'
                 AND current_setting('request.jwt.claim.sub', true) = 'alice');
