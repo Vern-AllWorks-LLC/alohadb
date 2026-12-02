@@ -673,6 +673,19 @@ check_request(RestApiH2 *h2, H2Stream *s)
  * pg_restapi.max_body_size on the gRPC message and a per-connection cap on
  * buffered bytes.  Returns false if the stream was answered.
  */
+/* the message for an oversized gRPC message, in the scratch context (not
+ * the connection's, where it would stay until the connection closes) */
+static char *
+body_too_large_msg(RestApiH2 *h2)
+{
+	MemoryContext old = MemoryContextSwitchTo(h2->scratch);
+	char	   *msg = psprintf("gRPC message exceeds pg_restapi.max_body_size (%d kB)",
+							   restapi_max_body_size);
+
+	MemoryContextSwitchTo(old);
+	return msg;
+}
+
 static bool
 body_append(RestApiH2 *h2, H2Stream *s, const uint8 *data, int n)
 {
@@ -682,9 +695,7 @@ body_append(RestApiH2 *h2, H2Stream *s, const uint8 *data, int n)
 		return true;
 	if ((int64) s->body_len + n > limit)
 	{
-		h2_respond(h2, s, 200, GRPC_RESOURCE_EXHAUSTED,
-				   psprintf("gRPC message exceeds pg_restapi.max_body_size (%d kB)",
-							restapi_max_body_size));
+		h2_respond(h2, s, 200, GRPC_RESOURCE_EXHAUSTED, body_too_large_msg(h2));
 		return false;
 	}
 	if (h2->buffered + n > 2 * limit)
@@ -713,9 +724,7 @@ body_append(RestApiH2 *h2, H2Stream *s, const uint8 *data, int n)
 	if (s->body_len >= 5 &&
 		get32((const uint8 *) s->body + 1) > (uint32) RESTAPI_MAX_BODY_BYTES())
 	{
-		h2_respond(h2, s, 200, GRPC_RESOURCE_EXHAUSTED,
-				   psprintf("gRPC message exceeds pg_restapi.max_body_size (%d kB)",
-							restapi_max_body_size));
+		h2_respond(h2, s, 200, GRPC_RESOURCE_EXHAUSTED, body_too_large_msg(h2));
 		return false;
 	}
 	return true;
