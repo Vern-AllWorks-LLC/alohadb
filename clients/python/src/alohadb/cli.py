@@ -1,4 +1,4 @@
-"""alohadb command-line tool: migrations, TypeScript type generation, API keys.
+"""alohadb command-line tool: migrations, schema diff, TypeScript types, API keys, local stack.
 
     alohadb migration new <name>              create migrations/<timestamp>_<name>.sql
     alohadb migration up [--dry-run]          apply pending migrations, in order
@@ -6,6 +6,13 @@
     alohadb migration repair <version> --status applied|reverted
     alohadb gen types typescript [--schema public ...] [--out database.types.ts]
     alohadb gen keys [--years 10]             sign anon and service_role keys
+    alohadb start | stop [--remove-data] | status
+                                              local development stack (docker or podman compose)
+    alohadb db diff [--schema public ...] [--shadow-db URL] [--name NAME] [--stdout]
+                                              write a migration with what the database has
+                                              and the migrations do not
+    alohadb db push [--db-url URL] [--dry-run]
+                                              apply pending migrations to a database
 
 The database connection comes from --db, ALOHADB_DB_URL or DATABASE_URL
 (a libpq connection string or postgresql:// URL).  Needs the "cli" extra:
@@ -23,7 +30,12 @@ import datetime as _dt
 import hashlib
 import os
 import re
+import secrets
+import shlex
+import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -49,10 +61,10 @@ def _connect(db: Optional[str]) -> Any:
         import psycopg  # type: ignore[import-not-found]
     except ImportError as e:  # pragma: no cover - depends on the environment
         raise CliError('this command needs psycopg: pip install "alohadb[cli]"') from e
-    dsn = db or os.environ.get("ALOHADB_DB_URL") or os.environ.get("DATABASE_URL")
-    if not dsn:
-        raise CliError("no database: pass --db or set ALOHADB_DB_URL / DATABASE_URL")
-    return psycopg.connect(dsn, autocommit=True)
+    try:
+        return psycopg.connect(_dsn(db), autocommit=True)
+    except psycopg.OperationalError as e:
+        raise CliError(f"cannot connect: {e}".rstrip()) from e
 
 
 # ---------------------------------------------------------------- migrations
@@ -72,8 +84,11 @@ def _checksum(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _applied(conn: Any) -> Dict[str, Tuple[str, str]]:
-    conn.execute(TRACKING_DDL)
+def _applied(conn: Any, create: bool = True) -> Dict[str, Tuple[str, str]]:
+    if create:
+        conn.execute(TRACKING_DDL)
+    elif conn.execute("SELECT to_regclass('alohadb_migrations.schema_migrations')").fetchone()[0] is None:
+        return {}
     rows = conn.execute("SELECT version, name, checksum FROM alohadb_migrations.schema_migrations").fetchall()
     return {r[0]: (r[1], r[2]) for r in rows}
 
@@ -115,21 +130,25 @@ def migration_status(args: argparse.Namespace) -> int:
     return rc
 
 
-def migration_up(args: argparse.Namespace) -> int:
-    conn = _connect(args.db)
-    applied = _applied(conn)
-    files = _files(Path(args.dir))
+def _apply_pending(conn: Any, directory: Path, dry_run: bool, target: str = "") -> int:
+    """Apply the migrations in directory that conn has not recorded, in order."""
+    applied = _applied(conn, create=not dry_run)
+    files = _files(directory)
     changed = [v for v, _, p in files if v in applied and applied[v][1] != _checksum(p)]
     if changed:
         raise CliError("applied migrations were edited: " + ", ".join(changed)
                        + " (restore them, or record the new state with 'migration repair')")
+    known = {v for v, _, _ in files}
+    for version in sorted(set(applied) - known):
+        print(f"warning: {version}_{applied[version][0]} is applied{target} but has no file in {directory}",
+              file=sys.stderr)
     pending = [(v, n, p) for v, n, p in files if v not in applied]
     if not pending:
-        print("nothing to apply")
+        print(f"nothing to apply{target}")
         return 0
     for version, name, path in pending:
-        if args.dry_run:
-            print(f"would apply {version}_{name}")
+        if dry_run:
+            print(f"would apply {version}_{name}{target}")
             continue
         try:
             with conn.transaction():
@@ -140,8 +159,12 @@ def migration_up(args: argparse.Namespace) -> int:
             if type(e).__module__.startswith("psycopg"):
                 raise CliError(f"{version}_{name} failed and was rolled back: {e}") from e
             raise
-        print(f"applied {version}_{name}")
+        print(f"applied {version}_{name}{target}")
     return 0
+
+
+def migration_up(args: argparse.Namespace) -> int:
+    return _apply_pending(_connect(args.db), Path(args.dir), args.dry_run)
 
 
 def migration_repair(args: argparse.Namespace) -> int:
@@ -384,6 +407,208 @@ def gen_keys(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- local stack
+
+STACK_FILE = Path(".alohadb") / "compose.yaml"
+STACK_SERVICE = "db"
+DATA_DIR = "/var/lib/alohadb/data"
+
+
+def _compose_command() -> List[str]:
+    """docker compose or podman compose, whichever works (ALOHADB_COMPOSE overrides)."""
+    override = os.environ.get("ALOHADB_COMPOSE")
+    if override:
+        return shlex.split(override)
+    for engine in ("docker", "podman"):
+        if shutil.which(engine) and subprocess.run([engine, "compose", "version"], stdout=subprocess.DEVNULL,
+                                                   stderr=subprocess.DEVNULL).returncode == 0:
+            return [engine, "compose"]
+    for tool in ("docker-compose", "podman-compose"):
+        if shutil.which(tool):
+            return [tool]
+    raise CliError("no compose tool found: install Docker (docker compose) or Podman with a compose "
+                   "provider (podman compose), or set ALOHADB_COMPOSE to the command to use")
+
+
+def _stack(args: argparse.Namespace, create: bool = False) -> List[str]:
+    path = Path(args.file) if args.file else STACK_FILE
+    if not path.exists():
+        if not create or args.file:
+            raise CliError(f"{path} not found: run 'alohadb start' first, or pass --file")
+        from importlib import resources
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(resources.files("alohadb").joinpath("compose.yaml").read_text())
+        print(f"wrote {path}")
+    cmd = _compose_command() + ["-f", str(path)]
+    if args.project_name:
+        cmd += ["-p", args.project_name]
+    return cmd
+
+
+def _run(cmd: List[str], **kw: Any) -> "subprocess.CompletedProcess[str]":
+    try:
+        return subprocess.run(cmd, text=True, **kw)
+    except FileNotFoundError as e:
+        raise CliError(f"cannot run {cmd[0]}: {e}") from e
+
+
+def _stack_info(compose: List[str]) -> Optional[Dict[str, str]]:
+    """Connection details from the running stack, or None when it is not running."""
+    r = _run(compose + ["exec", "-T", STACK_SERVICE, "sh", "-c",
+                        'pg_isready -q -h /tmp || exit 3; echo "USER=${ALOHADB_USER:-postgres}"; '
+                        'echo "PASSWORD=$ALOHADB_PASSWORD"; echo "DB=${ALOHADB_DB:-${ALOHADB_USER:-postgres}}"; '
+                        f'cat {DATA_DIR}/api-keys.env 2>/dev/null; true'],
+             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return None
+    info: Dict[str, str] = {}
+    for line in r.stdout.splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            info[k.strip()] = v.strip()
+    for port, key in (("5432", "SQL_PORT"), ("8432", "API_PORT")):
+        p = _run(compose + ["port", STACK_SERVICE, port], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if p.returncode == 0 and p.stdout.strip():
+            info[key] = p.stdout.strip().splitlines()[0].rsplit(":", 1)[-1]
+    return info
+
+
+def _print_stack(info: Dict[str, str]) -> None:
+    from urllib.parse import quote
+    user, password = quote(info.get("USER", "postgres"), safe=""), quote(info.get("PASSWORD", ""), safe="")
+    cred = f"{user}:{password}" if password else user
+    if "SQL_PORT" in info:
+        print(f"Database URL:  postgresql://{cred}@localhost:{info['SQL_PORT']}/{quote(info.get('DB', 'postgres'))}")
+    if "API_PORT" in info:
+        api = f"http://localhost:{info['API_PORT']}"
+        print(f"API URL:       {api}")
+        print(f"  REST {api}/rest/v1   Auth {api}/auth/v1   Storage {api}/storage/v1")
+        print(f"  Realtime ws://localhost:{info['API_PORT']}/realtime/v1/websocket   Functions {api}/functions/v1")
+    if "ALOHADB_ANON_KEY" in info:
+        print(f"anon key:          {info['ALOHADB_ANON_KEY']}")
+        print(f"service_role key:  {info['ALOHADB_SERVICE_ROLE_KEY']}")
+
+
+def stack_start(args: argparse.Namespace) -> int:
+    compose = _stack(args, create=True)
+    if _run(compose + ["up", "-d"]).returncode != 0:
+        raise CliError("starting the stack failed (see the output above)")
+    deadline = time.monotonic() + args.timeout
+    while True:
+        info = _stack_info(compose)
+        if info is not None:
+            break
+        if time.monotonic() > deadline:
+            raise CliError(f"the database did not become ready within {args.timeout} s "
+                           f"(see: {' '.join(compose)} logs {STACK_SERVICE})")
+        time.sleep(1)
+    print("AlohaDB is running.")
+    _print_stack(info)
+    return 0
+
+
+def stack_stop(args: argparse.Namespace) -> int:
+    compose = _stack(args)
+    cmd = compose + ["down"] + (["-v"] if args.remove_data else [])
+    if _run(cmd).returncode != 0:
+        raise CliError("stopping the stack failed (see the output above)")
+    print("stopped" + (" and removed the data volume" if args.remove_data else " (data kept; --remove-data deletes it)"))
+    return 0
+
+
+def stack_status(args: argparse.Namespace) -> int:
+    compose = _stack(args)
+    _run(compose + ["ps"])
+    info = _stack_info(compose)
+    if info is None:
+        print("AlohaDB is not running (alohadb start)")
+        return 1
+    _print_stack(info)
+    return 0
+
+
+# ---------------------------------------------------------------- db diff / push
+
+def _dsn(db: Optional[str]) -> str:
+    dsn = db or os.environ.get("ALOHADB_DB_URL") or os.environ.get("DATABASE_URL")
+    if not dsn:
+        raise CliError("no database: pass --db or set ALOHADB_DB_URL / DATABASE_URL")
+    return dsn
+
+
+def _describe(conn: Any) -> str:
+    i = conn.info
+    host = i.host if not i.host.startswith("/") else f"socket {i.host}"
+    return f"{i.dbname} on {host}:{i.port}"
+
+
+def db_diff(args: argparse.Namespace) -> int:
+    from . import schemadiff
+    import psycopg  # type: ignore[import-not-found]
+    from psycopg.conninfo import make_conninfo  # type: ignore[import-not-found]
+
+    live = _connect(args.db)
+    schemas = args.schema or ["public"]
+    directory = Path(args.dir)
+    admin_dsn = args.shadow_db or _dsn(args.db)
+    name = f"alohadb_shadow_{secrets.token_hex(6)}"
+    try:
+        admin = psycopg.connect(admin_dsn, autocommit=True)
+        admin.execute(f'CREATE DATABASE "{name}" TEMPLATE template0')
+    except psycopg.Error as e:
+        raise CliError(f"cannot create the shadow database: {e}".rstrip()
+                       + " (the role needs CREATEDB; or pass --shadow-db with another server)") from e
+    try:
+        shadow = psycopg.connect(make_conninfo(admin_dsn, dbname=name), autocommit=True)
+        try:
+            print(f"applying {directory} to a shadow database ({_describe(shadow)})", file=sys.stderr)
+            stdout, sys.stdout = sys.stdout, sys.stderr
+            try:
+                _apply_pending(shadow, directory, False, target=" to the shadow database")
+            finally:
+                sys.stdout = stdout
+            before = schemadiff.snapshot(shadow, schemas)
+        finally:
+            shadow.close()
+        after = schemadiff.snapshot(live, schemas)
+    finally:
+        admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        admin.close()
+
+    statements = schemadiff.diff(before, after)
+    if not statements:
+        print(f"no schema differences between {_describe(live)} and {directory} (schemas: {', '.join(schemas)})",
+              file=sys.stderr)
+        return 0
+    text = "\n".join([
+        f"-- Generated by 'alohadb db diff': {_describe(live)} compared with {directory}",
+        f"-- (schemas: {', '.join(schemas)}).  Review before applying.",
+        *("-- " + n for n in schemadiff.unsupported_notes()),
+        "SET LOCAL check_function_bodies = off;",
+        "",
+        *statements,
+        "",
+    ])
+    if args.stdout:
+        sys.stdout.write(text)
+        return 0
+    label = re.sub(r"[^A-Za-z0-9_\-]+", "_", args.name).strip("_") or "schema_diff"
+    directory.mkdir(parents=True, exist_ok=True)
+    version = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d%H%M%S")
+    path = directory / f"{version}_{label}.sql"
+    if path.exists():
+        raise CliError(f"{path} already exists")
+    path.write_text(text)
+    print(path)
+    print(f"{len(statements)} statement(s); review the file, then apply it with 'alohadb db push'", file=sys.stderr)
+    return 0
+
+
+def db_push(args: argparse.Namespace) -> int:
+    conn = _connect(args.db_url or args.db)
+    return _apply_pending(conn, Path(args.dir), args.dry_run, target=f" to {_describe(conn)}")
+
+
 # ---------------------------------------------------------------- main
 
 def build_parser() -> argparse.ArgumentParser:
@@ -416,6 +641,33 @@ def build_parser() -> argparse.ArgumentParser:
     k = gen.add_parser("keys", help="sign anon and service_role API keys (needs a superuser connection)")
     k.add_argument("--years", type=int, default=10)
     k.set_defaults(func=gen_keys)
+
+    for name, fn, helptext in (("start", stack_start, "start the local development stack (database + HTTP API)"),
+                               ("stop", stack_stop, "stop the local development stack"),
+                               ("status", stack_status, "show the local stack's URLs and keys")):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument("--file", help=f"compose file (default: {STACK_FILE}, written by 'start' when missing)")
+        p.add_argument("--project-name", help="compose project name (default: from the compose file)")
+        p.set_defaults(func=fn)
+        if name == "start":
+            p.add_argument("--timeout", type=int, default=300, help="seconds to wait for the database (default 300)")
+        if name == "stop":
+            p.add_argument("--remove-data", action="store_true", help="also delete the data volume")
+
+    dbp = sub.add_parser("db", help="compare and deploy database schemas").add_subparsers(dest="dcmd", required=True)
+    d = dbp.add_parser("diff", help="write a migration with the differences between a database and the migrations")
+    d.add_argument("--dir", default="migrations", help="migrations directory (default: migrations)")
+    d.add_argument("--schema", action="append", help="schema to compare (repeatable; default public)")
+    d.add_argument("--shadow-db", help="server (connection string) on which to create the temporary shadow "
+                                       "database (default: the --db server)")
+    d.add_argument("--name", default="schema_diff", help="migration name (default: schema_diff)")
+    d.add_argument("--stdout", action="store_true", help="print the SQL instead of writing a migration")
+    d.set_defaults(func=db_diff)
+    pu = dbp.add_parser("push", help="apply pending migrations to a database")
+    pu.add_argument("--db-url", help="target database (default: --db, ALOHADB_DB_URL or DATABASE_URL)")
+    pu.add_argument("--dir", default="migrations", help="migrations directory (default: migrations)")
+    pu.add_argument("--dry-run", action="store_true", help="list the migrations that would be applied")
+    pu.set_defaults(func=db_push)
     return ap
 
 

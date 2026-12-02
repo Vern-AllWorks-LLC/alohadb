@@ -150,7 +150,8 @@ Claude Desktop (`claude_desktop_config.json`) and project `.mcp.json`: see `clie
 
 ```
 pip install -e '.[mcp,test]'
-pytest                                   # unit tests (mocked transport) + MCP tests
+pytest                                   # unit tests (mocked transport) + MCP tests + CLI tests
+ALOHADB_TEST_PG="host=/tmp port=5432 dbname=postgres" pytest tests/test_cli.py   # db diff / push against a server
 ALOHADB_TEST_URL=http://127.0.0.1:8432 ALOHADB_TEST_KEY=ak_... pytest tests/test_integration.py
 ```
 
@@ -169,6 +170,20 @@ alohadb migration status                   # applied / pending / CHANGED after i
 alohadb migration repair 20261130085214 --status applied   # record an edited migration as applied
 alohadb gen types typescript --out database.types.ts       # Database type for createClient<Database>()
 alohadb gen keys                           # anon and service_role API keys (superuser connection)
+
+alohadb start                              # local stack: database + HTTP API (docker or podman compose)
+alohadb status                             # its URLs and anon / service_role keys
+alohadb stop [--remove-data]               # stop it (keeps the data volume unless --remove-data)
+
+alohadb db diff --name add_todos           # migration with what the database has and migrations/ lacks
+alohadb db diff --schema public --schema app --stdout     # print instead of writing a file
+alohadb db push --db-url "$PROD_URL" --dry-run            # list, then apply, pending migrations
 ```
 
 Applied migrations are recorded with a SHA-256 checksum in `alohadb_migrations.schema_migrations`; `up` refuses to run while an applied file has changed, and a failing migration is rolled back. The generated TypeScript uses the common `Database` type layout (Tables with Row/Insert/Update and Relationships, Views, Functions, Enums), so a typed client (`createClient<Database>()`) infers column, embedded-relation and RPC types from it; identity-always and generated columns are typed `never` on insert.
+
+**Local stack.** `alohadb start` runs the AlohaDB container image with the HTTP API (REST, auth, storage, realtime, functions) through `docker compose` or `podman compose`, whichever is installed (`ALOHADB_COMPOSE` names another command, for example `podman-compose`). The first run writes `.alohadb/compose.yaml` in the current directory (edit it freely; it is not overwritten), then waits until the database accepts connections and prints the database URL (`postgresql://postgres:postgres@localhost:54320/postgres`), the API URL (`http://localhost:8432`) and the anon and service_role keys. `ALOHADB_DB_PORT`, `ALOHADB_API_PORT`, `ALOHADB_PASSWORD`, `ALOHADB_JWT_SECRET` and `ALOHADB_IMAGE` change the defaults. `--file` uses another compose file (such as `docker/compose.yaml` in the AlohaDB source tree, which builds the image from source). See `docker/README.md`.
+
+**Schema diff.** `alohadb db diff` creates a temporary shadow database (on the `--db` server, or the server given by `--shadow-db`; the role needs `CREATEDB`), applies `migrations/` to it, compares its catalog with the `--db` database for the schemas given by `--schema` (default `public`) and writes the differences as a new migration, `migrations/<timestamp>_<name>.sql`; the shadow database is always dropped. The live database is only read. Compared: schemas, extensions, enum types, sequences, tables (columns with type, collation, `NOT NULL`, default, identity and generated expressions; partitioning, access method, storage parameters, row-level security), constraints, indexes, views and materialized views, functions and procedures, triggers, policies, privileges (`GRANT`/`REVOKE` on schemas, tables, views, sequences and functions) and the tables of publications the migrations create. Definitions come from the server's own deparsers, so they are exact. Not compared: column-level privileges, default privileges, owners, comments, domains, composite and range types, aggregates, operators, casts, collations, rules, event triggers, foreign servers, inheritance outside partitioning, statistics objects, publications themselves and sequence values; renames show up as a drop plus a create, a removed or reordered enum label is reported as a comment, and a changed column type is converted with `USING col::newtype`. Objects that belong to an extension are left out (the extension itself is compared). Always review the file: drops of tables and columns are marked `-- WARNING`. Known limits of the generated SQL: it sets `check_function_bodies = off` so functions can be created before the tables they use, but a column default that calls a function created in the same migration fails; a new enum label cannot be used in the same migration (a server rule for uncommitted enum values).
+
+**Deploying.** `alohadb db push` applies pending migrations to `--db-url` (or `--db`), in order, each in its own transaction, with the same checksum checks as `migration up`; `--dry-run` lists them without changing the target (it does not even create the tracking table). Migrations recorded on the target but missing locally are reported.
