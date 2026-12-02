@@ -1,0 +1,122 @@
+{
+ "url": "http://127.0.0.1:55963",
+ "duration_s": 4.0,
+ "warmup_s": 0.5,
+ "machine": "2 vCPU",
+ "points": [
+  {
+   "concurrency": 1,
+   "keepalive": true,
+   "requests": 60,
+   "ok": 60,
+   "errors": 0,
+   "statuses": {
+    "200": 60
+   },
+   "rps": 15.0,
+   "p50_ms": 66.26,
+   "p95_ms": 76.38,
+   "p99_ms": 78.42,
+   "max_ms": 78.42,
+   "server_cpu_cores": 0.95,
+   "server_max_rss_mb": 57.6,
+   "client_cpu_cores": 0.01,
+   "scenario": "auth_signin"
+  },
+  {
+   "concurrency": 4,
+   "keepalive": true,
+   "requests": 56,
+   "ok": 56,
+   "errors": 0,
+   "statuses": {
+    "200": 56
+   },
+   "rps": 14.0,
+   "p50_ms": 282.89,
+   "p95_ms": 401.47,
+   "p99_ms": 465.25,
+   "max_ms": 465.25,
+   "server_cpu_cores": 0.92,
+   "server_max_rss_mb": 57.7,
+   "client_cpu_cores": 0.0,
+   "scenario": "auth_signin"
+  },
+  {
+   "concurrency": 16,
+   "keepalive": true,
+   "requests": 53,
+   "ok": 53,
+   "errors": 0,
+   "statuses": {
+    "200": 53
+   },
+   "rps": 13.2,
+   "p50_ms": 1198.3,
+   "p95_ms": 1203.73,
+   "p99_ms": 1203.91,
+   "max_ms": 1203.91,
+   "server_cpu_cores": 0.97,
+   "server_max_rss_mb": 57.8,
+   "client_cpu_cores": 0.0,
+   "scenario": "auth_signin"
+  },
+  {
+   "concurrency": 1,
+   "keepalive": false,
+   "requests": 61,
+   "ok": 61,
+   "errors": 0,
+   "statuses": {
+    "200": 61
+   },
+   "rps": 15.2,
+   "p50_ms": 65.23,
+   "p95_ms": 70.67,
+   "p99_ms": 76.71,
+   "max_ms": 76.71,
+   "server_cpu_cores": 0.96,
+   "server_max_rss_mb": 57.8,
+   "client_cpu_cores": 0.01,
+   "scenario": "auth_signin"
+  },
+  {
+   "concurrency": 4,
+   "keepalive": false,
+   "requests": 62,
+   "ok": 62,
+   "errors": 0,
+   "statuses": {
+    "200": 62
+   },
+   "rps": 15.5,
+   "p50_ms": 257.95,
+   "p95_ms": 321.88,
+   "p99_ms": 324.6,
+   "max_ms": 324.6,
+   "server_cpu_cores": 0.97,
+   "server_max_rss_mb": 57.8,
+   "client_cpu_cores": 0.01,
+   "scenario": "auth_signin"
+  },
+  {
+   "concurrency": 16,
+   "keepalive": false,
+   "requests": 17,
+   "ok": 17,
+   "errors": 0,
+   "statuses": {
+    "200": 17
+   },
+   "rps": 4.2,
+   "p50_ms": 2518.32,
+   "p95_ms": 2872.43,
+   "p99_ms": 2872.43,
+   "max_ms": 2872.43,
+   "server_cpu_cores": 0.29,
+   "server_max_rss_mb": 58.1,
+   "client_cpu_cores": 0.0,
+   "scenario": "auth_signin"
+  }
+ ]
+}
