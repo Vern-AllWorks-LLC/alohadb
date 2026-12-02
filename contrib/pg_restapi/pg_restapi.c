@@ -71,6 +71,7 @@ char	   *restapi_jwt_roles = NULL;
 int			restapi_jwt_leeway = 30;
 int			restapi_keepalive_timeout = 15;
 int			restapi_keepalive_requests = 1000;
+int			restapi_request_timeout = 30;
 int			restapi_otlp_grpc_port = 0;
 int			restapi_max_connections = RESTAPI_DEFAULT_MAX_CONNECTIONS;
 
@@ -313,6 +314,14 @@ _PG_init(void)
 							1000, 1, 1000000,
 							PGC_SIGHUP,
 							0,
+							NULL, NULL, NULL);
+	DefineCustomIntVariable("pg_restapi.request_timeout",
+							"Time allowed for receiving a request's headers, and for a request body or response that makes no progress, before the HTTP connection is closed.",
+							"Protects the connection slots and memory from clients that send or read very slowly; 0 disables it.",
+							&restapi_request_timeout,
+							30, 0, 3600,
+							PGC_SIGHUP,
+							GUC_UNIT_S,
 							NULL, NULL, NULL);
 	restapi_realtime_define_gucs();
 	/* TLS (pg_restapi.ssl*, restapi_tls.c) */

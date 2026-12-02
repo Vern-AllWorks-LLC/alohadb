@@ -136,6 +136,11 @@ typedef struct RestApiConn
 	bool			keep_alive;		/* keep the connection after the response */
 	int				requests;		/* responses sent on this connection */
 	TimestampTz		idle_since;		/* when it started waiting for a request */
+	TimestampTz		request_start;	/* first byte of the current request */
+	TimestampTz		progress_at;	/* last bytes received or sent */
+	int				scan_pos;		/* header end searched up to here */
+	int				chunk_pos;		/* chunked body: complete chunks end here */
+	int				chunk_decoded;	/* ... holding this many body bytes */
 } RestApiConn;
 
 /* ----------------------------------------------------------------
@@ -161,6 +166,7 @@ extern int	restapi_jwt_leeway;
 extern int	restapi_otlp_grpc_port;
 extern int	restapi_keepalive_timeout;	/* s, 0 = Connection: close */
 extern int	restapi_keepalive_requests;
+extern int	restapi_request_timeout;	/* s, 0 = none */
 
 /* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
 extern bool restapi_bearer_ok(const char *authorization, const char *token);
