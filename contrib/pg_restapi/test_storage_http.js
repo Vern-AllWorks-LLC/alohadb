@@ -180,6 +180,8 @@ async function main() {
   check('copy onto existing -> 409', r.error && r.error.status === 409, r.error);
   r = await svc.from('private').copy(`${A}/raw.bin`, `copied/raw.bin`, { destinationBucket: 'scratch' });
   check('copy to another bucket', !r.error && r.data.path === 'scratch/copied/raw.bin', r.error || r.data);
+  r = await svc.from('scratch').move('copied/raw.bin', 'moved/raw.bin', { destinationBucket: 'limited' });
+  check("move to a bucket whose limits refuse the object -> 413/415", r.error && [413, 415].includes(r.error.status), r.error);
   r = await svc.from('scratch').move('copied/raw.bin', 'moved/raw.bin', { destinationBucket: 'private' });
   check('move to another bucket', !r.error, r.error);
   r = await svc.from('private').download('moved/raw.bin');
@@ -244,6 +246,17 @@ async function main() {
   check('uploadToSignedUrl upsert (multipart)', !r.error, r.error);
   r = await ua.from('private').download(`${A}/raw.bin`);
   check('signed upsert replaced bytes', !r.error && sha(await blobBytes(r.data)) === sha(bin), r.error);
+  // upsert by signed URL needs UPDATE on the existing object (no UPDATE policy on 'pub')
+  r = await ua.from('pub').upload(`${A}/no-update.txt`, 'original');
+  check('upload to pub (INSERT only)', !r.error, r.error);
+  r = await ua.from('pub').createSignedUploadUrl(`${A}/no-update.txt`, { upsert: true });
+  check('createSignedUploadUrl upsert without UPDATE right -> 403', r.error && r.error.status === 403, r.error || r.data);
+  r = await ua.from('pub').createSignedUploadUrl(`${A}/new-upsert.txt`, { upsert: true });
+  check('createSignedUploadUrl upsert of a new object still works', !r.error, r.error);
+  r = await svc.from('pub').download(`${A}/no-update.txt`);
+  check('object without UPDATE right unchanged', !r.error && (await r.data.text()) === 'original', r.error);
+  r = await svc.from('pub').remove([`${A}/no-update.txt`]);
+  check('cleanup', !r.error && r.data.length === 1, r.error || r.data);
 
   // ---------------- range, HEAD, conditional requests
   const authz = { Authorization: `Bearer ${process.env.API_USER_A}`, apikey: process.env.API_ANON };

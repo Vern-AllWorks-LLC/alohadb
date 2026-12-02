@@ -57,6 +57,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
+#include <utime.h>
 
 #include "access/xact.h"
 #include "catalog/pg_type.h"
@@ -94,10 +95,21 @@ static int
 storage_hard_link(const char *from, const char *to)
 {
 #ifdef WIN32
-	return CreateHardLinkA(to, from, NULL) ? 0 : -1;
+	if (!CreateHardLinkA(to, from, NULL))
+		return -1;
 #else
-	return link(from, to);
+	if (link(from, to) != 0)
+		return -1;
 #endif
+
+	/*
+	 * A link keeps the old modification time, but storage.gc() takes files
+	 * older than its min_age without a committed row for orphans: mark the
+	 * file as new until the row that refers to it commits.  (The source
+	 * shares the inode and only becomes "newer" too, which is harmless.)
+	 */
+	(void) utime(to, NULL);
+	return 0;
 }
 
 #ifndef O_NOFOLLOW
@@ -2872,6 +2884,23 @@ object_move(StorageReq *sr)
 		return r;
 	if (strcmp(sb, db) == 0 && strcmp(sk, dk) == 0)
 		return sr_message(sr, "Successfully moved");
+	if (strcmp(sb, db) != 0)
+	{
+		/* into another bucket: its size limit and types apply, as for copy */
+		BucketCfg	cfg;
+		char	   *size;
+		char	   *mime;
+
+		if (SQL("SELECT o.metadata->>'size', COALESCE(o.metadata->>'mimetype', 'application/octet-stream') "
+				"FROM storage.objects o WHERE o.bucket_id = $1 AND o.name = $2", sb, sk) != 1)
+			return ERR_NO_OBJECT(sr);
+		size = V(0, 1);
+		mime = V(0, 2);
+		if (!bucket_cfg(sr, db, &cfg))
+			return ERR_NO_BUCKET(sr);
+		if ((r = check_limits(sr, &cfg, size ? strtoi64(size, NULL, 10) : 0, mime)) != NULL)
+			return r;
+	}
 	sr->fk_status = 404;
 	sr->fk_code = "NoSuchBucket";
 	sr->fk_message = "Bucket not found";
@@ -3125,8 +3154,13 @@ object_sign_many(StorageReq *sr, const char *bucket)
 }
 
 /*
- * Would the current role be allowed to INSERT bucket/name?  Tried in a
- * subtransaction that is always rolled back.  NULL if yes.
+ * Would the current role be allowed to INSERT bucket/name (or, with upsert
+ * and an existing object, to UPDATE it)?  Tried in a subtransaction that is
+ * always rolled back.  NULL if yes.
+ *
+ * The signed upload runs later as the worker's role, so whatever the token
+ * allows must be checked here: an existing object is replaced only if the
+ * signer could see and update it, as for a direct upload with upsert.
  */
 static RestApiResponse *
 try_insert(StorageReq *sr, const char *bucket, const char *name, bool upsert)
@@ -3134,10 +3168,18 @@ try_insert(StorageReq *sr, const char *bucket, const char *name, bool upsert)
 	MemoryContext oldcxt = CurrentMemoryContext;
 	ResourceOwner oldowner = CurrentResourceOwner;
 	ErrorData  *edata = NULL;
+	bool		updatable = false;
 
 	BeginInternalSubTransaction(NULL);
 	PG_TRY();
 	{
+		/*
+		 * An existing object must be visible to the signer and updatable
+		 * by it (an object it cannot see counts as not updatable).
+		 */
+		if (upsert)
+			updatable = SQL("UPDATE storage.objects SET owner = owner "
+							"WHERE bucket_id = $1 AND name = $2", bucket, name) > 0;
 		SQL("INSERT INTO storage.objects (bucket_id, name, owner, owner_id, metadata) "
 			"VALUES ($1, $2, " OWNER_SQL("3") ", '{}')", bucket, name, sr->sub);
 	}
@@ -3155,7 +3197,14 @@ try_insert(StorageReq *sr, const char *bucket, const char *name, bool upsert)
 	if (edata == NULL)
 		return NULL;
 	if (edata->sqlerrcode == ERRCODE_UNIQUE_VIOLATION)
-		return upsert ? NULL : sr_error(sr, 409, "Duplicate", "The resource already exists");
+	{
+		if (!upsert)
+			return sr_error(sr, 409, "Duplicate", "The resource already exists");
+		if (!updatable)
+			return sr_error(sr, 403, "AccessDenied",
+							"new row violates row-level security policy (UPDATE of the existing object)");
+		return NULL;
+	}
 	if (edata->sqlerrcode == ERRCODE_INSUFFICIENT_PRIVILEGE)
 		return sr_error(sr, 403, "AccessDenied", edata->message);
 	if (edata->sqlerrcode == ERRCODE_FOREIGN_KEY_VIOLATION)
