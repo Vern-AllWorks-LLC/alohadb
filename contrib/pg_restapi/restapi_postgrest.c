@@ -3414,7 +3414,7 @@ restapi_handle_rest(RestApiRequest *req, MemoryContext resp_cxt)
 			(c.csv && r->status_code < 300 ? "text/csv; charset=utf-8" :
 			 (c.singular && r->status_code < 300 ? "application/vnd.pgrst.object+json; charset=utf-8" :
 			  "application/json; charset=utf-8"));
-		resp->body = r->body ? pnstrdup(r->body, r->body_len) : NULL;
+		resp->body = r->body ? restapi_memdup(r->body, r->body_len) : NULL;
 		resp->body_len = r->body ? r->body_len : 0;
 		appendStringInfoString(&c.hdrs, EXPOSE_HEADERS);
 		resp->headers = pstrdup(c.hdrs.data);

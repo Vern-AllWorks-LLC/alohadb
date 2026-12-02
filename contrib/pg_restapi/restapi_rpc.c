@@ -622,7 +622,7 @@ restapi_handle_rpc(RestApiRequest *req, MemoryContext resp_cxt)
 		resp = palloc0(sizeof(RestApiResponse));
 		resp->status_code = r->status_code;
 		resp->content_type = r->content_type;
-		resp->body = r->body ? pnstrdup(r->body, r->body_len) : NULL;
+		resp->body = r->body ? restapi_memdup(r->body, r->body_len) : NULL;
 		resp->body_len = r->body_len;
 
 		PopActiveSnapshot();

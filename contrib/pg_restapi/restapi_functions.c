@@ -166,8 +166,11 @@ call_function(RestApiRequest *req, const char *fname, const char *rest)
 		if (!isnull)
 		{
 			b = DatumGetByteaPP(d);
-			resp->body = pnstrdup(VARDATA_ANY(b), VARSIZE_ANY_EXHDR(b));
+			/* binary: may contain NULs, so no pnstrdup() */
 			resp->body_len = VARSIZE_ANY_EXHDR(b);
+			resp->body = palloc(resp->body_len + 1);
+			memcpy(resp->body, VARDATA_ANY(b), resp->body_len);
+			resp->body[resp->body_len] = '\0';
 		}
 		return resp;
 	}
@@ -262,8 +265,8 @@ restapi_handle_functions(RestApiRequest *req, MemoryContext resp_cxt)
 		resp = palloc0(sizeof(RestApiResponse));
 		resp->status_code = r->status_code;
 		resp->content_type = r->content_type ? pstrdup(r->content_type) : NULL;
-		resp->body = r->body ? pnstrdup(r->body, r->body_len) : NULL;
-		resp->body_len = r->body_len;
+		resp->body = r->body ? restapi_memdup(r->body, r->body_len) : NULL;
+		resp->body_len = r->body ? r->body_len : 0;
 
 		PopActiveSnapshot();
 		SPI_finish();

@@ -167,6 +167,7 @@ extern bool restapi_bearer_ok(const char *authorization, const char *token);
 
 /* {"error": message} response for the table API (restapi_handler.c) */
 extern RestApiResponse *restapi_error_response(int status_code, const char *message);
+extern char *restapi_memdup(const char *src, int len);
 
 /* pg_restapi.max_body_size in bytes */
 #define RESTAPI_MAX_BODY_BYTES()	((int) ((int64) restapi_max_body_size * 1024))

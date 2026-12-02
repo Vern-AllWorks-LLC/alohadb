@@ -78,6 +78,21 @@ make_response(int status_code, const char *body)
 	return resp;
 }
 
+/*
+ * Copy len bytes of a response body, which may be binary (NULs included),
+ * NUL-terminated for convenience.  Unlike pnstrdup() it never stops early,
+ * so the copy is always as long as the body_len that goes with it.
+ */
+char *
+restapi_memdup(const char *src, int len)
+{
+	char	   *dst = palloc(len + 1);
+
+	memcpy(dst, src, len);
+	dst[len] = '\0';
+	return dst;
+}
+
 /* {"error": message} response (also used by restapi_http.c) */
 RestApiResponse *
 restapi_error_response(int status_code, const char *message)
