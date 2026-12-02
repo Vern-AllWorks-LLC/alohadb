@@ -438,7 +438,7 @@ def _stack(args: argparse.Namespace, create: bool = False) -> List[str]:
         from importlib import resources
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(resources.files("alohadb").joinpath("compose.yaml").read_text())
-        print(f"wrote {path}")
+        print(f"wrote {path}", flush=True)
     cmd = _compose_command() + ["-f", str(path)]
     if args.project_name:
         cmd += ["-p", args.project_name]

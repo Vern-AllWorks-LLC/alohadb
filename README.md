@@ -767,7 +767,9 @@ CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
 -- client.functions.invoke('hello', { body: { name: 'Ada' } })
 ```
 
-**Migrations and types.** The `alohadb` command (`pip install "alohadb[cli]"`, see `clients/python`) applies SQL migrations with checksums (`alohadb migration new|up|status|repair`). It also generates the `Database` TypeScript type for `createClient<Database>()` (`alohadb gen types typescript`) and signs keys (`alohadb gen keys`).
+**Migrations and types.** The `alohadb` command (`pip install "alohadb[cli]"`, see `clients/python`) applies SQL migrations with checksums (`alohadb migration new|up|status|repair`), writes a migration from the differences between a database and the migrations (`alohadb db diff`, a catalog-based diff through a temporary shadow database) and deploys pending migrations to another database (`alohadb db push [--dry-run]`). It also generates the `Database` TypeScript type for `createClient<Database>()` (`alohadb gen types typescript`) and signs keys (`alohadb gen keys`).
+
+**Container image and local stack.** `docker/Dockerfile` builds an AlohaDB image from the source tree (released as `ghcr.io/vern-allworks-llc/alohadb`); its entrypoint initializes the database on first start and can enable this backend (`ALOHADB_AUTH=on`, `ALOHADB_STORAGE=on`, `ALOHADB_REALTIME=on`, `ALOHADB_JWT_SECRET`). `docker/compose.yaml`, or `alohadb start|status|stop` with docker or podman, runs a local development stack with SQL on port 54320 and this HTTP API on port 8432. See `docker/README.md`.
 
 **Implementation.** Each piece is a clean-room implementation written from public API documentation. **Not supported:**
 - Auth: passkey sign-in (`signInWithPasskey`, `/passkeys`; WebAuthn works as an MFA factor), SAML encrypted assertions and Single Logout.

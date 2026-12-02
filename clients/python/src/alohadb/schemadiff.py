@@ -7,7 +7,7 @@ statements that turn a database looking like ``old`` into one looking like
 pg_get_constraintdef, pg_get_viewdef, pg_get_functiondef, ...), read with
 ``search_path = pg_catalog`` so every name in them is schema-qualified.
 
-Covered: schemas, extensions, enum types, sequences, tables (columns with
+Covered: schemas, extensions (in the whole database), enum types, sequences, tables (columns with
 type, collation, NOT NULL, default, identity and generated expressions;
 partitioning, access method, storage parameters, row-level security flags),
 constraints, indexes, views and materialized views, functions and
@@ -36,9 +36,9 @@ _QUERIES: Dict[str, str] = {
 SELECT pg_catalog.quote_ident(n.nspname) FROM pg_catalog.pg_namespace n WHERE n.nspname = ANY(%(s)s)""",
 
     "extensions": """
-SELECT pg_catalog.quote_ident(e.extname), pg_catalog.quote_ident(n.nspname) FROM pg_catalog.pg_extension e
-  JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
- WHERE n.nspname = ANY(%(s)s) AND e.extname <> 'plpgsql'""",
+SELECT pg_catalog.quote_ident(e.extname), pg_catalog.quote_ident(n.nspname), e.oid::int8
+  FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+ WHERE e.extname <> 'plpgsql'""",
 
     "enums": """
 SELECT pg_catalog.format('%%I.%%I', n.nspname, t.typname),
@@ -185,7 +185,7 @@ def snapshot(conn: Any, schemas: Sequence[str]) -> Snapshot:
 
     snap: Snapshot = {
         "schemas": {r[0]: True for r in rows("schemas")},
-        "extensions": {r[0]: r[1] for r in rows("extensions")},
+        "extensions": {r[0]: {"schema": r[1], "oid": r[2]} for r in rows("extensions")},
         "enums": {r[0]: list(r[1]) for r in rows("enums")},
         "sequences": {r[0]: {"type": r[1], "start": r[2], "increment": r[3], "min": r[4], "max": r[5],
                              "cache": r[6], "cycle": r[7], "owned_by": r[8]} for r in rows("sequences")},
@@ -331,7 +331,7 @@ def diff(old: Snapshot, new: Snapshot) -> List[str]:
         drops.append(f"DROP SEQUENCE IF EXISTS {name};")
     for name in sorted(removed("enums")):
         drops.append(f"DROP TYPE IF EXISTS {name};")
-    for name in sorted(removed("extensions")):
+    for name in sorted(removed("extensions"), key=lambda n: -old["extensions"][n]["oid"]):
         drops.append(f"DROP EXTENSION IF EXISTS {name};")
     for name in sorted(removed("schemas")):
         drops.append(f"DROP SCHEMA IF EXISTS {name};")
@@ -339,10 +339,16 @@ def diff(old: Snapshot, new: Snapshot) -> List[str]:
     # -- creates and changes, dependencies first
     for name in sorted(added("schemas")):
         creates.append(f"CREATE SCHEMA IF NOT EXISTS {name};")
-    for name in sorted(added("extensions")):
-        creates.append(f"CREATE EXTENSION IF NOT EXISTS {name} SCHEMA {new['extensions'][name]};")
+    for name in sorted(added("extensions"), key=lambda n: new["extensions"][n]["oid"]):
+        # extensions are compared in the whole database: the objects of the
+        # compared schemas may use them (auth.uid() in a policy, ...).  The
+        # schema is named when it is one of the compared schemas; otherwise
+        # the extension's own default applies (and is created if needed).
+        schema = new["extensions"][name]["schema"]
+        where = f" SCHEMA {schema}" if schema in new["schemas"] else ""
+        creates.append(f"CREATE EXTENSION IF NOT EXISTS {name}{where} CASCADE;")
     for name in sorted(changed("extensions")):
-        creates.append(f"ALTER EXTENSION {name} SET SCHEMA {new['extensions'][name]};")
+        creates.append(f"ALTER EXTENSION {name} SET SCHEMA {new['extensions'][name]['schema']};")
     for name in sorted(added("enums")):
         creates.append(f"CREATE TYPE {name} AS ENUM ({', '.join(_lit(v) for v in new['enums'][name])});")
     for name in sorted(changed("enums")):
@@ -408,6 +414,7 @@ def diff(old: Snapshot, new: Snapshot) -> List[str]:
     for key in sorted(added("policies")) + sorted(changed("policies")):
         creates.append(_policy_sql(key, new["policies"][key]))
 
+    grants: Dict[Tuple[str, str, str, str], List[str]] = {}
     for key in sorted(new["grants"]):
         kind, obj, grantee, priv = key
         if old["grants"].get(key) == new["grants"][key] and obj not in views_redo and obj not in funcs_redo:
@@ -415,21 +422,37 @@ def diff(old: Snapshot, new: Snapshot) -> List[str]:
         if grantee == "PUBLIC" and priv == "EXECUTE" and key not in old["grants"]:
             continue    # functions are created executable by PUBLIC
         if key in old["grants"] and old["grants"][key] and not new["grants"][key]:
-            creates.append(f"REVOKE GRANT OPTION FOR {priv} ON {kind} {obj} FROM {grantee};")
+            verb = "REVOKE GRANT OPTION FOR"
         else:
-            creates.append(f"GRANT {priv} ON {kind} {obj} TO {grantee}"
-                           f"{' WITH GRANT OPTION' if new['grants'][key] else ''};")
+            verb = "GRANT WITH GRANT OPTION" if new["grants"][key] else "GRANT"
+        grants.setdefault((verb, kind, obj, grantee), []).append(priv)
     for key in sorted(k for k in old["grants"] if k not in new["grants"]):
         kind, obj, grantee, priv = key
-        if _gone(kind, obj, old, new, views_redo, funcs_redo):
-            continue
-        creates.append(f"REVOKE {priv} ON {kind} {obj} FROM {grantee};")
+        if not _gone(kind, obj, old, new, views_redo, funcs_redo):
+            grants.setdefault(("REVOKE", kind, obj, grantee), []).append(priv)
+    for (verb, kind, obj, grantee), privs in sorted(grants.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][3],
+                                                                                   kv[0][0])):
+        p = ", ".join(sorted(privs))
+        if verb == "GRANT WITH GRANT OPTION":
+            creates.append(f"GRANT {p} ON {kind} {obj} TO {grantee} WITH GRANT OPTION;")
+        elif verb == "GRANT":
+            creates.append(f"GRANT {p} ON {kind} {obj} TO {grantee};")
+        else:
+            creates.append(f"{verb} {p} ON {kind} {obj} FROM {grantee};")
     for key in sorted(added("publications")):
         if key[0] in old["pubnames"]:
             creates.append(f"ALTER PUBLICATION {key[0]} ADD TABLE {key[1]};")
         else:
-            creates.append(f"-- publication {key[0]} (with table {key[1]}) is not created by the migrations; "
-                           "publications themselves are not compared")
+            # publications themselves are not compared; this one may come
+            # with an extension created above (the realtime publication)
+            pub = key[0][1:-1].replace('""', '"') if key[0].startswith('"') else key[0]
+            creates.append(f"DO $$BEGIN\n"
+                           f"  IF EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = {_lit(pub)}) THEN\n"
+                           f"    ALTER PUBLICATION {key[0]} ADD TABLE {key[1]};\n"
+                           f"  ELSE\n"
+                           f"    RAISE WARNING 'publication % does not exist: table % not added', "
+                           f"{_lit(pub)}, {_lit(key[1])};\n"
+                           f"  END IF;\nEND$$;")
 
     return drops + creates
 

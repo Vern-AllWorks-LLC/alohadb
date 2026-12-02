@@ -226,6 +226,7 @@ ALTER TYPE mood ADD VALUE 'ok' AFTER 'sad';
 DROP TABLE old_stuff;
 DROP FUNCTION add1(int);
 CREATE SCHEMA app;
+CREATE EXTENSION pgcrypto SCHEMA app;
 CREATE SEQUENCE app.ticket_seq START 100;
 CREATE TABLE "Todos" (
     id serial PRIMARY KEY,
@@ -282,7 +283,8 @@ def test_db_diff_round_trip(pg, tmp_path, capsys):
     path = Path(out.out.strip())
     assert path.parent == migrations and path.name.endswith("_live_changes.sql")
     sql = path.read_text()
-    for expected in ('CREATE TABLE public."Todos"', "CREATE SCHEMA IF NOT EXISTS app;",
+    for expected in ('CREATE TABLE public."Todos"', "CREATE SCHEMA IF NOT EXISTS app;", "CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA app CASCADE;",
+                     'GRANT INSERT, SELECT ON TABLE public."Todos" TO PUBLIC;',
                      "ALTER TYPE public.mood ADD VALUE IF NOT EXISTS 'ok' AFTER 'sad';",
                      "DROP TABLE IF EXISTS public.old_stuff;", "DROP FUNCTION IF EXISTS public.add1(i integer);",
                      "REVOKE EXECUTE ON FUNCTION public.todos_for(l bigint) FROM PUBLIC;",
