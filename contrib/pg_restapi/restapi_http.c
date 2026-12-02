@@ -56,6 +56,7 @@
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
+#include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/waiteventset.h"
 #include "utils/wait_event.h"
@@ -77,6 +78,15 @@
 /* ----------------------------------------------------------------
  * Forward declarations
  * ---------------------------------------------------------------- */
+
+/*
+ * Error recovery in the event loop (see pg_restapi_worker_main): the
+ * connection being serviced and the request's memory, if any.
+ */
+static RestApiConn *volatile restapi_current_conn = NULL;
+static sigjmp_buf restapi_error_jmp;
+static uint64 restapi_round = 1;
+static MemoryContext restapi_current_work_cxt = NULL;
 
 static void restapi_conn_init(RestApiConn *conn, pgsocket fd);
 static void restapi_conn_close(RestApiConn *conn);
@@ -1300,6 +1310,7 @@ restapi_process_conn(RestApiConn *conn)
 	work_cxt = AllocSetContextCreate(TopMemoryContext,
 									 "restapi request",
 									 ALLOCSET_DEFAULT_SIZES);
+	restapi_current_work_cxt = work_cxt;
 	old_cxt = MemoryContextSwitchTo(work_cxt);
 
 	if (conn->error_status != 0)
@@ -1369,6 +1380,7 @@ restapi_process_conn(RestApiConn *conn)
 		/* now a WebSocket connection (restapi_ws.c), 101 queued */
 		MemoryContextSwitchTo(old_cxt);
 		MemoryContextDelete(work_cxt);
+		restapi_current_work_cxt = NULL;
 		return;
 	}
 	else if (resp != NULL)
@@ -1451,6 +1463,7 @@ restapi_process_conn(RestApiConn *conn)
 
 	MemoryContextSwitchTo(old_cxt);
 	MemoryContextDelete(work_cxt);
+	restapi_current_work_cxt = NULL;
 }
 
 /*
@@ -1776,12 +1789,49 @@ pg_restapi_worker_main(Datum main_arg)
 	}
 
 	/*
+	 * Error recovery.  The request handlers catch their own SQL errors, but
+	 * an ERROR raised anywhere else while a connection is serviced (a
+	 * parser, a conversion running out of memory, ...) would otherwise end
+	 * the worker and drop every client.  Instead, abort any transaction,
+	 * close that one connection and go on.  Errors outside a connection
+	 * still end the worker (it is restarted).
+	 */
+	if (sigsetjmp(restapi_error_jmp, 1) != 0)
+	{
+		RestApiConn *conn = restapi_current_conn;
+
+		error_context_stack = NULL;
+		HOLD_INTERRUPTS();
+		EmitErrorReport();
+		AbortCurrentTransaction();
+		MemoryContextSwitchTo(TopMemoryContext);
+		FlushErrorState();
+		restapi_current_conn = NULL;
+		if (restapi_current_work_cxt)
+		{
+			MemoryContextDelete(restapi_current_work_cxt);
+			restapi_current_work_cxt = NULL;
+		}
+		if (conn == NULL)
+			proc_exit(1);
+		if (conn->fd != PGINVALID_SOCKET)
+		{
+			conn->error_status = 500;	/* drain, do not reuse */
+			restapi_conn_close(conn);
+		}
+		RESUME_INTERRUPTS();
+	}
+	PG_exception_stack = &restapi_error_jmp;
+
+	/*
 	 * Main event loop.  "round" numbers its iterations: a TLS connection
 	 * serviced for a socket event is not serviced again in the same round
 	 * for input buffered inside OpenSSL.
 	 */
-	for (uint64 round = 1;; round++)
+	for (;; restapi_round++)
 	{
+		uint64		round = restapi_round;
+
 		WaitEventSet *wes;
 		int			nevents;
 		long		timeout;
@@ -1906,7 +1956,11 @@ pg_restapi_worker_main(Datum main_arg)
 				}
 			}
 			if (ev != 0)
+			{
+				restapi_current_conn = conn;
 				restapi_conn_dispatch(conn, ev);
+				restapi_current_conn = NULL;
+			}
 		}
 
 		/*
@@ -1922,7 +1976,11 @@ pg_restapi_worker_main(Datum main_arg)
 				continue;
 			if (restapi_conn_wanted(conn) > 0 &&
 				(restapi_conn_wanted(conn) & WL_SOCKET_READABLE))
+			{
+				restapi_current_conn = conn;
 				restapi_conn_dispatch(conn, WL_SOCKET_READABLE);
+				restapi_current_conn = NULL;
+			}
 		}
 
 		/*

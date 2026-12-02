@@ -181,6 +181,7 @@ struct RtTopic
 	dlist_head	channels;
 };
 
+static bool rt_json_depth_ok(const char *s, size_t len);
 static MemoryContext RealtimeContext = NULL;
 static MemoryContext rt_msg_cxt = NULL;
 static dlist_head rt_clients = DLIST_STATIC_INIT(rt_clients);
@@ -1390,7 +1391,8 @@ rt_handle_binary(RtClient *c, const uint8 *d, size_t len)
 		double		ttl = 0;
 		char		id[37];
 
-		if (!DirectInputFunctionCallSafe(json_in, ptext, InvalidOid, -1,
+		if (!rt_json_depth_ok(ptext, plen) ||
+			!DirectInputFunctionCallSafe(json_in, ptext, InvalidOid, -1,
 										 (Node *) &escontext, &dj))
 		{
 			if (ch->bc_ack)
@@ -1726,10 +1728,11 @@ rt_dispatch(RtClient *c, char *text)
 		rt_reply_error(c, ch->join_ref, ref, topic, "reason", "unknown event");
 }
 
-void
+bool
 rt_client_message(RtClient *c, char *data, size_t len, bool binary)
 {
 	MemoryContext old;
+	volatile bool ok = true;
 
 	if (rt_max_events_per_second > 0)
 	{
@@ -1745,18 +1748,78 @@ rt_client_message(RtClient *c, char *data, size_t len, bool binary)
 				elog(LOG, "pg_restapi: realtime client over pg_restapi.realtime_max_events_per_second (%d), dropping messages",
 					 rt_max_events_per_second);
 			c->limited_logged = true;
-			return;
+			return true;
 		}
 		c->tokens -= 1.0;
 	}
 
 	old = MemoryContextSwitchTo(rt_msg_cxt);
-	if (binary)
-		rt_handle_binary(c, (const uint8 *) data, len);
-	else
-		rt_dispatch(c, pnstrdup(data, len));
+
+	/*
+	 * An error that escapes the handlers (they catch their own SQL errors)
+	 * must not reach the worker's event loop, which has no handler: it
+	 * would end the worker and drop every client.  Only this connection
+	 * is closed.
+	 */
+	PG_TRY();
+	{
+		if (binary)
+			rt_handle_binary(c, (const uint8 *) data, len);
+		else if (rt_json_depth_ok(data, len))
+			rt_dispatch(c, pnstrdup(data, len));
+		/* else: nested too deeply to parse safely; ignored like non-JSON */
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old);
+		EmitErrorReport();
+		FlushErrorState();
+		if (IsTransactionState() || IsSubTransaction() || IsTransactionBlock())
+			AbortCurrentTransaction();
+		ok = false;
+	}
+	PG_END_TRY();
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(rt_msg_cxt);
+	return ok;
+}
+
+/*
+ * Is the JSON text at most RT_MAX_JSON_DEPTH arrays/objects deep?  The
+ * JSON parser recurses per level and fails with a stack-depth ERROR (not a
+ * soft error) on deep input, so it is checked before parsing.  Invalid
+ * JSON may pass; the parser rejects it.
+ */
+#define RT_MAX_JSON_DEPTH	256
+
+static bool
+rt_json_depth_ok(const char *s, size_t len)
+{
+	int			depth = 0;
+	bool		in_str = false;
+
+	for (size_t i = 0; i < len; i++)
+	{
+		char		ch = s[i];
+
+		if (in_str)
+		{
+			if (ch == '\\')
+				i++;
+			else if (ch == '"')
+				in_str = false;
+		}
+		else if (ch == '"')
+			in_str = true;
+		else if (ch == '[' || ch == '{')
+		{
+			if (++depth > RT_MAX_JSON_DEPTH)
+				return false;
+		}
+		else if ((ch == ']' || ch == '}') && depth > 0)
+			depth--;
+	}
+	return true;
 }
 
 /* ----------------------------------------------------------------

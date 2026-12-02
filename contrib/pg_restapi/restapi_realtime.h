@@ -113,7 +113,7 @@ extern long rt_now_unix(void);
 
 /* called by restapi_ws.c */
 extern RtClient *rt_client_open(RestApiWs *ws, const char *query);
-extern void rt_client_message(RtClient *c, char *data, size_t len, bool binary);
+extern bool rt_client_message(RtClient *c, char *data, size_t len, bool binary);
 extern void rt_client_closed(RtClient *c);
 
 /* broadcast from realtime.send() (restapi_realtime_send.c -> worker) */

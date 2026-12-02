@@ -440,17 +440,31 @@ ws_process_input(RestApiWs *ws)
 					{
 						MemoryContext old = MemoryContextSwitchTo(ws->cxt);
 
-						rt_client_message(ws->rt, plain, plen, ev.opcode == WS_OP_BINARY);
+						if (!rt_client_message(ws->rt, plain, plen, ev.opcode == WS_OP_BINARY))
+							code = WS_CLOSE_INTERNAL;
 						MemoryContextSwitchTo(old);
 					}
 					pfree(plain);
+					if (code != 0)
+					{
+						restapi_ws_close(ws, code, "internal error");
+						off = ws->in_len;
+						break;
+					}
 				}
 				else if (ws->rt)
 				{
 					MemoryContext old = MemoryContextSwitchTo(ws->cxt);
+					bool		ok = rt_client_message(ws->rt, ev.data, ev.len,
+													   ev.opcode == WS_OP_BINARY);
 
-					rt_client_message(ws->rt, ev.data, ev.len, ev.opcode == WS_OP_BINARY);
 					MemoryContextSwitchTo(old);
+					if (!ok)
+					{
+						restapi_ws_close(ws, WS_CLOSE_INTERNAL, "internal error");
+						off = ws->in_len;
+						break;
+					}
 				}
 				break;
 			case WS_EV_PING:
