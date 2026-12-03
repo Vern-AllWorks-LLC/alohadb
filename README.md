@@ -762,7 +762,20 @@ pg_restapi.jwt_aud = 'my-api'                               # recommended when t
 - **SQL:** `pg_restapi_jwt_verify(token)` accepts these tokens too. `pg_restapi_jwt_verify_jwks(token, jwks)` checks a token's signature, `exp` and `nbf` against a key set given as `jsonb` and returns the claims, leaving the other checks to the caller. pg_auth uses it for `signInWithIdToken`.
 - HS256 and public-key tokens can be used side by side. Public-key tokens need AlohaDB built with OpenSSL, which every release build is. Tests: `contrib/pg_restapi/test_jwks_http.py`.
 
-**Functions.** `/functions/v1/<name>` calls `<functions_schema>.<name>(request jsonb)` as the caller's role, with dashes in `<name>` turned into underscores. The function can be written in SQL, PL/pgSQL or Python (`pg_python`). The `request` argument holds `method`, `path`, `query`, `headers.content-type`, `body` (JSON or text), `claims` and `role`. The return type decides the response: `jsonb`/`json` gives JSON, `text` gives plain text, `bytea` gives binary, and `void` gives 204. Return `pg_restapi_http_response` (`status`, `headers`, `body`) to choose the status and Content-Type yourself.
+**Functions.** `/functions/v1/<name>` calls `<functions_schema>.<name>(request jsonb)` as the caller's role, with dashes in `<name>` turned into underscores. The function can be written in SQL, PL/pgSQL, Python (`pg_python`) or JavaScript (`pg_js`, see below). The `request` argument holds `method`, `path`, `query`, `headers.content-type`, `body` (JSON or text), `claims` and `role`. The return type decides the response: `jsonb`/`json` gives JSON, `text` gives plain text, `bytea` gives binary, and `void` gives 204. Return `pg_restapi_http_response` (`status`, `headers`, `body`) to choose the status and Content-Type yourself.
+
+**JavaScript edge functions.** A function in language `js` gets a fuller `request`: `headers` holds every request header except the credentials the server consumed (`Authorization`, `apikey`, `X-PG-Role`, `Proxy-Authorization`), plus `url` (the full request URL), `rawQuery` and, for a body that is not text, `bodyBase64` (with `body` null). Written as a module, its default export receives a web-platform `Request` and returns a `Response`, whose status, headers (except hop-by-hop, `Content-Length` and CORS headers, which the server sets) and bytes are sent as they are. `alohadb functions new|deploy|list|invoke|delete` manages them from `functions/<name>/index.js`. An exception that escapes the function gives 500 `{"error": "internal error"}` (the message goes to the server log); SQL errors keep their usual status.
+
+```js
+// functions/hello/index.js -- alohadb functions deploy hello
+export default {
+  async fetch(req, env, ctx) {
+    const { name } = await req.json();
+    const [row] = await sql`select count(*)::int as n from notes where owner = ${ctx.claims.sub}`;
+    return Response.json({ hello: name, notes: row.n }, { headers: { 'cache-control': 'no-store' } });
+  },
+};
+```
 
 ```sql
 CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
@@ -770,7 +783,7 @@ CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
 -- client.functions.invoke('hello', { body: { name: 'Ada' } })
 ```
 
-**Migrations and types.** The `alohadb` command (`pip install "alohadb[cli]"`, see `clients/python`) applies SQL migrations with checksums (`alohadb migration new|up|status|repair`), writes a migration from the differences between a database and the migrations (`alohadb db diff`, a catalog-based diff through a temporary shadow database) and deploys pending migrations to another database (`alohadb db push [--dry-run]`). It also generates the `Database` TypeScript type for `createClient<Database>()` (`alohadb gen types typescript`) and signs keys (`alohadb gen keys`).
+**Migrations and types.** The `alohadb` command (`pip install "alohadb[cli]"`, see `clients/python`) applies SQL migrations with checksums (`alohadb migration new|up|status|repair`), writes a migration from the differences between a database and the migrations (`alohadb db diff`, a catalog-based diff through a temporary shadow database) and deploys pending migrations to another database (`alohadb db push [--dry-run]`). It also generates the `Database` TypeScript type for `createClient<Database>()` (`alohadb gen types typescript`), signs keys (`alohadb gen keys`) and deploys JavaScript edge functions (`alohadb functions new|deploy|list|invoke|delete`).
 
 **Container image and local stack.** `docker/Dockerfile` builds an AlohaDB image from the source tree (released as `ghcr.io/vern-allworks-llc/alohadb`); its entrypoint initializes the database on first start and can enable this backend (`ALOHADB_AUTH=on`, `ALOHADB_STORAGE=on`, `ALOHADB_REALTIME=on`, `ALOHADB_JWT_SECRET`). `docker/compose.yaml`, or `alohadb start|status|stop` with docker or podman, runs a local development stack with SQL on port 54320 and this HTTP API on port 8432. See `docker/README.md`.
 
@@ -1517,6 +1530,30 @@ SELECT python_exec('normalize', '{"value":"  Hello "}');
 
 **Tip:** The `xue` modules are available to PL/Python and `pg_python` code, e.g. `from xue.units import meters` or `from xue.secret import Secret`. Xue's opt-in startup features follow the server's environment: setting `XUE_STRICT=1` for the server process (for example in its systemd unit) turns on runtime type checking of annotated Python functions.
 
+### `pg_js` — JavaScript functions and edge functions
+
+A trusted procedural language, `js`, on an embedded ES2023+ JavaScript engine built from vendored source (MIT licence, see `NOTICE`), with the web-platform APIs edge functions use: `Request`, `Response`, `Headers`, `URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `Blob`, `FormData` (URL-encoded), `AbortController`, `crypto.getRandomValues`/`randomUUID`/`subtle.digest`/HMAC `subtle.sign`/`verify`, `atob`/`btoa`, `structuredClone`, `setTimeout`/`setInterval`, `queueMicrotask`, `console.*` (to the server log at `pg_js.console_level`, default `log`) and `fetch()`. A function body is either the statements of an async function whose parameters are the SQL arguments (named, or `$1`, `$2`, ...), or an ES module whose default export is a function or an object with a `fetch(request, env, ctx)` method; a module function declared `(request jsonb)` is an edge function (see *JavaScript edge functions* under `pg_restapi`). Promises, timers and microtasks run to completion before the call returns.
+
+```sql
+CREATE EXTENSION pg_js;
+CREATE FUNCTION add(a int, b int) RETURNS int LANGUAGE js AS $$ return a + b $$;
+CREATE FUNCTION active_titles(min_votes int) RETURNS SETOF text LANGUAGE js AS $$
+  const rows = await sql`select title from posts where votes >= ${min_votes}`;
+  return rows.map((r) => r.title.toUpperCase());
+$$;
+CREATE FUNCTION stamp() RETURNS trigger LANGUAGE js AS $$ NEW.updated_by = TG.op + ' by ' + (await sql`select current_user u`)[0].u $$;
+DO $$ console.log(new URL('/a?b=1', 'https://example.com').href) $$ LANGUAGE js;
+```
+
+- **Values.** `boolean`, numbers (`bigint` beyond 2^53 as `BigInt`), `numeric` (as a number; return a string for exact values), text types, `json`/`jsonb` (parsed), `bytea` (`Uint8Array`), `date`/`timestamp`/`timestamptz` (`Date`; `timestamp` is read as UTC), arrays (nested), composite types (objects) and `NULL` (`null`) convert both ways; other types arrive as their text form and can be returned as strings. Set-returning functions return an array or any iterable; triggers get `NEW`, `OLD` and `TG` (`op`, `when`, `level`, `name`, `table`, `schema`, `args`) and return a row object, `null` (skip) or nothing (keep `NEW`, changes included). `DO` blocks and polymorphic and `VARIADIC` arguments work.
+- **SQL.** ``sql`select ... ${value}` `` (an array of row objects, with `count` and `command`) and `db.query(text, params)` (`{rows, rowCount, command}`) run parameterised statements with the caller's privileges and row-level security; parameter types are inferred like `PREPARE`. Each statement runs in a subtransaction, so a failed one throws a catchable `SqlError` (`sqlstate`, `detail`, `hint`) and rolls back alone. `STABLE` functions are read-only.
+- **Secrets.** `env.get(name)` (or `env.NAME`) reads `pg_js_env`, filled with `pg_js_env_set(name, value)` or `pg_js_env_set_vault(name, vault_key)` (the value stays encrypted in `pg_vault`). A function reads secrets with its owner's privileges: grant `SELECT` on `pg_js_env` to the roles that deploy functions; callers need no access, and nobody else can read the table.
+- **`fetch()`.** Outbound HTTP/HTTPS through libcurl, off by default: `pg_js.fetch_allowed_hosts` (superuser) lists `host`, `host:port`, `*.domain` or `*`, checked again on every redirect. `pg_js.fetch_timeout` (default 10s, also capped by the time left) and `pg_js.fetch_max_bytes` (default 10MB) bound each request. It is synchronous underneath: concurrent `fetch()` calls run one after another. Bodies are buffered (no streams). Builds without libcurl throw on `fetch()`.
+- **Isolation and limits.** No file system, process, environment or module loading (`import` of anything fails). Each function gets one engine context per calling role, cached in the server process (`pg_js.max_contexts`, default 32 per process; `pg_js_contexts()` lists them, `pg_js_reset()` drops them): module-level state survives between calls of the same role in the same process, never across roles or functions, so do not keep per-user data in globals (many end users share the `authenticated` role); `pg_js.context_reuse = off` gives every call a fresh context. Each context's heap is limited by `pg_js.memory_limit` (default 64MB, superuser) and each call's time by `pg_js.time_limit` (default 10s, capped by the superuser setting `pg_js.max_time_limit`); query cancel and `statement_timeout` also stop a running script, and none of these can be caught by the script. The engine stack gets what the kernel stack limit leaves above `max_stack_depth`. A context is rebuilt after an error escapes a call, and when the function is replaced.
+- **Trusted.** Any role with `USAGE` on the language may create functions: code can only reach SQL as the caller, the hosts a superuser allowed and the secrets its owner may read.
+
+**Use case:** Webhooks, request validation, signature checks (`crypto.subtle`), response shaping and calls to external APIs next to the data, written in the language of the client.
+
 ### `pg_codefs` — Versioned virtual filesystem
 
 A virtual filesystem with git-like versioning, branches, locks, and policies for AI-native development.
@@ -1773,6 +1810,10 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### Unreleased
+
+- **JavaScript functions and edge functions (`pg_js`):** a new trusted procedural language, `js`, on an embedded ES2023+ engine built from vendored source, with web-platform APIs (`Request`, `Response`, `Headers`, `URL`, `TextEncoder`, Web Crypto digests and HMAC, timers, `console`, `fetch()` restricted by `pg_js.fetch_allowed_hosts`), SQL access as the caller (``sql`...` `` and `db.query`), secrets (`env.get`), per-function-and-role cached contexts and heap, time and stack limits. `/functions/v1/<name>` passes JavaScript functions the full request (headers, URL, binary bodies) and sends the `Response` they return. `alohadb functions new|deploy|list|invoke|delete` manages `functions/<name>/index.js`. See `pg_js`.
 
 ### 21.9.0 — December 2026
 
