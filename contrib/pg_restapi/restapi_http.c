@@ -56,6 +56,7 @@
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
+#include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/waiteventset.h"
 #include "utils/wait_event.h"
@@ -78,6 +79,15 @@
  * Forward declarations
  * ---------------------------------------------------------------- */
 
+/*
+ * Error recovery in the event loop (see pg_restapi_worker_main): the
+ * connection being serviced and the request's memory, if any.
+ */
+static RestApiConn *volatile restapi_current_conn = NULL;
+static sigjmp_buf restapi_error_jmp;
+static uint64 restapi_round = 1;
+static MemoryContext restapi_current_work_cxt = NULL;
+
 static void restapi_conn_init(RestApiConn *conn, pgsocket fd);
 static void restapi_conn_close(RestApiConn *conn);
 static bool restapi_conn_read(RestApiConn *conn);
@@ -86,9 +96,11 @@ static bool restapi_request_complete(RestApiConn *conn);
 static void restapi_process_conn(RestApiConn *conn);
 static void restapi_conn_next_request(RestApiConn *conn);
 static bool restapi_conn_idle(RestApiConn *conn);
+static bool restapi_conn_stalled(RestApiConn *conn, TimestampTz now, long *timeout);
 static const char *http_status_reason(int status);
 static int	find_header_end(const char *buf, int len);
-static int	chunked_scan(const char *p, int len, char *out, int *out_len);
+static int	chunked_scan(const char *p, int len, char *out, int *out_len,
+						 int *resume_pos, int *resume_decoded);
 static bool parse_content_length(const char *val, int vlen, int *result);
 
 /* ----------------------------------------------------------------
@@ -209,12 +221,26 @@ parse_content_length(const char *val, int vlen, int *result)
  * Returns the number of bytes consumed when the terminating chunk and
  * trailers are complete, 0 if more data is needed, -1 if malformed.
  * *out_len receives the decoded length.
+ *
+ * With resume_pos (and out == NULL), scanning starts at *resume_pos with
+ * *resume_decoded body bytes before it, and both are advanced past every
+ * complete chunk: a body that arrives in many small reads is then scanned
+ * once in total, not once per read (which is quadratic in the number of
+ * chunks and lets one client stall the worker).
  */
 static int
-chunked_scan(const char *p, int len, char *out, int *out_len)
+chunked_scan(const char *p, int len, char *out, int *out_len,
+			 int *resume_pos, int *resume_decoded)
 {
 	int			pos = 0;
 	int			decoded = 0;
+
+	Assert(resume_pos == NULL || out == NULL);
+	if (resume_pos)
+	{
+		pos = *resume_pos;
+		decoded = *resume_decoded;
+	}
 
 	for (;;)
 	{
@@ -290,6 +316,11 @@ chunked_scan(const char *p, int len, char *out, int *out_len)
 			memcpy(out + decoded, p + pos, size);
 		decoded += (int) size;
 		pos += (int) size + 2;
+		if (resume_pos)
+		{
+			*resume_pos = pos;
+			*resume_decoded = decoded;
+		}
 	}
 }
 
@@ -606,10 +637,10 @@ http_parse_request(const char *raw, int raw_len, RestApiRequest *req)
 		int			decoded_len = 0;
 		int			body_avail = raw_len - header_len;
 
-		if (chunked_scan(body_start, body_avail, NULL, &decoded_len) <= 0)
+		if (chunked_scan(body_start, body_avail, NULL, &decoded_len, NULL, NULL) <= 0)
 			return false;
 		req->body = palloc(decoded_len + 1);
-		(void) chunked_scan(body_start, body_avail, req->body, &decoded_len);
+		(void) chunked_scan(body_start, body_avail, req->body, &decoded_len, NULL, NULL);
 		req->body[decoded_len] = '\0';
 		req->body_len = decoded_len;
 		req->content_length = decoded_len;
@@ -781,6 +812,8 @@ http_format_response(RestApiResponse *resp, int keepalive_secs, int *out_len)
 	return buf.data;
 }
 
+#ifndef RESTAPI_HTTP1_FUZZ		/* fuzz/http1_fuzz.c: parsers and framing only */
+
 /* ----------------------------------------------------------------
  * Connection management helpers
  * ---------------------------------------------------------------- */
@@ -808,6 +841,8 @@ restapi_conn_init(RestApiConn *conn, pgsocket fd)
 	conn->keep_alive = false;
 	conn->requests = 0;
 	conn->idle_since = GetCurrentTimestamp();
+	conn->request_start = conn->progress_at = conn->idle_since;
+	conn->scan_pos = conn->chunk_pos = conn->chunk_decoded = 0;
 }
 
 /*
@@ -832,9 +867,45 @@ restapi_conn_next_request(RestApiConn *conn)
 	conn->keep_alive = false;
 	conn->body_limit = RESTAPI_MAX_BODY_BYTES();
 	conn->idle_since = GetCurrentTimestamp();
+	/* pipelined bytes already received start the next request */
+	conn->request_start = conn->progress_at = conn->idle_since;
+	conn->scan_pos = conn->chunk_pos = conn->chunk_decoded = 0;
 	conn->state = RESTAPI_CONN_READING;
 	if (conn->read_len > 0 && restapi_request_complete(conn))
 		restapi_process_conn(conn);
+}
+
+/*
+ * Has an HTTP/1.1 connection in the middle of a request or response run out
+ * of pg_restapi.request_timeout?  The headers must arrive within the timeout
+ * of the request's first byte; a body being received, or a response being
+ * sent, must make some progress within it.  Otherwise lowers *timeout (ms)
+ * to the deadline.  Without this a client that sends a request very slowly,
+ * or never reads its response, holds its slot (and its buffers, which can
+ * be as large as a body or download) for ever.
+ */
+static bool
+restapi_conn_stalled(RestApiConn *conn, TimestampTz now, long *timeout)
+{
+	TimestampTz since;
+	TimestampTz deadline;
+	long		ms;
+
+	if (conn->fd == PGINVALID_SOCKET || conn->h2 != NULL || conn->ws != NULL)
+		return false;
+	if (conn->state == RESTAPI_CONN_READING && conn->read_len > 0)
+		since = conn->header_len == 0 ? conn->request_start : conn->progress_at;
+	else if (conn->state == RESTAPI_CONN_WRITING)
+		since = conn->progress_at;
+	else
+		return false;
+	deadline = TimestampTzPlusSeconds(since, restapi_request_timeout);
+	if (now >= deadline)
+		return true;
+	ms = TimestampDifferenceMilliseconds(now, deadline);
+	if (*timeout < 0 || ms + 1 < *timeout)
+		*timeout = ms + 1;
+	return false;
 }
 
 /* Waiting for a request with nothing of it received (may be closed when idle)? */
@@ -929,6 +1000,12 @@ restapi_conn_read(RestApiConn *conn)
 
 	if (n > 0)
 	{
+		TimestampTz now = GetCurrentTimestamp();
+
+		/* the first bytes of a request start its header deadline */
+		if (conn->read_len == 0)
+			conn->request_start = now;
+		conn->progress_at = now;
 		conn->read_len += n;
 		conn->read_buf[conn->read_len] = '\0';
 		return true;
@@ -967,6 +1044,7 @@ restapi_conn_write(RestApiConn *conn)
 
 	if (n > 0)
 	{
+		conn->progress_at = GetCurrentTimestamp();
 		conn->write_pos += n;
 		if (conn->write_pos >= conn->write_len)
 		{
@@ -987,6 +1065,8 @@ restapi_conn_write(RestApiConn *conn)
 		return false;		/* real error */
 	}
 }
+
+#endif							/* !RESTAPI_HTTP1_FUZZ */
 
 /* Does the request line target a path starting with prefix? */
 static bool
@@ -1019,12 +1099,17 @@ restapi_request_complete(RestApiConn *conn)
 	max_body = conn->body_limit;
 	if (conn->header_len == 0)
 	{
-		int			hlen = find_header_end(conn->read_buf, conn->read_len);
+		/* search only what was not searched before (minus a partial CRLFCRLF) */
+		int			from = Max(conn->scan_pos - 3, 0);
+		int			hlen = find_header_end(conn->read_buf + from, conn->read_len - from);
 		HttpFraming f;
 		bool		expect_continue;
 
+		if (hlen >= 0)
+			hlen += from;
 		if (hlen < 0)
 		{
+			conn->scan_pos = conn->read_len;
 			if (conn->read_len > RESTAPI_MAX_HEADER_SIZE)
 			{
 				conn->error_status = 431;
@@ -1084,7 +1169,8 @@ restapi_request_complete(RestApiConn *conn)
 			return true;
 		}
 		r = chunked_scan(conn->read_buf + conn->header_len,
-						 conn->read_len - conn->header_len, NULL, &decoded);
+						 conn->read_len - conn->header_len, NULL, &decoded,
+						 &conn->chunk_pos, &conn->chunk_decoded);
 		if (r < 0)
 		{
 			conn->error_status = 400;
@@ -1105,6 +1191,8 @@ restapi_request_complete(RestApiConn *conn)
 	conn->request_len = conn->header_len + conn->content_length;
 	return true;
 }
+
+#ifndef RESTAPI_HTTP1_FUZZ
 
 /*
  * Copy a response into cxt (the handler allocates it in SPI memory, which
@@ -1222,6 +1310,7 @@ restapi_process_conn(RestApiConn *conn)
 	work_cxt = AllocSetContextCreate(TopMemoryContext,
 									 "restapi request",
 									 ALLOCSET_DEFAULT_SIZES);
+	restapi_current_work_cxt = work_cxt;
 	old_cxt = MemoryContextSwitchTo(work_cxt);
 
 	if (conn->error_status != 0)
@@ -1291,6 +1380,7 @@ restapi_process_conn(RestApiConn *conn)
 		/* now a WebSocket connection (restapi_ws.c), 101 queued */
 		MemoryContextSwitchTo(old_cxt);
 		MemoryContextDelete(work_cxt);
+		restapi_current_work_cxt = NULL;
 		return;
 	}
 	else if (resp != NULL)
@@ -1342,6 +1432,7 @@ restapi_process_conn(RestApiConn *conn)
 		conn->write_buf = formatted;
 		conn->write_len = formatted_len;
 		conn->write_pos = 0;
+		conn->progress_at = GetCurrentTimestamp();
 	}
 
 	conn->state = RESTAPI_CONN_WRITING;
@@ -1372,6 +1463,7 @@ restapi_process_conn(RestApiConn *conn)
 
 	MemoryContextSwitchTo(old_cxt);
 	MemoryContextDelete(work_cxt);
+	restapi_current_work_cxt = NULL;
 }
 
 /*
@@ -1697,12 +1789,49 @@ pg_restapi_worker_main(Datum main_arg)
 	}
 
 	/*
+	 * Error recovery.  The request handlers catch their own SQL errors, but
+	 * an ERROR raised anywhere else while a connection is serviced (a
+	 * parser, a conversion running out of memory, ...) would otherwise end
+	 * the worker and drop every client.  Instead, abort any transaction,
+	 * close that one connection and go on.  Errors outside a connection
+	 * still end the worker (it is restarted).
+	 */
+	if (sigsetjmp(restapi_error_jmp, 1) != 0)
+	{
+		RestApiConn *conn = restapi_current_conn;
+
+		error_context_stack = NULL;
+		HOLD_INTERRUPTS();
+		EmitErrorReport();
+		AbortCurrentTransaction();
+		MemoryContextSwitchTo(TopMemoryContext);
+		FlushErrorState();
+		restapi_current_conn = NULL;
+		if (restapi_current_work_cxt)
+		{
+			MemoryContextDelete(restapi_current_work_cxt);
+			restapi_current_work_cxt = NULL;
+		}
+		if (conn == NULL)
+			proc_exit(1);
+		if (conn->fd != PGINVALID_SOCKET)
+		{
+			conn->error_status = 500;	/* drain, do not reuse */
+			restapi_conn_close(conn);
+		}
+		RESUME_INTERRUPTS();
+	}
+	PG_exception_stack = &restapi_error_jmp;
+
+	/*
 	 * Main event loop.  "round" numbers its iterations: a TLS connection
 	 * serviced for a socket event is not serviced again in the same round
 	 * for input buffered inside OpenSSL.
 	 */
-	for (uint64 round = 1;; round++)
+	for (;; restapi_round++)
 	{
+		uint64		round = restapi_round;
+
 		WaitEventSet *wes;
 		int			nevents;
 		long		timeout;
@@ -1765,6 +1894,12 @@ pg_restapi_worker_main(Datum main_arg)
 				if (timeout < 0 || ms + 1 < timeout)
 					timeout = ms + 1;
 			}
+			/* requests that arrive, or responses that leave, too slowly */
+			else if (restapi_request_timeout > 0 && restapi_conn_stalled(&conns[i], now, &timeout))
+			{
+				restapi_conn_close(&conns[i]);
+				continue;
+			}
 			wanted = restapi_conn_wanted(&conns[i]);
 			if (wanted < 0)
 				continue;
@@ -1821,7 +1956,11 @@ pg_restapi_worker_main(Datum main_arg)
 				}
 			}
 			if (ev != 0)
+			{
+				restapi_current_conn = conn;
 				restapi_conn_dispatch(conn, ev);
+				restapi_current_conn = NULL;
+			}
 		}
 
 		/*
@@ -1837,7 +1976,11 @@ pg_restapi_worker_main(Datum main_arg)
 				continue;
 			if (restapi_conn_wanted(conn) > 0 &&
 				(restapi_conn_wanted(conn) & WL_SOCKET_READABLE))
+			{
+				restapi_current_conn = conn;
 				restapi_conn_dispatch(conn, WL_SOCKET_READABLE);
+				restapi_current_conn = NULL;
+			}
 		}
 
 		/*
@@ -1849,3 +1992,5 @@ pg_restapi_worker_main(Datum main_arg)
 			restapi_accept(grpc_fd, conns, nconns, true);
 	}
 }
+
+#endif							/* !RESTAPI_HTTP1_FUZZ */

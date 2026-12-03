@@ -48,6 +48,9 @@ run timeout2
 set_conf pg_restapi.keepalive_timeout 0
 run off
 set_conf pg_restapi.keepalive_timeout ''
+set_conf pg_restapi.request_timeout 2
+run slow
+set_conf pg_restapi.request_timeout ''
 
 if [ -n "${RESTART_CMD:-}" ]; then
   q "ALTER SYSTEM SET pg_restapi.max_connections = 8"

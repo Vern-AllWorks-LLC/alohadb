@@ -1,6 +1,6 @@
 # pg_auth extension
 comment = 'Authentication (users, sessions, JWTs, MFA, OAuth, SAML) for /auth/v1 in pg_restapi'
-default_version = '1.1'
+default_version = '1.2'
 module_pathname = '$libdir/pg_auth'
 relocatable = false
 schema = auth

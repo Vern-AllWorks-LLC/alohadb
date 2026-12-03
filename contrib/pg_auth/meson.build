@@ -41,6 +41,7 @@ install_data(
   'pg_auth.control',
   'pg_auth--1.0.sql',
   'pg_auth--1.0--1.1.sql',
+  'pg_auth--1.1--1.2.sql',
   kwargs: contrib_data_args,
 )
 
@@ -54,6 +55,7 @@ tests += {
       'pg_auth_webauthn',
       'pg_auth_saml',
       'pg_auth_upgrade',
+      'pg_auth_security',
     ],
   },
 }

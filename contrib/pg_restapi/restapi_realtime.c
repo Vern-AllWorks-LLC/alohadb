@@ -181,6 +181,9 @@ struct RtTopic
 	dlist_head	channels;
 };
 
+static bool rt_json_depth_ok(const char *s, size_t len);
+
+#define RT_MAX_PG_CHANGES_PER_CHANNEL	100
 static MemoryContext RealtimeContext = NULL;
 static MemoryContext rt_msg_cxt = NULL;
 static dlist_head rt_clients = DLIST_STATIC_INIT(rt_clients);
@@ -758,10 +761,26 @@ rt_authenticate(const char *token, MemoryContext cxt, char **role, char **claims
 static void
 rt_set_channel_identity(RtChannel *ch, char *role, char *claims, int64 exp)
 {
+	char	   *old_role = ch->role;
+	char	   *old_claims = ch->claims;
+	char	   *old_ident = ch->ident;
+
 	ch->role = role;
 	ch->claims = claims;
 	ch->ident = MemoryContextStrdup(ch->cxt, psprintf("%s\n%s", role, claims));
 	ch->token_exp = exp;
+
+	/*
+	 * The previous identity (a token refresh): free it, or every
+	 * access_token message would grow the channel's memory for as long
+	 * as the connection lasts.  Nothing else keeps these pointers.
+	 */
+	if (old_role && old_role != role)
+		pfree(old_role);
+	if (old_claims && old_claims != claims)
+		pfree(old_claims);
+	if (old_ident)
+		pfree(old_ident);
 }
 
 static void
@@ -1057,6 +1076,18 @@ rt_handle_join(RtClient *c, const char *join_ref, const char *ref,
 		JsonbContainer *arr = pcv.val.binary.data;
 		int			n = JsonContainerSize(arr);
 
+		/*
+		 * Each entry costs catalog lookups at the join and work for every
+		 * change afterwards: bound them per channel.
+		 */
+		if (n > RT_MAX_PG_CHANGES_PER_CHANNEL)
+		{
+			rt_reply_error(c, join_ref, ref, topic, "reason",
+						   psprintf("too many postgres_changes entries (at most %d per channel)",
+									RT_MAX_PG_CHANGES_PER_CHANNEL));
+			MemoryContextDelete(ch->cxt);
+			return;
+		}
 		for (int i = 0; i < n; i++)
 		{
 			JsonbValue *e = getIthJsonbValueFromContainer(arr, i);
@@ -1390,7 +1421,8 @@ rt_handle_binary(RtClient *c, const uint8 *d, size_t len)
 		double		ttl = 0;
 		char		id[37];
 
-		if (!DirectInputFunctionCallSafe(json_in, ptext, InvalidOid, -1,
+		if (!rt_json_depth_ok(ptext, plen) ||
+			!DirectInputFunctionCallSafe(json_in, ptext, InvalidOid, -1,
 										 (Node *) &escontext, &dj))
 		{
 			if (ch->bc_ack)
@@ -1726,10 +1758,11 @@ rt_dispatch(RtClient *c, char *text)
 		rt_reply_error(c, ch->join_ref, ref, topic, "reason", "unknown event");
 }
 
-void
+bool
 rt_client_message(RtClient *c, char *data, size_t len, bool binary)
 {
 	MemoryContext old;
+	volatile bool ok = true;
 
 	if (rt_max_events_per_second > 0)
 	{
@@ -1745,18 +1778,78 @@ rt_client_message(RtClient *c, char *data, size_t len, bool binary)
 				elog(LOG, "pg_restapi: realtime client over pg_restapi.realtime_max_events_per_second (%d), dropping messages",
 					 rt_max_events_per_second);
 			c->limited_logged = true;
-			return;
+			return true;
 		}
 		c->tokens -= 1.0;
 	}
 
 	old = MemoryContextSwitchTo(rt_msg_cxt);
-	if (binary)
-		rt_handle_binary(c, (const uint8 *) data, len);
-	else
-		rt_dispatch(c, pnstrdup(data, len));
+
+	/*
+	 * An error that escapes the handlers (they catch their own SQL errors)
+	 * must not reach the worker's event loop, which has no handler: it
+	 * would end the worker and drop every client.  Only this connection
+	 * is closed.
+	 */
+	PG_TRY();
+	{
+		if (binary)
+			rt_handle_binary(c, (const uint8 *) data, len);
+		else if (rt_json_depth_ok(data, len))
+			rt_dispatch(c, pnstrdup(data, len));
+		/* else: nested too deeply to parse safely; ignored like non-JSON */
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old);
+		EmitErrorReport();
+		FlushErrorState();
+		if (IsTransactionState() || IsSubTransaction() || IsTransactionBlock())
+			AbortCurrentTransaction();
+		ok = false;
+	}
+	PG_END_TRY();
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(rt_msg_cxt);
+	return ok;
+}
+
+/*
+ * Is the JSON text at most RT_MAX_JSON_DEPTH arrays/objects deep?  The
+ * JSON parser recurses per level and fails with a stack-depth ERROR (not a
+ * soft error) on deep input, so it is checked before parsing.  Invalid
+ * JSON may pass; the parser rejects it.
+ */
+#define RT_MAX_JSON_DEPTH	256
+
+static bool
+rt_json_depth_ok(const char *s, size_t len)
+{
+	int			depth = 0;
+	bool		in_str = false;
+
+	for (size_t i = 0; i < len; i++)
+	{
+		char		ch = s[i];
+
+		if (in_str)
+		{
+			if (ch == '\\')
+				i++;
+			else if (ch == '"')
+				in_str = false;
+		}
+		else if (ch == '"')
+			in_str = true;
+		else if (ch == '[' || ch == '{')
+		{
+			if (++depth > RT_MAX_JSON_DEPTH)
+				return false;
+		}
+		else if ((ch == ']' || ch == '}') && depth > 0)
+			depth--;
+	}
+	return true;
 }
 
 /* ----------------------------------------------------------------

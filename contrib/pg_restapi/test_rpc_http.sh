@@ -200,6 +200,8 @@ q "DROP SCHEMA IF EXISTS functions CASCADE; CREATE SCHEMA functions; GRANT USAGE
      AS \$f\$BEGIN RAISE EXCEPTION 'bad input' USING HINT = 'send a name'; END\$f\$;
    CREATE FUNCTION functions.nothing(request jsonb) RETURNS void LANGUAGE sql AS 'SELECT';
    CREATE FUNCTION functions.secret(request jsonb) RETURNS text LANGUAGE sql AS \$f\$SELECT 'classified'\$f\$;
+   CREATE FUNCTION functions.blob(request jsonb) RETURNS bytea LANGUAGE sql
+     AS \$f\$SELECT '\\x41004200'::bytea || pg_catalog.decode(pg_catalog.repeat('00', 65536), 'hex') || '\\x5a'::bytea\$f\$;
    REVOKE EXECUTE ON FUNCTION functions.secret(jsonb) FROM PUBLIC" >/dev/null
 TU=$(q "SET pg_restapi.jwt_secret = 'rpc-test-secret-0123456789-0123456789'; SELECT pg_restapi_jwt_sign('{\"role\": \"authenticated\", \"sub\": \"fn-user\", \"exp\": 4102444800}')" | tail -1)
 fn() { curl -s -o "$tmp/out" -w '%{http_code} %{content_type}' --max-time 30 -H "Authorization: Bearer $TU" "$@"; }
@@ -210,6 +212,8 @@ check "fn: text result" "got hi" "$(cat "$tmp/out")"
 check "fn: custom status + content type" "418 application/xml" "$(fn "$BASE/functions/v1/teapot")"
 check "fn: raised error" 400 "$(fn "$BASE/functions/v1/boom" | cut -d' ' -f1)"
 check "fn: error hint" "send a name" "$(js "d['hint']")"
+check "fn: bytea with NULs" "200 application/octet-stream" "$(fn "$BASE/functions/v1/blob")"
+check "fn: bytea body is exact" "65541 4100420000 5a" "$(python3 -c "d=open('$tmp/out','rb').read(); print(len(d), d[:5].hex(), d[-1:].hex())")"
 check "fn: void -> 204" 204 "$(fn -X POST "$BASE/functions/v1/nothing" | cut -d' ' -f1)"
 check "fn: no EXECUTE -> 404" 404 "$(fn "$BASE/functions/v1/secret" | cut -d' ' -f1)"
 check "fn: unknown function" 404 "$(fn "$BASE/functions/v1/nope" | cut -d' ' -f1)"

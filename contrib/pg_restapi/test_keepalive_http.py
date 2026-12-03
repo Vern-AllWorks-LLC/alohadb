@@ -9,6 +9,7 @@ Driven by test_keepalive_http.sh, which sets the server up for each phase:
   timeout2   pg_restapi.keepalive_timeout = 2
   off        pg_restapi.keepalive_timeout = 0
   evict      pg_restapi.max_connections = 8
+  slow       pg_restapi.request_timeout = 2 (slow and stalled clients)
 With a CA file the connections use TLS (pg_restapi.ssl = on).
 Prints "ok - ..." / "FAIL - ..." lines; exits 1 on a failure.
 """
@@ -288,6 +289,65 @@ elif phase == 'evict':
     check('... and still work', idle[7].response()[0] == 200)
     for c in idle + [n]:
         c.close()
+
+elif phase == 'slow':
+    # headers trickling in: closed about 2 s after the first byte
+    c = Conn()
+    t0 = time.time()
+    c.send(b'GET / HTTP/1.1\r\n')
+    closed = False
+    for i in range(12):
+        time.sleep(0.5)
+        try:
+            c.send(b'X-Pad: 1\r\n')
+        except OSError:
+            closed = True
+            break
+    closed = closed or c.closed(2.0)
+    el = time.time() - t0
+    check('headers sent too slowly: connection closed', closed and el <= 5.0, f'{el:.2f} s')
+    c.close()
+
+    # body that stops arriving
+    c = Conn()
+    t0 = time.time()
+    c.send((f'POST {ECHO} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n'
+            f'Content-Length: 100\r\n\r\n{{"a": ').encode())
+    check('stalled body: connection closed', c.closed(6.0) and time.time() - t0 <= 4.5,
+          f'{time.time() - t0:.2f} s')
+    c.close()
+
+    # a body sent slowly but steadily is still received
+    c = Conn()
+    body = b'{"n": 1, "pad": "' + b'y' * 40 + b'"}'
+    c.send((f'POST {ECHO} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n'
+            f'Content-Length: {len(body)}\r\n\r\n').encode())
+    for i in range(0, len(body), 12):
+        time.sleep(0.6)
+        c.send(body[i:i + 12])
+    st, _, b = c.response()
+    check('slow but steady body is served', st == 200 and json.loads(b)['n'] == 1, f'{st} {b[:60]!r}')
+    c.close()
+
+    # many tiny chunks are scanned in linear time: the worker stays responsive
+    chunks = b'1\r\n \r\n' * 150000
+    payload = b'{"n": 5}'
+    c = Conn()
+    c.send((f'POST {ECHO} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n'
+            f'Transfer-Encoding: chunked\r\n\r\n').encode())
+    t0 = time.time()
+    for i in range(0, len(chunks), 1400):
+        c.send(chunks[i:i + 1400])
+    c.send(f'{len(payload):x}\r\n'.encode() + payload + b'\r\n0\r\n\r\n')
+    st, _, b = c.response()
+    el = time.time() - t0
+    check('150000 one-byte chunks', st in (200, 413), f'{st} {b[:80]!r}')
+    check('... handled quickly', el < 10.0, f'{el:.2f} s')
+    c.close()
+    probe = Conn()
+    probe.send(get(ITEMS))
+    check('server still answers', probe.response()[0] == 200)
+    probe.close()
 
 else:
     sys.exit(f'unknown phase {phase}')

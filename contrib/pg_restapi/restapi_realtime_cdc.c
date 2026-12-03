@@ -1251,6 +1251,7 @@ deliver_change(MemoryContext change_cxt, char op, RtRel *rel, RtTuple *newt,
 		{
 			RtPgSub    *s = refs[k].sub;
 			bool		usable = s->filter_sql != NULL;
+			bool		blocked = false;
 
 			if (usable)
 			{
@@ -1266,11 +1267,21 @@ deliver_change(MemoryContext change_cxt, char op, RtRel *rel, RtTuple *newt,
 							ci_idx = i;
 					if (ci_idx < 0 || !eval_present[ci_idx])
 						usable = false;
+
+					/*
+					 * ... but one on a column the role may no longer read
+					 * (privilege revoked, or a token for another role since
+					 * the join) never matches: it would tell its value.
+					 */
+					if (list_has_str(ai->hidden, (char *) lfirst(lc)))
+						blocked = true;
 				}
 			}
 			if (k > g0)
 				appendStringInfoChar(&sql, ',');
-			if (usable)
+			if (blocked)
+				appendStringInfoString(&sql, "false");
+			else if (usable)
 				appendStringInfo(&sql, "COALESCE((%s), false)", s->filter_sql);
 			else
 				appendStringInfoString(&sql, "true");

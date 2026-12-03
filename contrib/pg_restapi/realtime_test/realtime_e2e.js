@@ -363,6 +363,30 @@ async function testProtocol() {
   check('rate limit: allowed again after refill', await waitFor(() => rl.msgs.some((m) => arr(m).ref === 'again')));
   rl.close();
 
+  // deeply nested JSON: ignored, and the server keeps serving (it used to end the worker)
+  const dn = await rawSocket();
+  dn.write(frame(0x1, Buffer.from('['.repeat(200000))));
+  await sleep(500);
+  dn.write(frame(0x1, Buffer.from(JSON.stringify(['1', 'n1', 'phoenix', 'heartbeat', {}]))));
+  check('deeply nested message ignored, connection still served', await waitFor(() => dn.texts.some((t) => t.includes('"n1"'))), dn.texts);
+  dn.destroy();
+  const dn2 = await rawSocket();
+  dn2.write(frame(0x1, Buffer.from(JSON.stringify(['1', '1', 'realtime:bin', 'phx_join', { config: {} }]))));
+  await waitFor(() => dn2.texts.length > 0);
+  dn2.write(frame(0x2, Buffer.concat([Buffer.from([0x03, 1, 1, 12, 2, 0, 1]), Buffer.from('12realtime:binev'), Buffer.from('['.repeat(200000))])));
+  await sleep(500);
+  dn2.destroy();
+  const alive = await httpRaw('GET /rest/v1/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+  check('deeply nested messages: server still answers', /^HTTP\/1.1 /.test(alive), alive.slice(0, 40));
+
+  // postgres_changes entries are limited per channel
+  const pgmany = await raw();
+  pgmany.send(JSON.stringify(['1', '1', 'realtime:many', 'phx_join',
+    { config: { postgres_changes: Array.from({ length: 101 }, () => ({ event: '*', schema: 'public', table: 'rt_public' })) } }]));
+  check('more than 100 postgres_changes entries refused', await waitFor(() => pgmany.msgs.map(arr).some((x) => x.topic === 'realtime:many' &&
+    x.payload.status === 'error' && /too many postgres_changes/.test(JSON.stringify(x.payload)))), pgmany.msgs);
+  pgmany.close();
+
   // bad handshakes
   const r1 = await httpRaw('GET /realtime/v1/websocket HTTP/1.1\r\nHost: x\r\n\r\n');
   check('plain GET on realtime path -> 400', /^HTTP\/1.1 400/.test(r1), r1.slice(0, 40));
@@ -528,6 +552,10 @@ async function testReplay() {
   check('persist: persisted client broadcasts are replayed', gbp.map((p) => p.payload.k).join() === '1,2', gbp.map((p) => p.payload));
   const r4 = await cbp.send({ type: 'broadcast', event: 'kept', payload: { k: 4 }, persist: true });
   check('persist: refused without INSERT rights (error text returned)', r4 !== 'ok' && /Unauthorized/.test(r4), r4);
+  // the INSERT policies see the stored row itself (rt_no_forged refuses event 'forged')
+  const r5 = await cp.send({ type: 'broadcast', event: 'forged', payload: { k: 5 }, persist: true });
+  check('persist: INSERT policy applied to the stored event/payload', r5 !== 'ok' &&
+    psql(`SELECT count(*) FROM realtime.messages WHERE topic = 'replay-room-p' AND event = 'forged'`) === '0', r5);
 
   // realtime.broadcast_changes() from a trigger
   const cbc = A2.channel('replay-room-bc', { config: { private: true } });
