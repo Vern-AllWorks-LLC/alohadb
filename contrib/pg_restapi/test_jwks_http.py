@@ -198,7 +198,10 @@ try:
     expect_ok('ES256 token, key from a URL', token(ec1, 'ES256', claims(sub='user-ec'), 'ec1'), 'user-ec')
     check('the URL was fetched', len(hits) >= 1, str(hits))
     expect_ok('ES256 token again', token(ec1, 'ES256', claims(sub='user-ec'), 'ec1'), 'user-ec')
-    check('... from the cached key set', len(hits) == max(n0, 1), f'{len(hits)} fetches')
+    # each HTTP worker (pg_restapi.workers) caches its own copy
+    nworkers = max(1, int(q("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pg_restapi'") or 1))
+    check('... from the cached key set', max(n0, 1) <= len(hits) <= max(n0, 1) + nworkers - 1,
+          f'{len(hits)} fetches, {nworkers} worker(s)')
     hs = q("SELECT pg_restapi_jwt_sign('{\"role\": \"authenticated\", \"sub\": \"hs-user\"}')")
     expect_ok('HS256 tokens still work alongside', hs, 'hs-user')
 

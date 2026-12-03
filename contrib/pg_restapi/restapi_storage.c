@@ -4700,17 +4700,18 @@ error_response(StorageReq *sr, ErrorData *edata)
 	return sr_error(sr, 500, "InternalError", "internal error");
 }
 
-/* Opportunistic orphan collection, about once an hour, in its own transaction. */
+/*
+ * Opportunistic orphan collection, about once an hour, in its own
+ * transaction.  With several HTTP workers one of them claims each hour.
+ */
 static void
 maybe_gc(void)
 {
-	static TimestampTz last = 0;
 	TimestampTz now = GetCurrentTimestamp();
 	MemoryContext outer = CurrentMemoryContext;
 
-	if (!TimestampDifferenceExceeds(last, now, STORAGE_GC_INTERVAL_SECS * 1000))
+	if (!restapi_storage_gc_claim(now, STORAGE_GC_INTERVAL_SECS))
 		return;
-	last = now;
 	PG_TRY();
 	{
 		int64		n;

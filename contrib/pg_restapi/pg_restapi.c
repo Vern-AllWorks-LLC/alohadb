@@ -74,6 +74,8 @@ int			restapi_keepalive_requests = 1000;
 int			restapi_request_timeout = 30;
 int			restapi_otlp_grpc_port = 0;
 int			restapi_max_connections = RESTAPI_DEFAULT_MAX_CONNECTIONS;
+int			restapi_workers = 0;
+int			restapi_nworkers = 1;
 
 /* table REST API (/rest/v1) */
 char	   *restapi_rest_schemas = NULL;
@@ -90,6 +92,7 @@ void
 _PG_init(void)
 {
 	BackgroundWorker worker;
+	const char *why_one;
 
 	DefineCustomIntVariable("pg_restapi.port",
 							"TCP port for the REST API HTTP server.",
@@ -323,6 +326,23 @@ _PG_init(void)
 							PGC_SIGHUP,
 							GUC_UNIT_S,
 							NULL, NULL, NULL);
+	/*
+	 * PGC_POSTMASTER variables can only be defined while the library is
+	 * preloaded; without preloading there are no workers and the setting
+	 * means nothing, so it is defined as PGC_SIGHUP then (see
+	 * pg_restapi.otlp_grpc_port).
+	 */
+	DefineCustomIntVariable("pg_restapi.workers",
+							"Number of HTTP worker processes; 0 chooses automatically.",
+							"Automatic: the number of CPUs, at most 4 and at most a quarter "
+							"of max_worker_processes.  Each worker is a background worker "
+							"(counted in max_worker_processes).  Linux and FreeBSD only; "
+							"elsewhere one worker runs.",
+							&restapi_workers,
+							0, 0, RESTAPI_MAX_WORKERS,
+							process_shared_preload_libraries_in_progress ? PGC_POSTMASTER : PGC_SIGHUP,
+							0,
+							NULL, NULL, NULL);
 	restapi_realtime_define_gucs();
 	/* TLS (pg_restapi.ssl*, restapi_tls.c) */
 	restapi_tls_define_gucs();
@@ -332,7 +352,16 @@ _PG_init(void)
 
 	MarkGUCPrefixReserved("pg_restapi");
 
-	/* Register the background worker. */
+	/*
+	 * Register the HTTP workers: bgw_main_arg is the worker's index.  Worker
+	 * 0 is registered first, so it exists even when max_worker_processes
+	 * leaves no room for the others.
+	 */
+	restapi_nworkers = restapi_workers_to_start(restapi_workers, max_worker_processes,
+												&why_one);
+	if (why_one != NULL)
+		ereport(LOG,
+				(errmsg("pg_restapi: starting one HTTP worker: %s", why_one)));
 	memset(&worker, 0, sizeof(worker));
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
 		BGWORKER_BACKEND_DATABASE_CONNECTION;
@@ -341,13 +370,20 @@ _PG_init(void)
 	snprintf(worker.bgw_library_name, MAXPGPATH, "pg_restapi");
 	snprintf(worker.bgw_function_name, BGW_MAXLEN,
 			 "pg_restapi_worker_main");
-	snprintf(worker.bgw_name, BGW_MAXLEN, "pg_restapi worker");
 	snprintf(worker.bgw_type, BGW_MAXLEN, "pg_restapi");
-	worker.bgw_main_arg = (Datum) 0;
 	worker.bgw_notify_pid = 0;
 
-	if (!IsBinaryUpgrade)	/* no background work during pg_upgrade */
+	if (IsBinaryUpgrade)		/* no background work during pg_upgrade */
+		return;
+	for (int i = 0; i < restapi_nworkers; i++)
+	{
+		if (restapi_nworkers == 1)
+			snprintf(worker.bgw_name, BGW_MAXLEN, "pg_restapi worker");
+		else
+			snprintf(worker.bgw_name, BGW_MAXLEN, "pg_restapi worker %d", i);
+		worker.bgw_main_arg = Int32GetDatum(i);
 		RegisterBackgroundWorker(&worker);
+	}
 }
 
 /* ----------------------------------------------------------------

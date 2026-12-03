@@ -19,6 +19,7 @@ pg_restapi_sources = files(
   'restapi_multipart.c',
   'restapi_auth.c',
   'restapi_tls.c',
+  'restapi_workers.c',
 )
 # Realtime (WebSocket endpoint)
 pg_restapi_sources += files(
