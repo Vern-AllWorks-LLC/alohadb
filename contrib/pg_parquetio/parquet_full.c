@@ -10,7 +10,8 @@
  *	  Supported:
  *	    - data pages v1 and v2, dictionary pages
  *	    - encodings PLAIN, PLAIN_DICTIONARY / RLE_DICTIONARY, RLE (booleans)
- *	    - compression UNCOMPRESSED and SNAPPY
+ *	    - compression UNCOMPRESSED and SNAPPY, plus GZIP, ZSTD and LZ4 when
+ *	      the server is built with those libraries (pq_codec.c)
  *	    - physical types BOOLEAN, INT32, INT64, INT96, FLOAT, DOUBLE,
  *	      BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY
  *	    - optional/required columns (definition levels), nested groups
@@ -21,8 +22,10 @@
  *	      UUID, signed/unsigned INTEGER; un-annotated BYTE_ARRAY and other
  *	      FIXED_LEN_BYTE_ARRAY values are returned as "\x..." hex strings
  *	      (bytea text format); NaN/Infinity as JSON strings
- *	  Not supported (clear error): other codecs (GZIP, ZSTD, LZ4, ...),
- *	  DELTA_* and BYTE_STREAM_SPLIT encodings, multiply-nested lists, maps.
+ *	  Not supported (clear error): BROTLI and LZO, DELTA_* and
+ *	  BYTE_STREAM_SPLIT encodings, multiply-nested lists, maps.  The typed
+ *	  reader (read_parquet_typed() and the parquetio foreign data wrapper,
+ *	  pq_*.c) supports all of these except BROTLI and LZO.
  *
  *	  The result is materialized into a tuplestore one row group at a time,
  *	  so memory use is bounded by a single row group.
@@ -468,19 +471,11 @@ parse_footer(const uint8 *data, int len)
 			{
 				int			codec = fm->rgs[i].cols[j].codec;
 
-				if (codec != PQ_CODEC_UNCOMPRESSED && codec != PQ_CODEC_SNAPPY)
-				{
-					static const char *const names[] = {
-						"UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI",
-						"LZ4", "ZSTD", "LZ4_RAW"
-					};
-
+				if (!pq_codec_supported(codec))
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							 errmsg("Parquet compression codec %s is not supported",
-									(codec >= 0 && codec < lengthof(names)) ? names[codec] : "unknown"),
-							 errhint("Only UNCOMPRESSED and SNAPPY column chunks can be read.")));
-				}
+									pq_codec_name(codec))));
 			}
 		}
 	}
@@ -993,7 +988,7 @@ decode_chunk(FILE *fp, const char *filepath, PqChunk *ch, PqLeaf *leaf,
 		/* decompress the part of the page that is compressed */
 		{
 			size_t		skip = (h.type == PQ_PAGE_DATA_V2) ? (size_t) h.def_len + h.rep_len : 0;
-			bool		compressed = (ch->codec == PQ_CODEC_SNAPPY) &&
+			bool		compressed = (ch->codec != PQ_CODEC_UNCOMPRESSED) &&
 				(h.type != PQ_PAGE_DATA_V2 || h.is_compressed);
 
 			if (skip > (size_t) h.csize || skip > (size_t) h.usize)
@@ -1008,9 +1003,8 @@ decode_chunk(FILE *fp, const char *filepath, PqChunk *ch, PqLeaf *leaf,
 					ubuf = ubuf ? repalloc(ubuf, ubuf_cap) : palloc(ubuf_cap);
 				}
 				memcpy(ubuf, page, skip);
-				if (!snappy_decompress(page + skip, h.csize - skip,
-									   ubuf + skip, h.usize - skip))
-					pq_corrupt("invalid Snappy data");
+				pq_decompress(ch->codec, page + skip, h.csize - skip,
+							  ubuf + skip, h.usize - skip);
 				page = ubuf;
 				vend = ubuf + h.usize;
 			}

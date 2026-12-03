@@ -572,19 +572,119 @@ SELECT * FROM ndarray_storage('temps');                                -- chunks
 
 **Use case:** Keep large scientific, imaging or ML feature arrays inside the database and compute slices and statistics where the data lives.
 
-### `pg_parquetio` — Parquet, CSV & JSON reader; Parquet & Arrow writer
+### `pg_parquetio` — Parquet, CSV & JSON reader; Parquet & Arrow writer; Parquet foreign tables
 
-Read Parquet, CSV and JSON files directly as sets of `jsonb` rows, and export any query straight to Parquet or a memory-mappable Arrow IPC file that ML dataloaders, dataframe libraries and lakehouse engines read without an ETL round trip. Writing requires `pg_write_server_files` and a directory listed in `pg_parquetio.allowed_paths`; `arrow_ipc_stream()` returns Arrow stream messages to the client instead.
+Read Parquet, CSV and JSON files directly, query Parquet files (local, HTTP(S) or S3) as typed tables with column and row-group skipping, and export any query straight to Parquet or a memory-mappable Arrow IPC file that ML dataloaders, dataframe libraries and lakehouse engines read without an ETL round trip. Writing requires `pg_write_server_files` and a directory listed in `pg_parquetio.allowed_paths`; `arrow_ipc_stream()` returns Arrow stream messages to the client instead.
 
 ```sql
 CREATE EXTENSION pg_parquetio;
-SELECT * FROM read_parquet('/data/sales.parquet');
+SELECT * FROM read_parquet('/data/sales.parquet');                 -- one jsonb per row
+SELECT * FROM read_parquet_typed('/data/sales.parquet')            -- typed rows, only these columns are read
+         AS t(id bigint, region text, amount numeric(12,2), sold_at timestamptz);
+SELECT * FROM parquet_schema('/data/sales.parquet');               -- columns and the types they read as
 SELECT * FROM read_csv('/data/import.csv', ',', true);
-SELECT write_parquet('SELECT id, ts, embedding FROM events', '/data/events.parquet', 'snappy');
+SELECT write_parquet('SELECT id, ts, embedding FROM events', '/data/events.parquet', 'zstd');
 SELECT write_arrow('SELECT id, embedding FROM items', '/data/items.arrow');
 ```
 
-**Use case:** Query files on disk in place, and hand query results to ML training and lakehouse tools as Parquet/Arrow without a separate ETL step.
+**Use case:** Query files on disk or in object storage in place, with the column types and data skipping of a columnar engine, and hand query results to ML training and lakehouse tools as Parquet/Arrow without a separate ETL step.
+
+#### Parquet foreign tables (`parquetio`)
+
+The `parquetio` foreign data wrapper (extension version 1.4) turns one Parquet file, a directory, a glob pattern, an S3 prefix or an HTTP(S) URL into a typed foreign table. `IMPORT FOREIGN SCHEMA` reads the schema from the (first) file; a directory without `table_name` gives one table per `*.parquet` file and per subdirectory.
+
+```sql
+CREATE SERVER parquet_files FOREIGN DATA WRAPPER parquetio;
+IMPORT FOREIGN SCHEMA ignored FROM SERVER parquet_files INTO public
+  OPTIONS (filename '/data/sales', table_name 'sales');           -- /data/sales/year=2024/region=eu/*.parquet
+CREATE FOREIGN TABLE events (id bigint, kind text, at timestamptz, tags text[])
+  SERVER parquet_files OPTIONS (filename '/data/events/**/*.parquet');
+SELECT region, sum(amount) FROM sales WHERE year = 2024 AND sold_at >= '2024-06-01' GROUP BY region;
+```
+
+- **Locations** (`filename`): a file; a directory (every `*.parquet` below it); a glob with `*` and `?` (within a path component), `[...]` and `**` (any number of directories); `s3://bucket/key`, `s3://bucket/prefix/` or an S3 glob; an `http://` / `https://` URL. Files and directories starting with `.` or `_` are ignored. All files must have the referenced columns.
+- **Hive partitions:** `key=value` directories become columns (`hive_partitioning` `'auto'` by default, `'true'`, `'false'`); `IMPORT` types them `bigint`, `date` or `text`, and `__HIVE_DEFAULT_PARTITION__` reads as NULL.
+- **Columns** are matched by name (exact, then case-insensitive); the column option `column_name` maps another name. A declared type other than the natural one below is converted with the usual cast.
+- **Types:**
+
+  | Parquet | PostgreSQL |
+  |---|---|
+  | BOOLEAN | `boolean` |
+  | INT32 / INT(8,16) signed, INT(8) unsigned | `integer` / `smallint` |
+  | INT(16) unsigned, INT(32) unsigned | `integer`, `bigint` |
+  | INT64, INT(64) unsigned | `bigint`, `numeric(20,0)` |
+  | FLOAT, DOUBLE, FLOAT16 | `real`, `double precision`, `real` |
+  | DECIMAL(p,s) on INT32 / INT64 / FIXED_LEN_BYTE_ARRAY / BYTE_ARRAY | `numeric(p,s)` |
+  | DATE | `date` |
+  | TIME (millis, micros, nanos) | `time` (nanoseconds truncated) |
+  | TIMESTAMP adjusted to UTC / local (millis, micros, nanos); legacy INT96 | `timestamptz` / `timestamp`; INT96 `timestamp` |
+  | STRING / UTF8, ENUM | `text` |
+  | JSON | `jsonb` |
+  | UUID | `uuid` |
+  | INTERVAL | `interval` |
+  | other BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY, BSON | `bytea` |
+  | LIST of a scalar (3-level or legacy repeated field) | array of the element type |
+  | structs, maps, lists of lists or structs | `jsonb` |
+
+- **Encodings and codecs:** PLAIN, PLAIN_DICTIONARY / RLE_DICTIONARY, RLE, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT; data pages v1 and v2; UNCOMPRESSED, SNAPPY, GZIP, ZSTD, LZ4 and LZ4_RAW (GZIP / ZSTD / LZ4 when the server is built with zlib / libzstd / liblz4). BROTLI, LZO and encrypted files are rejected with a clear error.
+
+#### Skipping data
+
+- **Projection:** only the column chunks of referenced columns are read; `count(*)` reads no column data at all.
+- **Conditions** `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (...)`, `IS [NOT] NULL` and boolean columns, compared with a constant, a parameter or an outer-query value, are checked against each row group's min/max/null-count statistics, against the page index (per-page statistics, written by `write_parquet` and most writers) to read only the pages that can match, and against hive partition values to skip whole files. Every condition is still checked on the rows returned, so skipping never changes results. It is conservative: text ranges are used only under the `C` collation (Parquet orders strings by bytes; equality works with any deterministic collation), `>` / `>=` on floating-point columns never skip (NaN sorts high in PostgreSQL but is not in Parquet statistics), and statistics with an unknown sort order, legacy statistics of strings and unsigned values, and truncated-statistics edge cases are handled as the format specification prescribes.
+- **Estimates:** row counts and sizes come from the file metadata (with row groups the constant conditions rule out subtracted), so joins plan sensibly without `ANALYZE`; `ANALYZE` samples rows for column statistics.
+- **Late materialization:** the scan evaluates the filter as soon as the columns it references are read and decodes the other columns only for rows that pass; pages of those columns without a passing row are never decoded.
+- **LIMIT:** the scan streams one row group at a time, so a `LIMIT` stops it after the first row group(s).
+- **Parallel scans** split the row groups of all files among the workers.
+- `EXPLAIN` shows what is read and skipped:
+
+```text
+-- the 2M-row analytics benchmark table (bench/analytics), 16 row groups
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT count(*) FROM hits
+  WHERE CounterID = 62 AND EventDate BETWEEN '2013-07-14' AND '2013-07-15';
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Foreign Scan on hits (actual rows=613490.00 loops=1)
+         Filter: ((eventdate >= '2013-07-14'::date) AND (eventdate <= '2013-07-15'::date) AND (counterid = 62))
+         Rows Removed by Filter: 606158
+         Parquet Location: /data/hits.parquet
+         Parquet Columns: eventdate, counterid
+         Parquet Filter: (eventdate >= '2013-07-14'::date), (eventdate <= '2013-07-15'::date), (counterid = 62)
+         Parquet Files: 1 read, 0 pruned
+         Parquet Row Groups: 10 read, 6 skipped by statistics, 0 by page index
+         Parquet Pages Skipped: 10
+```
+
+`SET pg_parquetio.enable_pushdown = off` (or `enable_page_index = off`) turns skipping off for comparisons.
+
+#### Remote files: HTTP(S) and S3
+
+Remote files are read with HTTP range requests (libcurl): the footer with one request for the file's tail, then only the column chunks (or pages) the query needs, with nearby ranges coalesced. Parsed footers are cached per session (`pg_parquetio.metadata_cache_entries`) and revalidated with one `HEAD` per statement (ETag / Last-Modified); local files by size and modification time. S3 requests are signed with AWS Signature Version 4; S3-compatible stores work with `endpoint` and `url_style`.
+
+```sql
+SET pg_parquetio.allowed_urls = 's3://lake/, https://data.example.org/';   -- superuser
+CREATE SERVER lake FOREIGN DATA WRAPPER parquetio
+  OPTIONS (region 'eu-north-1');                            -- endpoint 'https://objects.internal:9000', url_style 'path'
+CREATE USER MAPPING FOR analyst SERVER lake
+  OPTIONS (access_key_id '...', secret_access_key '...');  -- or OPTIONS (credential 'prod') from pg_objectstore
+CREATE FOREIGN TABLE trips (vendor int, fare numeric(10,2), pickup timestamp, day date)
+  SERVER lake OPTIONS (filename 's3://lake/trips/');       -- s3://lake/trips/day=2024-06-01/part-0.parquet ...
+SELECT * FROM read_parquet_typed('https://data.example.org/t.parquet') AS t(id int, name text);
+SELECT * FROM read_parquet_typed('s3://lake/t.parquet', '{"server": "lake"}') AS t(id int);
+```
+
+Server options: `region` (default `us-east-1`), `endpoint` (superuser only), `url_style` (`virtual` or `path`; path style is the default with an `endpoint`), `credential`. User mapping options: `access_key_id`, `secret_access_key`, `session_token`, `credential` (a label registered with `objectstore_credential_register()` of `pg_objectstore`, read with the querying user's privileges). Without credentials requests are unsigned (public buckets). The functions take the same settings in their `options` argument (`server`, `credential`, `region`, `url_style`, `endpoint`, `hive_partitioning`).
+
+#### Security
+
+- **Local files:** every file read must lie in `pg_parquetio.allowed_paths` (superuser setting; prefixes now match whole path components, and symbolic links are resolved first).
+- **Remote files:** nothing is fetched unless the URL starts with an entry of `pg_parquetio.allowed_urls` (superuser setting, empty by default; `*` allows all). For S3 with an `endpoint`, the endpoint URL must be allowed too. Only `http` and `https` are used, redirects are not followed, connections time out after `pg_parquetio.remote_timeout` seconds without progress (default 30), `pg_parquetio.remote_max_mb` caps the bytes one scan reads, and `pg_parquetio.max_footer_mb` caps metadata size. Cancelling a query interrupts a transfer.
+- **Who can read what:** as with `file_fdw`, only superusers and members of `pg_read_server_files` may set a foreign table's `filename` (or `IMPORT FOREIGN SCHEMA`); other roles read the tables they are granted `SELECT` on. `read_parquet_typed()` / `parquet_schema()` on a remote location also need superuser or `pg_read_server_files` (and `USAGE` on a `server` they name). Credentials live in user mappings (visible only to their user and superusers) or in `pg_objectstore`'s credential table; they are never written to the log, and signed query strings are not shown in messages.
+
+#### Writing Parquet
+
+`write_parquet(query, path, compression, row_group_rows, page_rows)` writes `snappy` (default), `gzip`, `zstd`, `lz4` (LZ4_RAW) or `none` pages of at most `page_rows` rows (default 20000), with column statistics and a page index (ColumnIndex and OffsetIndex) for page-level skipping by any reader.
+
+**Tests:** `meson test --suite pg_parquetio` (regression tests on committed files from `data/gen_testfiles.py` covering every encoding, codec, logical type, nesting and statistics edge case); remote reads: `contrib/pg_parquetio/test_remote/test_remote.sh <port>` against a local HTTP / S3 fake that verifies SigV4 and counts the bytes transferred (optionally repeated against a second S3 emulator with request authentication).
 
 ### `pg_objectstore` — S3, GCS & Azure storage
 
@@ -1811,9 +1911,13 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
-### Unreleased
+### 21.10.0 — December 2026
+
+**JavaScript edge functions and typed Parquet reads with pushdown.**
 
 - **JavaScript functions and edge functions (`pg_js`):** a new trusted procedural language, `js`, on an embedded ES2023+ engine built from vendored source, with web-platform APIs (`Request`, `Response`, `Headers`, `URL`, `TextEncoder`, Web Crypto digests and HMAC, timers, `console`, `fetch()` restricted by `pg_js.fetch_allowed_hosts`), SQL access as the caller (``sql`...` `` and `db.query`), secrets (`env.get`), per-function-and-role cached contexts and heap, time and stack limits. `/functions/v1/<name>` passes JavaScript functions the full request (headers, URL, binary bodies) and sends the `Response` they return. `alohadb functions new|deploy|list|invoke|delete` manages `functions/<name>/index.js`. See `pg_js`.
+- **Typed Parquet reads (`pg_parquetio` 1.4):** the new `parquetio` foreign data wrapper and `read_parquet_typed()` query Parquet files (a file, a directory, a glob, hive-style `key=value` partitions, `https://` URLs and `s3://` objects) with real column types instead of `jsonb` rows: decimals, dates, times and timestamps in every unit, UUIDs, JSON, unsigned integers, lists as arrays and other nesting as `jsonb`, every common encoding (dictionary, RLE, DELTA_*, BYTE_STREAM_SPLIT, data page v2) and codec (Snappy, GZIP, ZSTD, LZ4). Only referenced columns are read; conditions skip row groups and pages by statistics and files by partition value, with results unchanged; estimates come from the file metadata; scans run in parallel over row groups; `EXPLAIN` shows files, row groups and pages read and skipped; `IMPORT FOREIGN SCHEMA` creates tables from the files. Remote files are read with HTTP range requests (S3 with AWS Signature V4, S3-compatible endpoints) and need `pg_parquetio.allowed_urls`. `write_parquet()` gains `gzip`, `zstd` and `lz4`, a `page_rows` argument and page indexes. `pg_parquetio.allowed_paths` prefixes now match whole path components (`/data` no longer allows `/data2`). See *Parquet foreign tables* under `pg_parquetio` and `bench/analytics` (Parquet variant of the analytics benchmark). Run `ALTER EXTENSION pg_parquetio UPDATE`.
+- **Upgrading:** a binary swap from 21.9. Run `ALTER EXTENSION pg_parquetio UPDATE` in each database that has it; `CREATE EXTENSION pg_js` to use JavaScript functions.
 
 ### 21.9.0 — December 2026
 
