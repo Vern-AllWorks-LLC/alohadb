@@ -9,7 +9,7 @@ OBJS = \
 	auth_saml.o
 
 EXTENSION = pg_auth
-DATA = pg_auth--1.0.sql pg_auth--1.0--1.1.sql pg_auth--1.1--1.2.sql
+DATA = pg_auth--1.0.sql pg_auth--1.0--1.1.sql pg_auth--1.1--1.2.sql pg_auth--1.2--1.3.sql
 PGFILEDESC = "pg_auth - authentication API for pg_restapi (/auth/v1)"
 
 REGRESS = pg_auth pg_auth_webauthn pg_auth_saml pg_auth_upgrade pg_auth_security

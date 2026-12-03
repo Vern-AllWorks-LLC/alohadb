@@ -42,6 +42,7 @@ install_data(
   'pg_auth--1.0.sql',
   'pg_auth--1.0--1.1.sql',
   'pg_auth--1.1--1.2.sql',
+  'pg_auth--1.2--1.3.sql',
   kwargs: contrib_data_args,
 )
 
