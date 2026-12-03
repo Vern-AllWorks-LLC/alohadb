@@ -1021,6 +1021,63 @@ pq_scan_estimate(PqScan *scan, PqScanEstimate *est)
 	scan->cnt.files = 0;
 }
 
+/* read the columns with filter_col == filter of the current row */
+static void
+read_columns(PqScan *scan, Datum *values, bool *nulls, bool filter)
+{
+	int			i;
+
+	for (i = 0; i < scan->ncols; i++)
+	{
+		PqScanCol  *c = &scan->cols[i];
+		Datum		v = (Datum) 0;
+		bool		isnull = true;
+
+		if (c->filter_col != filter)
+			continue;
+		if (c->part >= 0)
+		{
+			v = c->part_value;
+			isnull = c->part_null;
+		}
+		else if (c->field >= 0)
+		{
+			PqField    *f = &scan->fm->fields[c->field];
+			int			r = scan->col_reader[i];
+			int			k;
+
+			for (k = 0; k < f->nleaves; k++)
+				if (scan->readers[r + k].next_row < scan->row)
+					pq_reader_skip_to(&scan->readers[r + k], scan->row);
+			switch (f->kind)
+			{
+				case PQF_SCALAR:
+					pq_reader_scalar(&scan->readers[r], &v, &isnull);
+					break;
+				case PQF_ARRAY:
+					pq_reader_row(&scan->readers[r], &scan->rowbufs[r]);
+					v = pq_build_array(scan->fm, f, &scan->rowbufs[r], &isnull);
+					break;
+				case PQF_JSON:
+					for (k = 0; k < f->nleaves; k++)
+						pq_reader_row(&scan->readers[r + k], &scan->rowbufs[r + k]);
+					v = pq_build_json(scan->fm, f, &scan->rowbufs[r], &isnull);
+					break;
+			}
+			if (c->coerce)
+			{
+				ExprContext *ec = scan->coerce_econtext;
+
+				ec->caseValue_datum = v;
+				ec->caseValue_isNull = isnull;
+				v = ExecEvalExpr(c->coerce, ec, &isnull);
+			}
+		}
+		values[c->attno - 1] = v;
+		nulls[c->attno - 1] = isnull;
+	}
+}
+
 static void
 end_row_group(PqScan *scan)
 {
@@ -1042,6 +1099,7 @@ pq_scan_next(PqScan *scan, Datum *values, bool *nulls)
 	if (!scan->quals_ready)
 		prepare_quals(scan);
 
+again:
 	for (;;)
 	{
 		if (scan->rg_active)
@@ -1075,57 +1133,37 @@ pq_scan_next(PqScan *scan, Datum *values, bool *nulls)
 	{
 		MemoryContext old = MemoryContextSwitchTo(scan->row_cxt);
 
-		for (i = 0; i < scan->tupdesc->natts; i++)
+		/* columns that are not read stay NULL (set once per output array) */
+		if (values != scan->init_values)
 		{
-			values[i] = (Datum) 0;
-			nulls[i] = true;
+			for (i = 0; i < scan->tupdesc->natts; i++)
+			{
+				values[i] = (Datum) 0;
+				nulls[i] = true;
+			}
+			scan->init_values = values;
 		}
-		for (i = 0; i < scan->ncols; i++)
+		if (scan->filter)
 		{
-			PqScanCol  *c = &scan->cols[i];
-			Datum		v = (Datum) 0;
-			bool		isnull = true;
-
-			if (c->part >= 0)
+			/*
+			 * Late materialization: read the columns of the filter, test it,
+			 * and decode the other columns only for rows that pass (their
+			 * readers catch up with pq_reader_skip_to, which skips whole
+			 * pages without decoding them).
+			 */
+			read_columns(scan, values, nulls, true);
+			if (!scan->filter(scan->filter_arg, values, nulls))
 			{
-				v = c->part_value;
-				isnull = c->part_null;
+				MemoryContextSwitchTo(old);
+				scan->row++;
+				goto again;
 			}
-			else if (c->field >= 0)
-			{
-				PqField    *f = &scan->fm->fields[c->field];
-				int			r = scan->col_reader[i];
-
-				switch (f->kind)
-				{
-					case PQF_SCALAR:
-						pq_reader_scalar(&scan->readers[r], &v, &isnull);
-						break;
-					case PQF_ARRAY:
-						pq_reader_row(&scan->readers[r], &scan->rowbufs[r]);
-						v = pq_build_array(scan->fm, f, &scan->rowbufs[r], &isnull);
-						break;
-					case PQF_JSON:
-						{
-							int			k;
-
-							for (k = 0; k < f->nleaves; k++)
-								pq_reader_row(&scan->readers[r + k], &scan->rowbufs[r + k]);
-							v = pq_build_json(scan->fm, f, &scan->rowbufs[r], &isnull);
-							break;
-						}
-				}
-				if (c->coerce)
-				{
-					ExprContext *ec = scan->coerce_econtext;
-
-					ec->caseValue_datum = v;
-					ec->caseValue_isNull = isnull;
-					v = ExecEvalExpr(c->coerce, ec, &isnull);
-				}
-			}
-			values[c->attno - 1] = v;
-			nulls[c->attno - 1] = isnull;
+			read_columns(scan, values, nulls, false);
+		}
+		else
+		{
+			read_columns(scan, values, nulls, true);
+			read_columns(scan, values, nulls, false);
 		}
 		MemoryContextSwitchTo(old);
 	}

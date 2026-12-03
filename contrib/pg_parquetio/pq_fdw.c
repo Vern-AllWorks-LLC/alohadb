@@ -718,6 +718,7 @@ parquetGetForeignPlan(PlannerInfo *root, RelOptInfo *baserel, Oid foreigntableid
 typedef struct PqExecState
 {
 	PqScan	   *scan;
+	ExprState  *qual;			/* the scan's filter, evaluated early */
 	List	   *texts;
 	List	   *estimates;
 	char	   *spec;
@@ -726,6 +727,27 @@ typedef struct PqExecState
 	PqScanCounters final;		/* counters, kept past the end of the scan */
 	bool		have_final;
 } PqExecState;
+
+/* filter callback of the scan: the executor's qual on the columns read */
+static bool
+parquet_filter(void *arg, Datum *values, bool *nulls)
+{
+	ForeignScanState *node = (ForeignScanState *) arg;
+	PqExecState *es = (PqExecState *) node->fdw_state;
+	ExprContext *econtext = node->ss.ps.ps_ExprContext;
+	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
+
+	/* values/nulls are the slot's own arrays */
+	if (TTS_EMPTY(slot))
+		ExecStoreVirtualTuple(slot);
+	econtext->ecxt_scantuple = slot;
+	ResetExprContext(econtext);
+	if (ExecQual(es->qual, econtext))
+		return true;
+	InstrCountFiltered1(node, 1);
+	ExecClearTuple(slot);
+	return false;
+}
 
 static void
 parquetBeginForeignScan(ForeignScanState *node, int eflags)
@@ -786,6 +808,32 @@ parquetBeginForeignScan(ForeignScanState *node, int eflags)
 	es->scan = pq_scan_begin(RelationGetDescr(node->ss.ss_currentRelation),
 							 attnos, colnames, locs, ro, quals, nq,
 							 node->ss.ps.ps_ExprContext);
+
+	/*
+	 * Late materialization: the scan evaluates the filter itself as soon as
+	 * the columns it references are read, and decodes the other columns
+	 * only for rows that pass.  The executor then has nothing left to check.
+	 */
+	if (node->ss.ps.qual != NULL)
+	{
+		Bitmapset  *fattrs = NULL;
+		bool		whole_row;
+		int			i;
+
+		pull_varattnos((Node *) plan->scan.plan.qual, plan->scan.scanrelid, &fattrs);
+		whole_row = bms_is_member(0 - FirstLowInvalidHeapAttributeNumber, fattrs);
+		for (i = 0; i < es->scan->ncols; i++)
+		{
+			PqScanCol  *c = &es->scan->cols[i];
+
+			c->filter_col = whole_row ||
+				bms_is_member(c->attno - FirstLowInvalidHeapAttributeNumber, fattrs);
+		}
+		es->qual = node->ss.ps.qual;
+		node->ss.ps.qual = NULL;
+		es->scan->filter = parquet_filter;
+		es->scan->filter_arg = node;
+	}
 }
 
 static TupleTableSlot *
@@ -796,7 +844,12 @@ parquetIterateForeignScan(ForeignScanState *node)
 
 	ExecClearTuple(slot);
 	if (pq_scan_next(es->scan, slot->tts_values, slot->tts_isnull))
-		ExecStoreVirtualTuple(slot);
+	{
+		if (TTS_EMPTY(slot))
+			ExecStoreVirtualTuple(slot);
+	}
+	else
+		ExecClearTuple(slot);
 	return slot;
 }
 

@@ -4,9 +4,10 @@
  *	  Main entry point for the pg_parquetio extension.
  *
  *	  Provides GUC configuration and path validation for the
- *	  Parquet, CSV, and JSON file reader functions and the Parquet /
+ *	  Parquet, CSV, and JSON file reader functions, the Parquet /
  *	  Arrow IPC writer functions (write_parquet, write_arrow,
- *	  arrow_ipc_stream; version 1.2).
+ *	  arrow_ipc_stream; version 1.2), and the typed Parquet reader with
+ *	  the parquetio foreign data wrapper (version 1.4, pq_*.c).
  *
  * Copyright (c) 2025, AlohaDB
  *

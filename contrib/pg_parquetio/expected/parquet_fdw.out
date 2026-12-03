@@ -251,7 +251,8 @@ SELECT pq_explain('SELECT s FROM pages WHERE id IN (10, 4999)');
    Parquet Filter: (id = ANY ('{10,4999}'::integer[]))
    Parquet Files: 1 read, 0 pruned
    Parquet Row Groups: 2 read, 1 skipped by statistics, 0 by page index
-(7 rows)
+   Parquet Pages Skipped: 3
+(8 rows)
 
 RESET pg_parquetio.enable_page_index;
 SET pg_parquetio.enable_pushdown = off;
@@ -264,7 +265,8 @@ SELECT pq_explain('SELECT s FROM pages WHERE id IN (10, 4999)');
    Parquet Columns: id, s
    Parquet Files: 1 read, 0 pruned
    Parquet Row Groups: 3 read, 0 skipped by statistics, 0 by page index
-(6 rows)
+   Parquet Pages Skipped: 3
+(7 rows)
 
 RESET pg_parquetio.enable_pushdown;
 -- row counts come from the metadata alone; LIMIT stops reading early

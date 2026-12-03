@@ -455,6 +455,7 @@ typedef struct PqScanCol
 	bool		part_null;
 	Oid			src_typid;		/* type of the decoded value */
 	ExprState  *coerce;			/* NULL: no conversion needed */
+	bool		filter_col;		/* referenced by the scan's filter */
 	FmgrInfo	inproc;			/* for partition values */
 	Oid			typioparam;
 } PqScanCol;
@@ -521,6 +522,11 @@ typedef struct PqScan
 	int64		cur_unit_end;
 
 	double		sample_prob;	/* ANALYZE: fraction of row groups read */
+
+	/* late materialization: filter on the filter columns first */
+	bool		(*filter) (void *arg, Datum *values, bool *nulls);
+	Datum	   *init_values;	/* output array whose unread columns are NULL */
+	void	   *filter_arg;
 
 	PqScanCounters cnt;
 } PqScan;
