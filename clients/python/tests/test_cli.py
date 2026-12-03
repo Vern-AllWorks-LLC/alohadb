@@ -356,3 +356,95 @@ def test_db_push_refuses_edited_migrations(pg, tmp_path, capsys):
     f.write_text("CREATE TABLE one (id int);")
     assert _run_cli("db", "push", "--db-url", target, "--dir", str(migrations)) == 2
     assert "failed and was rolled back" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- edge functions
+
+def test_functions_new_writes_template(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["functions", "new", "hello-world"]) == 0
+    path = tmp_path / "functions" / "hello-world" / "index.js"
+    assert capsys.readouterr().out.strip() == str(Path("functions") / "hello-world" / "index.js")
+    src = path.read_text()
+    assert "export default" in src and "/functions/v1/hello-world" in src
+    assert cli.main(["functions", "new", "hello-world"]) == 2
+    assert "already exists" in capsys.readouterr().err
+    assert cli.main(["functions", "new", "bad/name"]) == 2
+    assert "invalid function name" in capsys.readouterr().err
+
+
+def test_function_sql_quoting():
+    sql = cli.function_sql("my-fn", "export default () => new Response('$js$ inside');\n")
+    assert sql.startswith("CREATE OR REPLACE FUNCTION functions.my_fn(request jsonb)\nRETURNS jsonb LANGUAGE js\nAS $js1$\n")
+    assert sql.endswith("$js1$")
+    assert "$js$ inside" in sql
+    assert cli.function_sql("Up", "x", "My Schema").startswith('CREATE OR REPLACE FUNCTION "My Schema"."Up"(')
+    with pytest.raises(cli.CliError):
+        cli.function_sql("a;drop", "x")
+
+
+def test_functions_deploy_needs_sources(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["--db", "host=/nonexistent", "functions", "deploy"]) == 2
+    assert "no functions directory" in capsys.readouterr().err
+    (tmp_path / "functions").mkdir()
+    assert cli.main(["--db", "host=/nonexistent", "functions", "deploy"]) == 2
+    assert "no functions in functions" in capsys.readouterr().err
+    assert cli.main(["--db", "host=/nonexistent", "functions", "deploy", "missing"]) == 2
+    assert "not found" in capsys.readouterr().err
+
+
+@needs_pg
+def test_functions_deploy_list_invoke_delete(pg, tmp_path, monkeypatch, capsys):
+    import json
+    import psycopg
+
+    dsn = pg()
+    with psycopg.connect(dsn, autocommit=True) as c:
+        try:
+            c.execute("CREATE EXTENSION pg_js")
+        except psycopg.Error:
+            pytest.skip("pg_js is not available on the test server")
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["functions", "new", "hello-world"]) == 0
+    fdir = tmp_path / "functions"
+    (fdir / "echo").mkdir()
+    (fdir / "echo" / "index.js").write_text(
+        "export default async (req, env, ctx) => new Response(req.method + ' ' + new URL(req.url).pathname + ' ' +"
+        " await req.text(), { status: 202, headers: { 'x-a': '1' } });\n")
+    capsys.readouterr()
+    assert cli.main(["--db", dsn, "functions", "deploy", "--grant", "alohadb_clitest_role"]) == 0
+    out = capsys.readouterr().out
+    assert "deployed echo -> functions.echo(request jsonb)" in out
+    assert "deployed hello-world -> functions.hello_world(request jsonb)" in out
+
+    assert cli.main(["--db", dsn, "functions", "list"]) == 0
+    listed = capsys.readouterr().out
+    assert "echo" in listed and "hello_world" in listed and " js " in listed
+
+    assert cli.main(["--db", dsn, "functions", "invoke", "hello-world", "--data", '{"name": "Ada"}']) == 0
+    env = json.loads(capsys.readouterr().out)
+    assert env["status"] == 200 and env["body"] == {"message": "Hello Ada!", "user": None}
+    assert env["headers"]["content-type"] == "application/json"
+    assert cli.main(["--db", dsn, "functions", "invoke", "echo", "--method", "PUT", "--path", "/x",
+                     "--data", "plain"]) == 0
+    env = json.loads(capsys.readouterr().out)
+    assert env["status"] == 202 and env["body"] == "PUT /functions/v1/echo/x plain" and env["headers"]["x-a"] == "1"
+
+    with psycopg.connect(dsn, autocommit=True) as c:
+        assert c.execute("SELECT has_function_privilege('alohadb_clitest_role', 'functions.echo(jsonb)', 'EXECUTE')"
+                         ).fetchone()[0]
+
+    # a syntax error is reported and the previous version stays
+    (fdir / "echo" / "index.js").write_text("export default () => {\n")
+    assert cli.main(["--db", dsn, "functions", "deploy", "echo"]) == 1
+    assert "SyntaxError" in capsys.readouterr().err
+    assert cli.main(["--db", dsn, "functions", "invoke", "echo"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == 202
+
+    assert cli.main(["--db", dsn, "functions", "delete", "echo"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--db", dsn, "functions", "list"]) == 0
+    assert "echo" not in capsys.readouterr().out
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("DROP SCHEMA functions CASCADE")
