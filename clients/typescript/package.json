@@ -12,7 +12,10 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist", "README.md"],
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "engines": {
     "node": ">=18"
   },
@@ -22,7 +25,15 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "test:unit": "npm run build && node --test test/unit.test.mjs"
   },
-  "keywords": ["alohadb", "postgresql", "agent-memory", "llm", "rag", "opentelemetry", "cypher"],
+  "keywords": [
+    "alohadb",
+    "postgresql",
+    "agent-memory",
+    "llm",
+    "rag",
+    "opentelemetry",
+    "cypher"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/Vern-AllWorks-LLC/alohadb.git",
@@ -31,5 +42,10 @@
   "devDependencies": {
     "@types/node": "^20.11.0",
     "typescript": "^5.4.0"
-  }
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "homepage": "https://github.com/Vern-AllWorks-LLC/alohadb/tree/main/clients/typescript"
 }
