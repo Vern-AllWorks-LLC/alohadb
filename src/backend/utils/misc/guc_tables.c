@@ -5038,7 +5038,7 @@ struct config_string ConfigureNamesString[] =
 		},
 		&SSLECDHCurve,
 #ifdef USE_SSL
-		"X25519:prime256v1",
+		SSL_GROUPS_DEFAULT,
 #else
 		"none",
 #endif

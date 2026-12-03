@@ -20,7 +20,8 @@ OBJS = \
 	restapi_postgrest.o \
 	restapi_pgrst_parse.o \
 	restapi_auth.o \
-	restapi_tls.o
+	restapi_tls.o \
+	restapi_workers.o
 # Realtime (WebSocket endpoint)
 OBJS += \
 	restapi_ws.o \

@@ -28,6 +28,11 @@
  *	  pg_restapi.max_body_size; "Expect: 100-continue" is answered so
  *	  clients that wait for it do not stall.
  *
+ *	  With pg_restapi.workers > 1 several copies of this worker run, each
+ *	  with its own listen socket on the same port (restapi_workers.c);
+ *	  worker 0 alone serves Realtime, OTLP/gRPC and the periodic jobs, and
+ *	  receives the WebSocket connections the others accept.
+ *
  * Copyright (c) 2025, AlohaDB
  *
  * IDENTIFICATION
@@ -87,6 +92,36 @@ static RestApiConn *volatile restapi_current_conn = NULL;
 static sigjmp_buf restapi_error_jmp;
 static uint64 restapi_round = 1;
 static MemoryContext restapi_current_work_cxt = NULL;
+
+int			restapi_worker_index = 0;
+
+#if defined(RESTAPI_MULTI_WORKER) && !defined(RESTAPI_HTTP1_FUZZ)
+/*
+ * A TLS WebSocket connection accepted by a worker other than worker 0 stays
+ * in that worker, which relays its decrypted bytes to and from worker 0
+ * over a Unix connection (restapi_workers.c).
+ */
+#define RESTAPI_RELAY_BUF	(64 * 1024)
+
+typedef struct RestApiProxy
+{
+	pgsocket	relay;			/* Unix connection to worker 0 */
+	bool		client_eof;
+	bool		relay_eof;
+	int			up_len;			/* client -> worker 0 */
+	int			up_pos;
+	int			down_len;		/* worker 0 -> client */
+	int			down_pos;
+	char		up[RESTAPI_RELAY_BUF];
+	char		down[RESTAPI_RELAY_BUF];
+} RestApiProxy;
+
+static bool restapi_handoff(RestApiConn *conn);
+static int64 restapi_proxy_client_wanted(RestApiConn *conn);
+static uint32 restapi_proxy_relay_wanted(RestApiConn *conn);
+static void restapi_proxy_client_events(RestApiConn *conn, uint32 events);
+static void restapi_proxy_relay_events(RestApiConn *conn, uint32 events);
+#endif
 
 static void restapi_conn_init(RestApiConn *conn, pgsocket fd);
 static void restapi_conn_close(RestApiConn *conn);
@@ -843,6 +878,9 @@ restapi_conn_init(RestApiConn *conn, pgsocket fd)
 	conn->idle_since = GetCurrentTimestamp();
 	conn->request_start = conn->progress_at = conn->idle_since;
 	conn->scan_pos = conn->chunk_pos = conn->chunk_decoded = 0;
+	conn->proxy = NULL;
+	conn->handed_off = false;
+	conn->relayed_tls = false;
 }
 
 /*
@@ -891,7 +929,8 @@ restapi_conn_stalled(RestApiConn *conn, TimestampTz now, long *timeout)
 	TimestampTz deadline;
 	long		ms;
 
-	if (conn->fd == PGINVALID_SOCKET || conn->h2 != NULL || conn->ws != NULL)
+	if (conn->fd == PGINVALID_SOCKET || conn->h2 != NULL || conn->ws != NULL ||
+		conn->proxy != NULL)
 		return false;
 	if (conn->state == RESTAPI_CONN_READING && conn->read_len > 0)
 		since = conn->header_len == 0 ? conn->request_start : conn->progress_at;
@@ -913,6 +952,7 @@ static bool
 restapi_conn_idle(RestApiConn *conn)
 {
 	return conn->fd != PGINVALID_SOCKET && conn->h2 == NULL && conn->ws == NULL &&
+		conn->proxy == NULL &&
 		conn->state == RESTAPI_CONN_READING && conn->read_len == 0;
 }
 
@@ -933,6 +973,15 @@ restapi_conn_close(RestApiConn *conn)
 		restapi_ws_free(conn);
 		drain = true;
 	}
+#ifdef RESTAPI_MULTI_WORKER
+	/* relayed to worker 0: closing the relay ends the session there */
+	if (conn->proxy)
+	{
+		closesocket(conn->proxy->relay);
+		pfree(conn->proxy);
+		conn->proxy = NULL;
+	}
+#endif
 	/* TLS: close_notify, then the socket is closed like a cleartext one */
 	if (conn->tls)
 		restapi_tls_close(conn);
@@ -1288,7 +1337,7 @@ conn_parse_request(RestApiConn *conn, RestApiRequest *req)
 	if (!http_parse_request(conn->read_buf,
 							conn->request_len > 0 ? conn->request_len : conn->read_len, req))
 		return false;
-	req->tls = (conn->tls != NULL);
+	req->tls = (conn->tls != NULL || conn->relayed_tls);
 	return true;
 }
 
@@ -1374,6 +1423,21 @@ restapi_process_conn(RestApiConn *conn)
 		resp = palloc0(sizeof(RestApiResponse));
 		resp->status_code = 204;
 	}
+#ifdef RESTAPI_MULTI_WORKER
+	else if (restapi_worker_index != 0 && restapi_ws_is_upgrade_path(req.path))
+	{
+		/* Realtime lives in worker 0: hand the connection over */
+		if (restapi_handoff(conn))
+		{
+			MemoryContextSwitchTo(old_cxt);
+			MemoryContextDelete(work_cxt);
+			restapi_current_work_cxt = NULL;
+			return;
+		}
+		conn->error_status = 503;	/* close after the answer */
+		resp = restapi_error_response(503, "realtime is temporarily unavailable, try again");
+	}
+#endif
 	else if (restapi_ws_is_upgrade_path(req.path) &&
 			 (resp = restapi_ws_upgrade(conn, &req)) == NULL)
 	{
@@ -1417,6 +1481,7 @@ restapi_process_conn(RestApiConn *conn)
 	 * left the request unread, nor past pg_restapi.keepalive_requests.
 	 */
 	if (conn->error_status != 0 || restapi_keepalive_timeout <= 0 ||
+		conn->handed_off ||		/* only for its WebSocket upgrade */
 		conn->requests + 1 >= restapi_keepalive_requests ||
 		conn->request_len <= 0 || conn->request_len > conn->read_len)
 		conn->keep_alive = false;
@@ -1469,9 +1534,10 @@ restapi_process_conn(RestApiConn *conn)
 /*
  * Create a non-blocking listening socket on pg_restapi.listen_address:port.
  * Errors are FATAL if required, otherwise a WARNING and PGINVALID_SOCKET.
+ * shared: the port is shared with the other HTTP workers (SO_REUSEPORT).
  */
 static pgsocket
-restapi_listen_socket(int port, bool required)
+restapi_listen_socket(int port, bool required, bool shared)
 {
 	pgsocket	fd;
 	struct sockaddr_in addr;
@@ -1504,6 +1570,26 @@ restapi_listen_socket(int port, bool required)
 #else
 	(void) opt_val;
 #endif
+
+	if (shared)
+	{
+#if defined(SO_REUSEPORT_LB)
+		int			optname = SO_REUSEPORT_LB;	/* FreeBSD: balancing */
+#elif defined(RESTAPI_MULTI_WORKER)
+		int			optname = SO_REUSEPORT; /* Linux: balancing */
+#else
+		int			optname = -1;
+#endif
+
+		if (optname == -1 ||
+			setsockopt(fd, SOL_SOCKET, optname, (char *) &opt_val, sizeof(opt_val)) < 0)
+		{
+			ereport(elevel,
+					(errmsg("pg_restapi: could not share port %d between workers: %m", port)));
+			closesocket(fd);
+			return PGINVALID_SOCKET;
+		}
+	}
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
@@ -1548,6 +1634,32 @@ restapi_listen_socket(int port, bool required)
 }
 
 /*
+ * A free connection slot for a new connection, or -1.  When all are taken,
+ * the connection idle the longest is closed to make room.
+ */
+static int
+restapi_conn_slot(RestApiConn *conns, int nconns)
+{
+	int			slot = -1;
+	int			i;
+
+	for (i = 0; i < nconns; i++)
+	{
+		if (conns[i].fd == PGINVALID_SOCKET)
+			return i;
+	}
+	for (i = 0; i < nconns; i++)
+	{
+		if (restapi_conn_idle(&conns[i]) &&
+			(slot < 0 || conns[i].idle_since < conns[slot].idle_since))
+			slot = i;
+	}
+	if (slot >= 0)
+		restapi_conn_close(&conns[slot]);
+	return slot;
+}
+
+/*
  * Accept pending connections from listen_fd into free slots (up to 64 per
  * round, so a burst of clients is not taken one wait at a time).
  */
@@ -1560,7 +1672,6 @@ restapi_accept(pgsocket listen_fd, RestApiConn *conns, int nconns, bool http2)
 		socklen_t	client_len = sizeof(client_addr);
 		pgsocket	client_fd;
 		int			slot;
-		int			i;
 
 		client_fd = accept(listen_fd, (struct sockaddr *) &client_addr,
 						   &client_len);
@@ -1572,30 +1683,7 @@ restapi_accept(pgsocket listen_fd, RestApiConn *conns, int nconns, bool http2)
 			return;
 		}
 
-		/* Find a free connection slot */
-		slot = -1;
-		for (i = 0; i < nconns; i++)
-		{
-			if (conns[i].fd == PGINVALID_SOCKET)
-			{
-				slot = i;
-				break;
-			}
-		}
-
-		/* all taken: close the connection idle the longest */
-		if (slot < 0)
-		{
-			for (i = 0; i < nconns; i++)
-			{
-				if (restapi_conn_idle(&conns[i]) &&
-					(slot < 0 || conns[i].idle_since < conns[slot].idle_since))
-					slot = i;
-			}
-			if (slot >= 0)
-				restapi_conn_close(&conns[slot]);
-		}
-
+		slot = restapi_conn_slot(conns, nconns);
 		if (slot < 0)
 		{
 			elog(WARNING, "pg_restapi: max connections reached, rejecting");
@@ -1621,6 +1709,271 @@ restapi_accept(pgsocket listen_fd, RestApiConn *conns, int nconns, bool http2)
 	}
 }
 
+#ifdef RESTAPI_MULTI_WORKER
+
+/* ----------------------------------------------------------------
+ * WebSocket connections and worker 0
+ * ---------------------------------------------------------------- */
+
+/*
+ * Another worker: hand a connection whose request asks for the Realtime
+ * endpoint to worker 0 (the request is at the start of the read buffer;
+ * earlier requests on the connection have been answered).  A cleartext
+ * connection leaves this process; a TLS one stays as a relay.  False if
+ * worker 0 cannot take it.
+ */
+static bool
+restapi_handoff(RestApiConn *conn)
+{
+	pgsocket	relay;
+	bool		tls = (conn->tls != NULL);
+
+	if (!restapi_handoff_send(conn->fd, tls, conn->read_buf, conn->read_len, &relay))
+	{
+		elog(LOG, "pg_restapi: worker %d could not hand a Realtime connection to worker 0",
+			 restapi_worker_index);
+		return false;
+	}
+	if (!tls)
+	{
+		/* worker 0 has the connection now: close only this descriptor */
+		closesocket(conn->fd);
+		conn->fd = PGINVALID_SOCKET;
+		restapi_conn_close(conn);
+		return true;
+	}
+	conn->proxy = MemoryContextAllocZero(TopMemoryContext, sizeof(RestApiProxy));
+	conn->proxy->relay = relay;
+	if (conn->read_buf)
+	{
+		pfree(conn->read_buf);
+		conn->read_buf = NULL;
+	}
+	conn->read_len = conn->read_cap = 0;
+	conn->state = RESTAPI_CONN_PROCESSING;
+	return true;
+}
+
+/* Has a relayed connection ended (one side closed and nothing is left for the other)? */
+static bool
+restapi_proxy_done(RestApiProxy *p)
+{
+	return (p->relay_eof && p->down_pos >= p->down_len) ||
+		(p->client_eof && p->up_pos >= p->up_len);
+}
+
+/* Socket events of the client side of a relayed connection (protocol view). */
+static int64
+restapi_proxy_client_wanted(RestApiConn *conn)
+{
+	RestApiProxy *p = conn->proxy;
+	uint32		ev = 0;
+
+	if (restapi_proxy_done(p))
+		return 0;
+	if (!p->client_eof && p->up_len < RESTAPI_RELAY_BUF)
+		ev |= WL_SOCKET_READABLE;
+	if (p->down_pos < p->down_len)
+		ev |= WL_SOCKET_WRITEABLE;
+	return ev == 0 ? -1 : ev;
+}
+
+static uint32
+restapi_proxy_relay_wanted(RestApiConn *conn)
+{
+	RestApiProxy *p = conn->proxy;
+	uint32		ev = 0;
+
+	if (!p->relay_eof && p->down_len < RESTAPI_RELAY_BUF)
+		ev |= WL_SOCKET_READABLE;
+	if (p->up_pos < p->up_len)
+		ev |= WL_SOCKET_WRITEABLE;
+	return ev;
+}
+
+static bool
+io_retry(void)
+{
+	return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+}
+
+/* move unsent bytes to the front of a relay buffer */
+static void
+proxy_compact(char *buf, int *len, int *pos)
+{
+	if (*pos >= *len)
+		*pos = *len = 0;
+	else if (*pos > 0 && *len == RESTAPI_RELAY_BUF)
+	{
+		memmove(buf, buf + *pos, *len - *pos);
+		*len -= *pos;
+		*pos = 0;
+	}
+}
+
+static bool
+proxy_client_read(RestApiConn *conn)
+{
+	RestApiProxy *p = conn->proxy;
+	ssize_t		n;
+
+	proxy_compact(p->up, &p->up_len, &p->up_pos);
+	if (p->client_eof || p->up_len >= RESTAPI_RELAY_BUF)
+		return true;
+	n = restapi_conn_recv(conn, p->up + p->up_len, RESTAPI_RELAY_BUF - p->up_len);
+	if (n > 0)
+		p->up_len += n;
+	else if (n == 0)
+		p->client_eof = true;
+	else if (!io_retry())
+		return false;
+	return true;
+}
+
+static bool
+proxy_client_write(RestApiConn *conn)
+{
+	RestApiProxy *p = conn->proxy;
+	ssize_t		n;
+
+	if (p->down_pos >= p->down_len)
+		return true;
+	n = restapi_conn_send(conn, p->down + p->down_pos, p->down_len - p->down_pos);
+	if (n > 0)
+		p->down_pos += n;
+	else if (n < 0 && !io_retry())
+		return false;
+	return true;
+}
+
+static bool
+proxy_relay_read(RestApiProxy *p)
+{
+	ssize_t		n;
+
+	proxy_compact(p->down, &p->down_len, &p->down_pos);
+	if (p->relay_eof || p->down_len >= RESTAPI_RELAY_BUF)
+		return true;
+	n = recv(p->relay, p->down + p->down_len, RESTAPI_RELAY_BUF - p->down_len, 0);
+	if (n > 0)
+		p->down_len += n;
+	else if (n == 0)
+		p->relay_eof = true;
+	else if (!io_retry())
+		return false;
+	return true;
+}
+
+static bool
+proxy_relay_write(RestApiProxy *p)
+{
+	ssize_t		n;
+
+	if (p->up_pos >= p->up_len)
+		return true;
+	n = send(p->relay, p->up + p->up_pos, p->up_len - p->up_pos, 0);
+	if (n > 0)
+		p->up_pos += n;
+	else if (n < 0 && !io_retry())
+		return false;
+	return true;
+}
+
+/* events (protocol view, after TLS) on the client socket of a relay */
+static void
+restapi_proxy_client_events(RestApiConn *conn, uint32 events)
+{
+	RestApiProxy *p = conn->proxy;
+	bool		ok = true;
+
+	if (events & WL_SOCKET_READABLE)
+		ok = proxy_client_read(conn) && proxy_relay_write(p);
+	if (ok && (events & WL_SOCKET_WRITEABLE))
+		ok = proxy_client_write(conn);
+	if (!ok || restapi_proxy_done(p))
+		restapi_conn_close(conn);
+}
+
+/* events on the Unix connection to worker 0 of a relay */
+static void
+restapi_proxy_relay_events(RestApiConn *conn, uint32 events)
+{
+	RestApiProxy *p = conn->proxy;
+	bool		ok = true;
+
+	if (events & WL_SOCKET_READABLE)
+		ok = proxy_relay_read(p) && proxy_client_write(conn);
+	if (ok && (events & WL_SOCKET_WRITEABLE))
+		ok = proxy_relay_write(p);
+	if (!ok || restapi_proxy_done(p))
+		restapi_conn_close(conn);
+}
+
+/*
+ * Worker 0: take the connections other workers hand over (up to 64 per
+ * round) and answer their upgrade request right away.
+ */
+static void
+restapi_accept_handoff(pgsocket handoff_fd, RestApiConn *conns, int nconns)
+{
+	for (int round = 0; round < 64; round++)
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		RestApiConn *conn;
+		pgsocket	fd;
+		bool		tls;
+		char	   *data;
+		int			len;
+		int			slot;
+
+		fd = restapi_handoff_receive(handoff_fd, &tls, &data, &len);
+		MemoryContextSwitchTo(old);
+		if (fd == PGINVALID_SOCKET)
+			return;
+		slot = restapi_conn_slot(conns, nconns);
+		if (slot < 0)
+		{
+			elog(WARNING, "pg_restapi: max connections reached, rejecting");
+			closesocket(fd);
+			pfree(data);
+			continue;
+		}
+		conn = &conns[slot];
+		old = MemoryContextSwitchTo(TopMemoryContext);
+		restapi_conn_init(conn, fd);
+		MemoryContextSwitchTo(old);
+		if (len + 1 > conn->read_cap)
+		{
+			pfree(conn->read_buf);
+			conn->read_buf = data;
+			conn->read_cap = len + 1;
+		}
+		else
+		{
+			memcpy(conn->read_buf, data, len + 1);
+			pfree(data);
+		}
+		conn->read_len = len;
+		conn->handed_off = true;
+		conn->relayed_tls = tls;
+
+		restapi_current_conn = conn;
+		if (restapi_request_complete(conn))
+			restapi_process_conn(conn);
+		restapi_current_conn = NULL;
+	}
+}
+
+/* at exit: give up this worker's share of the port */
+static void
+restapi_listen_exit(int code, Datum arg)
+{
+	closesocket((pgsocket) DatumGetInt32(arg));
+	restapi_listen_forget();
+}
+
+#endif							/* RESTAPI_MULTI_WORKER */
+
 /*
  * Socket events the protocol layer of an open connection waits for
  * (WL_SOCKET_READABLE / WL_SOCKET_WRITEABLE); 0 means close it, -1 means
@@ -1634,6 +1987,10 @@ restapi_conn_wanted(RestApiConn *conn)
 	if (conn->ws)
 		return restapi_ws_wait_events(conn);	/* readable, writable while
 												 * output is queued */
+#ifdef RESTAPI_MULTI_WORKER
+	if (conn->proxy)
+		return restapi_proxy_client_wanted(conn);
+#endif
 	if (conn->state == RESTAPI_CONN_READING)
 		return WL_SOCKET_READABLE;
 	if (conn->state == RESTAPI_CONN_WRITING)
@@ -1671,6 +2028,14 @@ restapi_conn_dispatch(RestApiConn *conn, uint32 events)
 		return;
 	}
 
+#ifdef RESTAPI_MULTI_WORKER
+	if (conn->proxy)
+	{
+		restapi_proxy_client_events(conn, events);
+		return;
+	}
+#endif
+
 	/* readable also covers EOF and errors: recv() reports those */
 	if ((events & WL_SOCKET_READABLE) &&
 		conn->state == RESTAPI_CONN_READING)
@@ -1682,7 +2047,17 @@ restapi_conn_dispatch(RestApiConn *conn, uint32 events)
 		}
 
 		if (restapi_request_complete(conn))
+		{
 			restapi_process_conn(conn);
+
+			/*
+			 * Send the response now rather than after the other requests
+			 * of this round: with slow requests (sign-ins hash passwords)
+			 * waiting for the whole round delayed every answer.
+			 */
+			if (conn->state == RESTAPI_CONN_WRITING && conn->proxy == NULL)
+				events |= WL_SOCKET_WRITEABLE;
+		}
 	}
 
 	if ((events & WL_SOCKET_WRITEABLE) &&
@@ -1716,10 +2091,14 @@ pg_restapi_worker_main(Datum main_arg)
 {
 	pgsocket			listen_fd = PGINVALID_SOCKET;
 	pgsocket			grpc_fd = PGINVALID_SOCKET;
+	pgsocket			handoff_fd = PGINVALID_SOCKET;
 	RestApiConn		   *conns;
 	WaitEvent		   *events;
 	int					nconns;
+	int					nevents_max;
 	int					i;
+
+	restapi_worker_index = DatumGetInt32(main_arg);
 
 	/* Establish signal handlers */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
@@ -1738,11 +2117,26 @@ pg_restapi_worker_main(Datum main_arg)
 	BackgroundWorkerInitializeConnection(
 		restapi_database ? restapi_database : "postgres", NULL, 0);
 
-	elog(LOG, "pg_restapi: background worker started, "
-		 "port = %d, database = \"%s\", schema = \"%s\"",
-		 restapi_port,
-		 restapi_database ? restapi_database : "postgres",
-		 restapi_schema ? restapi_schema : "public");
+	if (restapi_nworkers > 1)
+	{
+		char		name[64];
+
+		/* tell the workers apart in pg_stat_activity (application_name) */
+		snprintf(name, sizeof(name), "pg_restapi worker %d", restapi_worker_index);
+		pgstat_report_appname(name);
+		elog(LOG, "pg_restapi: background worker %d of %d started, "
+			 "port = %d, database = \"%s\", schema = \"%s\"",
+			 restapi_worker_index, restapi_nworkers,
+			 restapi_port,
+			 restapi_database ? restapi_database : "postgres",
+			 restapi_schema ? restapi_schema : "public");
+	}
+	else
+		elog(LOG, "pg_restapi: background worker started, "
+			 "port = %d, database = \"%s\", schema = \"%s\"",
+			 restapi_port,
+			 restapi_database ? restapi_database : "postgres",
+			 restapi_schema ? restapi_schema : "public");
 
 	/*
 	 * Connection slots: pg_restapi.max_connections (Realtime clients keep
@@ -1753,8 +2147,14 @@ pg_restapi_worker_main(Datum main_arg)
 #ifdef WIN32
 	nconns = Min(nconns, RESTAPI_MAX_CONNECTIONS);
 #endif
+	/* latch, postmaster death, 3 listen sockets, the connections and relays */
+	nevents_max = nconns + 5;
+#ifdef RESTAPI_MULTI_WORKER
+	if (restapi_worker_index != 0)
+		nevents_max += nconns;
+#endif
 	conns = MemoryContextAllocZero(TopMemoryContext, sizeof(RestApiConn) * nconns);
-	events = MemoryContextAllocZero(TopMemoryContext, sizeof(WaitEvent) * (nconns + 4));
+	events = MemoryContextAllocZero(TopMemoryContext, sizeof(WaitEvent) * nevents_max);
 	for (i = 0; i < nconns; i++)
 	{
 		conns[i].fd = PGINVALID_SOCKET;
@@ -1769,18 +2169,57 @@ pg_restapi_worker_main(Datum main_arg)
 	/* TLS certificate and key (FATAL if pg_restapi.ssl is on and they fail) */
 	restapi_tls_configure(true);
 
-	listen_fd = restapi_listen_socket(restapi_port, true);
-	elog(LOG, "pg_restapi: %s server listening on %s:%d",
-		 restapi_tls_active() ? "HTTPS" : "HTTP",
-		 restapi_listen_address ? restapi_listen_address : "*", restapi_port);
+#ifdef RESTAPI_MULTI_WORKER
+	if (restapi_nworkers > 1)
+	{
+		bool		first;
+
+		/*
+		 * Shared port.  The first worker to listen makes sure that nothing
+		 * else (another server) holds the port: SO_REUSEPORT would let both
+		 * share it silently.
+		 */
+		restapi_listen_lock(&first);
+		if (first)
+		{
+			pgsocket	probe = restapi_listen_socket(restapi_port, false, false);
+
+			if (probe == PGINVALID_SOCKET)
+			{
+				restapi_listen_unlock(false);
+				ereport(FATAL,
+						(errmsg("pg_restapi: port %d is not available", restapi_port)));
+			}
+			closesocket(probe);
+		}
+		listen_fd = restapi_listen_socket(restapi_port, false, true);
+		restapi_listen_unlock(listen_fd != PGINVALID_SOCKET);
+		if (listen_fd == PGINVALID_SOCKET)
+			ereport(FATAL,
+					(errmsg("pg_restapi: worker %d could not listen on port %d",
+							restapi_worker_index, restapi_port)));
+		before_shmem_exit(restapi_listen_exit, Int32GetDatum((int32) listen_fd));
+
+		/* Realtime sessions accepted by the other workers come to worker 0 */
+		if (restapi_worker_index == 0)
+			handoff_fd = restapi_handoff_listen();
+	}
+	else
+#endif
+		listen_fd = restapi_listen_socket(restapi_port, true, false);
+	if (restapi_worker_index == 0)
+		elog(LOG, "pg_restapi: %s server listening on %s:%d%s",
+			 restapi_tls_active() ? "HTTPS" : "HTTP",
+			 restapi_listen_address ? restapi_listen_address : "*", restapi_port,
+			 restapi_nworkers > 1 ? psprintf(" (%d workers)", restapi_nworkers) : "");
 
 	/*
-	 * OTLP/gRPC receiver.  A failure here only disables gRPC: the HTTP
-	 * server keeps running.
+	 * OTLP/gRPC receiver (worker 0).  A failure here only disables gRPC: the
+	 * HTTP server keeps running.
 	 */
-	if (restapi_otlp_grpc_port > 0)
+	if (restapi_otlp_grpc_port > 0 && restapi_worker_index == 0)
 	{
-		grpc_fd = restapi_listen_socket(restapi_otlp_grpc_port, false);
+		grpc_fd = restapi_listen_socket(restapi_otlp_grpc_port, false, false);
 		if (grpc_fd != PGINVALID_SOCKET)
 			elog(LOG, "pg_restapi: OTLP/gRPC receiver listening on %s:%d (%s)",
 				 restapi_listen_address ? restapi_listen_address : "*",
@@ -1837,6 +2276,8 @@ pg_restapi_worker_main(Datum main_arg)
 		long		timeout;
 		bool		accept_ready = false;
 		bool		grpc_accept_ready = false;
+		bool		handoff_ready = false;
+		bool		busy = false;
 		TimestampTz now;
 
 		CHECK_FOR_INTERRUPTS();
@@ -1848,14 +2289,18 @@ pg_restapi_worker_main(Datum main_arg)
 			ProcessConfigFile(PGC_SIGHUP);
 			/* certificates are re-read; open connections keep theirs */
 			restapi_tls_configure(false);
-			elog(LOG, "pg_restapi: configuration reloaded, "
+			elog(restapi_worker_index == 0 ? LOG : DEBUG1,
+				 "pg_restapi: configuration reloaded, "
 				 "port = %d, schema = \"%s\"",
 				 restapi_port,
 				 restapi_schema ? restapi_schema : "public");
 		}
 
-		/* Realtime: server broadcasts, change polling, timeouts */
-		timeout = restapi_realtime_tick();
+		/* Realtime (worker 0): server broadcasts, change polling, timeouts */
+		if (restapi_worker_index == 0)
+			timeout = restapi_realtime_tick();
+		else
+			timeout = RESTAPI_POLL_TIMEOUT_MS;
 
 		/*
 		 * Build the wait set: latch, postmaster death, the listen socket(s),
@@ -1865,12 +2310,14 @@ pg_restapi_worker_main(Datum main_arg)
 		 * sockets/handles plus the signal event, within the 64 handles of
 		 * WaitForMultipleObjects().
 		 */
-		wes = CreateWaitEventSet(NULL, nconns + 4);
+		wes = CreateWaitEventSet(NULL, nevents_max);
 		AddWaitEventToSet(wes, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
 		AddWaitEventToSet(wes, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
 		AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, listen_fd, NULL, NULL);
 		if (grpc_fd != PGINVALID_SOCKET)
 			AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, grpc_fd, NULL, NULL);
+		if (handoff_fd != PGINVALID_SOCKET)
+			AddWaitEventToSet(wes, WL_SOCKET_ACCEPT, handoff_fd, NULL, NULL);
 		now = GetCurrentTimestamp();
 		for (i = 0; i < nconns; i++)
 		{
@@ -1879,6 +2326,29 @@ pg_restapi_worker_main(Datum main_arg)
 
 			if (conns[i].fd == PGINVALID_SOCKET)
 				continue;
+#ifdef RESTAPI_MULTI_WORKER
+
+			/*
+			 * A relay to worker 0 also waits on its Unix connection; the
+			 * event's user_data is the slot's peer_tag, which tells it
+			 * apart from the client socket (user_data = the slot).
+			 */
+			if (conns[i].proxy)
+			{
+				uint32		rev;
+
+				if (restapi_proxy_done(conns[i].proxy))
+				{
+					restapi_conn_close(&conns[i]);
+					continue;
+				}
+				rev = restapi_proxy_relay_wanted(&conns[i]);
+
+				if (rev != 0)
+					AddWaitEventToSet(wes, rev, conns[i].proxy->relay, NULL,
+									  &conns[i].peer_tag);
+			}
+#endif
 			/* idle connections are closed after pg_restapi.keepalive_timeout */
 			if (restapi_keepalive_timeout > 0 && restapi_conn_idle(&conns[i]))
 			{
@@ -1916,7 +2386,7 @@ pg_restapi_worker_main(Datum main_arg)
 		}
 
 		nevents = WaitEventSetWait(wes, timeout, events,
-								   nconns + 4, PG_WAIT_EXTENSION);
+								   nevents_max, PG_WAIT_EXTENSION);
 		FreeWaitEventSet(wes);
 
 		/*
@@ -1938,12 +2408,31 @@ pg_restapi_worker_main(Datum main_arg)
 			{
 				if (we->fd == grpc_fd)
 					grpc_accept_ready = true;
+				else if (we->fd == handoff_fd)
+					handoff_ready = true;
 				else
 					accept_ready = true;
 				continue;
 			}
-			if (conn == NULL || conn->fd == PGINVALID_SOCKET)
+			if (conn == NULL)
 				continue;
+#ifdef RESTAPI_MULTI_WORKER
+			if ((char *) conn != (char *) &conns[((char *) conn - (char *) conns) / sizeof(RestApiConn)])
+			{
+				/* the relay socket of a slot (user_data = &peer_tag) */
+				conn = &conns[((char *) conn - (char *) conns) / sizeof(RestApiConn)];
+				if (conn->fd == PGINVALID_SOCKET || conn->proxy == NULL)
+					continue;
+				busy = true;
+				restapi_current_conn = conn;
+				restapi_proxy_relay_events(conn, we->events);
+				restapi_current_conn = NULL;
+				continue;
+			}
+#endif
+			if (conn->fd == PGINVALID_SOCKET)
+				continue;
+			busy = true;
 
 			ev = we->events;
 			if (conn->tls)
@@ -1984,12 +2473,20 @@ pg_restapi_worker_main(Datum main_arg)
 		}
 
 		/*
-		 * Accept new connections.
+		 * Accept new connections.  After a round that served connections
+		 * (which can take long: sign-ins hash passwords) also look for
+		 * connections that arrived meanwhile, without waiting another round.
 		 */
-		if (accept_ready)
+		if (accept_ready || busy)
 			restapi_accept(listen_fd, conns, nconns, false);
 		if (grpc_accept_ready)
 			restapi_accept(grpc_fd, conns, nconns, true);
+#ifdef RESTAPI_MULTI_WORKER
+		if (handoff_ready)
+			restapi_accept_handoff(handoff_fd, conns, nconns);
+#else
+		(void) handoff_ready;	/* no hand-over socket */
+#endif
 	}
 }
 

@@ -1,4 +1,4 @@
--- pg_auth 1.2: regression tests for the fixes of the 2026-12 security
+-- pg_auth 1.2 and 1.3: regression tests for the fixes of the 2026-12 security
 -- review: phone pre-registration, TOTP guess
 -- limit, X-Forwarded-For and redirect allow-list globs.
 SET client_min_messages = warning;
@@ -121,6 +121,19 @@ FROM unnest(ARRAY[
   'https://evil.test#.example.net/',
   'https://a.example.org/cb',
   'https://evil.test/a.example.org/cb']) u;
+
+-- pg_auth 1.3: rate-limit counters, one row per server process (shard);
+-- the limit applies to the sum of the rows whose window is current
+SELECT auth._rate_hit('t_bucket', 'k1', 3, 60) AS h1, auth._rate_hit('t_bucket', 'k1', 3, 60) AS h2,
+       auth._rate_hit('t_bucket', 'k1', 3, 60) AS h3, auth._rate_hit('t_bucket', 'k1', 3, 60) AS h4;
+INSERT INTO auth.rate_limits (bucket, key, shard, window_start, hits)
+VALUES ('t_bucket', 'k2', -1, now(), 3),               -- another process, current window
+       ('t_bucket', 'k3', -1, now() - interval '2 minutes', 100);  -- an expired window
+SELECT auth._rate_hit('t_bucket', 'k2', 3, 60) AS k2_over,
+       auth._rate_hit('t_bucket', 'k3', 3, 60) AS k3_expired_ignored;
+SELECT auth._rate_peek('t_bucket', 'k2', 5, 60) AS k2_peek_5, auth._rate_peek('t_bucket', 'k2', 4, 60) AS k2_peek_4;
+SELECT count(*) AS own_rows FROM auth.rate_limits WHERE bucket = 't_bucket' AND shard = pg_backend_pid();
+DELETE FROM auth.rate_limits WHERE bucket = 't_bucket';
 
 DROP SCHEMA sectest CASCADE;
 DROP EXTENSION pg_auth;

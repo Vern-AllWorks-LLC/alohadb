@@ -15,7 +15,8 @@
 # TLS_CA=<ca.crt> runs the checks over TLS (with pg_restapi.ssl = on).
 # RESTART_CMD='pg_ctl -D ... -w restart' also checks that idle connections
 # are closed to make room when all slots are taken (needs a restart for
-# pg_restapi.max_connections = 8).
+# pg_restapi.max_connections = 8, with pg_restapi.workers = 1 since the
+# slots are per worker).
 set -u
 HTTP=$1 DB=${DB:-postgres}
 export PGOPTIONS='-c client_min_messages=warning'
@@ -53,10 +54,13 @@ run slow
 set_conf pg_restapi.request_timeout ''
 
 if [ -n "${RESTART_CMD:-}" ]; then
+  # the slots are per worker: fill those of a single worker
   q "ALTER SYSTEM SET pg_restapi.max_connections = 8"
+  q "ALTER SYSTEM SET pg_restapi.workers = 1"
   $RESTART_CMD >/dev/null && sleep 1
   run evict
   q "ALTER SYSTEM RESET pg_restapi.max_connections"
+  q "ALTER SYSTEM RESET pg_restapi.workers"
   $RESTART_CMD >/dev/null && sleep 1
 else
   echo "skipping the eviction checks (set RESTART_CMD)"

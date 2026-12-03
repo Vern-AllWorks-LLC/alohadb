@@ -1425,7 +1425,19 @@ static bool
 initialize_ecdh(SSL_CTX *context, bool isServerStart)
 {
 #ifndef OPENSSL_NO_ECDH
-	if (SSL_CTX_set1_groups_list(context, SSLECDHCurve) != 1)
+	bool		ok = SSL_CTX_set1_groups_list(context, SSLECDHCurve) == 1;
+
+	/*
+	 * The default list starts with the hybrid post-quantum group, which
+	 * OpenSSL knows only from 3.5 on; older versions use the classical
+	 * groups of the default instead.
+	 */
+	if (!ok && strcmp(SSLECDHCurve, SSL_GROUPS_DEFAULT) == 0)
+	{
+		ERR_clear_error();
+		ok = SSL_CTX_set1_groups_list(context, SSL_GROUPS_CLASSIC) == 1;
+	}
+	if (!ok)
 	{
 		/*
 		 * OpenSSL 3.3.0 introduced proper error messages for group parsing

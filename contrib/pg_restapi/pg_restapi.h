@@ -141,6 +141,13 @@ typedef struct RestApiConn
 	int				scan_pos;		/* header end searched up to here */
 	int				chunk_pos;		/* chunked body: complete chunks end here */
 	int				chunk_decoded;	/* ... holding this many body bytes */
+	struct RestApiProxy *proxy;		/* relayed to worker 0 (Realtime over TLS
+									 * in another worker), or NULL */
+	bool			handed_off;		/* worker 0: received from another worker */
+	bool			relayed_tls;	/* worker 0: the client speaks TLS to the
+									 * worker that relays it */
+	char			peer_tag;		/* wait-event tag of the relay socket
+									 * (see pg_restapi_worker_main) */
 } RestApiConn;
 
 /* ----------------------------------------------------------------
@@ -167,6 +174,9 @@ extern int	restapi_otlp_grpc_port;
 extern int	restapi_keepalive_timeout;	/* s, 0 = Connection: close */
 extern int	restapi_keepalive_requests;
 extern int	restapi_request_timeout;	/* s, 0 = none */
+extern int	restapi_workers;			/* pg_restapi.workers (0 = automatic) */
+extern int	restapi_nworkers;			/* HTTP workers actually started */
+extern int	restapi_worker_index;		/* this worker: 0 .. restapi_nworkers - 1 */
 
 /* "Authorization: Bearer <token>" check, constant time (restapi_otlp.c) */
 extern bool restapi_bearer_ok(const char *authorization, const char *token);
@@ -409,5 +419,39 @@ extern bool restapi_tls_pending(RestApiConn *conn, uint64 round);
 extern ssize_t restapi_conn_recv(RestApiConn *conn, void *buf, size_t len);
 extern ssize_t restapi_conn_send(RestApiConn *conn, const void *buf, size_t len);
 extern void restapi_conn_send_small(RestApiConn *conn, const char *data, int len);
+
+/* ----------------------------------------------------------------
+ * Several HTTP workers (restapi_workers.c)
+ *
+ * Each worker listens on pg_restapi.port with SO_REUSEPORT (Linux) or
+ * SO_REUSEPORT_LB (FreeBSD), so the kernel spreads new connections over
+ * them.  Worker 0 also runs everything that must exist once: Realtime
+ * (WebSocket sessions are handed to it by the other workers), the OTLP/gRPC
+ * port and the periodic jobs.  Elsewhere only one worker is started.
+ * ---------------------------------------------------------------- */
+#ifndef WIN32
+#include <sys/socket.h>
+#if (defined(__linux__) && defined(SO_REUSEPORT)) || defined(SO_REUSEPORT_LB)
+#define RESTAPI_MULTI_WORKER 1
+#endif
+#endif
+
+#define RESTAPI_MAX_WORKERS		64
+#define RESTAPI_AUTO_MAX_WORKERS	4
+
+extern int	restapi_workers_to_start(int setting, int max_worker_processes,
+									 const char **why_one);
+extern bool restapi_storage_gc_claim(TimestampTz now, int interval_secs);
+
+#ifdef RESTAPI_MULTI_WORKER
+extern void restapi_listen_lock(bool *first);
+extern void restapi_listen_unlock(bool listening);
+extern void restapi_listen_forget(void);
+extern pgsocket restapi_handoff_listen(void);
+extern bool restapi_handoff_send(pgsocket client, bool tls, const char *data,
+								 int len, pgsocket *relay);
+extern pgsocket restapi_handoff_receive(pgsocket listen_fd, bool *tls,
+										char **data, int *len);
+#endif
 
 #endif							/* ALOHADB_RESTAPI_H */
