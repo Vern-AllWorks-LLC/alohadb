@@ -1,0 +1,38 @@
+# AlohaDB local development stack, written by "alohadb start" (Python CLI).
+# Edit it freely: "alohadb start" only writes it when it does not exist.
+#
+# Ports on the host (override with the variables in brackets):
+#   54320  SQL       postgresql://postgres:postgres@localhost:54320/postgres  [ALOHADB_DB_PORT]
+#   8432   HTTP API  http://localhost:8432                                    [ALOHADB_API_PORT]
+#          /rest/v1  /auth/v1  /storage/v1  /realtime/v1/websocket  /functions/v1  /rpc
+#
+# "alohadb status" shows the URLs and the anon and service_role keys.  The
+# default password and JWT secret are for local development only.
+# ALOHADB_IMAGE picks another image (default: the latest release).
+
+name: alohadb
+
+services:
+  db:
+    image: ${ALOHADB_IMAGE:-ghcr.io/vern-allworks-llc/alohadb:latest}
+    restart: unless-stopped
+    environment:
+      ALOHADB_USER: postgres
+      ALOHADB_PASSWORD: ${ALOHADB_PASSWORD:-postgres}
+      ALOHADB_DB: postgres
+      ALOHADB_AUTH: "on"
+      ALOHADB_STORAGE: "on"
+      ALOHADB_REALTIME: "on"
+      ALOHADB_PUBLIC_API_GRANTS: "on"
+      ALOHADB_AUTH_AUTOCONFIRM: "on"
+      ALOHADB_JWT_SECRET: ${ALOHADB_JWT_SECRET:-alohadb-local-development-only-jwt-secret-0123456789}
+      ALOHADB_API_EXTERNAL_URL: http://localhost:${ALOHADB_API_PORT:-8432}
+      ALOHADB_SITE_URL: ${ALOHADB_SITE_URL:-http://localhost:3000}
+    ports:
+      - "${ALOHADB_DB_PORT:-54320}:5432"
+      - "${ALOHADB_API_PORT:-8432}:8432"
+    volumes:
+      - alohadb-data:/var/lib/alohadb/data
+
+volumes:
+  alohadb-data:

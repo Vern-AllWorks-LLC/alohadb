@@ -1,0 +1,53 @@
+# AlohaDB local development stack: the database with the HTTP API layer
+# (pg_restapi: REST, auth, storage, realtime and functions).
+#
+#   docker compose -f docker/compose.yaml up -d      (or: podman compose ...)
+#
+# Ports on the host (override with the variables in brackets):
+#   54320  SQL                     postgresql://postgres:postgres@localhost:54320/postgres  [ALOHADB_DB_PORT]
+#   8432   HTTP API                http://localhost:8432                                    [ALOHADB_API_PORT]
+#          /rest/v1  /auth/v1  /storage/v1  /realtime/v1/websocket  /functions/v1  /rpc
+#
+# The anon and service_role keys are signed at the first start and written
+# to /var/lib/alohadb/data/api-keys.env in the container:
+#   docker compose -f docker/compose.yaml exec db cat /var/lib/alohadb/data/api-keys.env
+# (or run "alohadb status").  The default password and JWT secret below are
+# for local development only: never expose this stack to a network.
+#
+# The "build" section builds the image from this source tree the first time;
+# set ALOHADB_IMAGE=ghcr.io/vern-allworks-llc/alohadb:<version> and run
+# "docker compose pull" to use a released image instead.
+# The "alohadb start" command (Python CLI) writes this file without the build
+# section to .alohadb/compose.yaml; keep both in sync (a test checks this).
+
+name: alohadb
+
+services:
+  db:
+    image: ${ALOHADB_IMAGE:-ghcr.io/vern-allworks-llc/alohadb:latest}
+    # build-begin
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    # build-end
+    restart: unless-stopped
+    environment:
+      ALOHADB_USER: postgres
+      ALOHADB_PASSWORD: ${ALOHADB_PASSWORD:-postgres}
+      ALOHADB_DB: postgres
+      ALOHADB_AUTH: "on"
+      ALOHADB_STORAGE: "on"
+      ALOHADB_REALTIME: "on"
+      ALOHADB_PUBLIC_API_GRANTS: "on"
+      ALOHADB_AUTH_AUTOCONFIRM: "on"
+      ALOHADB_JWT_SECRET: ${ALOHADB_JWT_SECRET:-alohadb-local-development-only-jwt-secret-0123456789}
+      ALOHADB_API_EXTERNAL_URL: http://localhost:${ALOHADB_API_PORT:-8432}
+      ALOHADB_SITE_URL: ${ALOHADB_SITE_URL:-http://localhost:3000}
+    ports:
+      - "${ALOHADB_DB_PORT:-54320}:5432"
+      - "${ALOHADB_API_PORT:-8432}:8432"
+    volumes:
+      - alohadb-data:/var/lib/alohadb/data
+
+volumes:
+  alohadb-data:

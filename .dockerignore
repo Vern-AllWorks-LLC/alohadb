@@ -1,0 +1,11 @@
+# Build context for docker/Dockerfile: the source tree only.
+.git
+**/builddir
+**/build
+**/*.o
+**/*.so
+**/__pycache__
+**/node_modules
+clients/python/.venv
+clients/typescript/node_modules
+docker/compose.yaml
