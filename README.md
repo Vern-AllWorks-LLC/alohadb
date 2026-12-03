@@ -1771,9 +1771,16 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
-### Unreleased
+### 21.8.0 — December 2026
+
+**Security fixes, a container image, a local development CLI and benchmarks.**
 
 - **Security review fixes:** `pg_restapi` closes connections that send a request or read a response too slowly (`pg_restapi.request_timeout`, default 30 s), scans chunked bodies and headers in linear time, contains errors to the connection that caused them instead of restarting the worker (a deeply nested Realtime message could end it), returns `bytea` results of `/functions/v1` exactly, frees the identity replaced by a Realtime `access_token`, checks `realtime.messages` insert policies on persisted broadcasts as the sender, and limits a channel to 100 `postgres_changes` entries. Storage: a signed upload URL with `upsert` needs the right to update an existing object, and `move` into another bucket applies that bucket's size and type limits. pg_auth 1.2: phone sign-up pre-registration, a TOTP guess limit per factor, the rightmost `X-Forwarded-For` entry, and host-confined `uri_allow_list` globs (`ALTER EXTENSION pg_auth UPDATE`).
+- **Container image:** `docker/Dockerfile` builds an image with every extension, and `docker/compose.yaml` starts a local stack (SQL on port 54320, HTTP API on 8432). Tagged releases publish `ghcr.io/vern-allworks-llc/alohadb` for amd64 and arm64. See `docker/README.md`.
+- **Development CLI:** the Python package's `alohadb` command gains `start`, `stop` and `status` (the compose stack), `db diff` (writes a migration with what the database has and `migrations/` lacks, using a temporary shadow database) and `db push`.
+- **SDK publishing:** the Python and TypeScript clients are published from tags (`sdk-python-v*`, `sdk-ts-v*`) with trusted publishing; see `clients/PUBLISHING.md`.
+- **Benchmarks:** `bench/` holds reproducible runners and results for analytic queries (heap vs `pg_columnar`), long-term agent memory retrieval (`pg_agentmem`) and HTTP API load.
+- **Upgrading:** a binary swap from 21.7. Run `ALTER EXTENSION pg_auth UPDATE` in each database that has it.
 
 ### 21.7.0 — December 2026
 
