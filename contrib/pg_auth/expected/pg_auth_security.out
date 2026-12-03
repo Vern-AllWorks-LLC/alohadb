@@ -1,5 +1,5 @@
 -- pg_auth 1.2: regression tests for the fixes of the 2026-12 security
--- review (SECURITY-REVIEW-2026-12.md): phone pre-registration, TOTP guess
+-- review: phone pre-registration, TOTP guess
 -- limit, X-Forwarded-For and redirect allow-list globs.
 SET client_min_messages = warning;
 CREATE EXTENSION pg_auth CASCADE;

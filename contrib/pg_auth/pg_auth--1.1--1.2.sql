@@ -4,7 +4,7 @@
 \echo Use "ALTER EXTENSION pg_auth UPDATE TO '1.2'" to load this file. \quit
 
 -- ================================================================
--- 1.2: security fixes (see SECURITY-REVIEW-2026-12.md).
+-- 1.2: security fixes from the 2026-12 security review.
 --   * Phone sign-up: signing up again with an unconfirmed number replaces
 --     the earlier password (as for e-mail), and the first proof of a
 --     number through an OTP sign-in drops a password set by whoever
