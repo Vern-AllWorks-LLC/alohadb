@@ -1,0 +1,467 @@
+-- pg_parquetio 1.4: typed reads (read_parquet_typed, parquet_schema),
+-- encodings, codecs, logical types and nested values.
+--
+-- data/*.parquet come from data/gen_testfiles.py (dictionary, RLE, DELTA_*,
+-- BYTE_STREAM_SPLIT, data page v2, ZSTD/LZ4/Snappy/GZIP pages, logical and
+-- nested types) and from write_parquet() (data/hive, data/mismatch).
+CREATE EXTENSION pg_parquetio VERSION '1.3';
+ALTER EXTENSION pg_parquetio UPDATE TO '1.4';
+SELECT extversion FROM pg_extension WHERE extname = 'pg_parquetio';
+ extversion 
+------------
+ 1.4
+(1 row)
+
+SELECT proname, pg_get_function_arguments(oid) AS args,
+       pg_get_function_result(oid) AS result
+FROM pg_proc
+WHERE proname IN ('read_parquet', 'read_parquet_typed', 'parquet_schema',
+                  'write_parquet', 'parquetio_fdw_handler')
+ORDER BY proname;
+        proname        |                                                                  args                                                                   |    result    
+-----------------------+-----------------------------------------------------------------------------------------------------------------------------------------+--------------
+ parquet_schema        | location text, options jsonb DEFAULT '{}'::jsonb, OUT column_name text, OUT data_type text, OUT parquet_type text, OUT nullable boolean | SETOF record
+ parquetio_fdw_handler |                                                                                                                                         | fdw_handler
+ read_parquet          | file_path text, options jsonb DEFAULT '{}'::jsonb                                                                                       | SETOF jsonb
+ read_parquet_typed    | location text, options jsonb DEFAULT '{}'::jsonb                                                                                        | SETOF record
+ write_parquet         | query text, path text, compression text DEFAULT 'snappy'::text, row_group_rows integer DEFAULT 131072, page_rows integer DEFAULT 20000  | bigint
+(5 rows)
+
+SELECT fdwname, fdwhandler::regproc, fdwvalidator::regproc
+FROM pg_foreign_data_wrapper WHERE fdwname = 'parquetio';
+  fdwname  |      fdwhandler       |      fdwvalidator       
+-----------+-----------------------+-------------------------
+ parquetio | parquetio_fdw_handler | parquetio_fdw_validator
+(1 row)
+
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set d :abs_srcdir '/data'
+SELECT set_config('pg_parquetio.allowed_paths', :'d' || ', /tmp', false) IS NOT NULL AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SET timezone = 'UTC';
+SET extra_float_digits = 0;
+-- -----------------------------------------------------------------------
+-- Encodings: dictionary (v1 and v2 pages), DELTA_BINARY_PACKED (int32 and
+-- int64), DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT, RLE
+-- booleans; one file with ZSTD pages, one with framed LZ4 pages.
+-- -----------------------------------------------------------------------
+\set enc_cols 'id int, i32_dict int, i64_delta bigint, i32_delta int, s_dict text, s_dlba text, s_dba text, f_bss real, d_bss float8, b_rle bool, i64_bss bigint'
+SELECT * FROM parquet_schema(:'d' || '/encodings_zstd.parquet');
+ column_name |    data_type     |   parquet_type    | nullable 
+-------------+------------------+-------------------+----------
+ id          | integer          | INT32             | f
+ i32_dict    | integer          | INT32             | t
+ i64_delta   | bigint           | INT64             | t
+ i32_delta   | integer          | INT32             | t
+ s_dict      | text             | BYTE_ARRAY STRING | t
+ s_dlba      | text             | BYTE_ARRAY STRING | t
+ s_dba       | text             | BYTE_ARRAY UTF8   | t
+ f_bss       | real             | FLOAT             | t
+ d_bss       | double precision | DOUBLE            | t
+ b_rle       | boolean          | BOOLEAN           | t
+ i64_bss     | bigint           | INT64             | f
+(11 rows)
+
+SELECT * FROM read_parquet_typed(:'d' || '/encodings_zstd.parquet') AS t(:enc_cols)
+WHERE id IN (0, 1, 3, 11, 17, 63, 64, 149, 150, 299) ORDER BY id;
+ id  | i32_dict |      i64_delta       | i32_delta | s_dict  |     s_dlba     |        s_dba         | f_bss |  d_bss  | b_rle | i64_bss 
+-----+----------+----------------------+-----------+---------+----------------+----------------------+-------+---------+-------+---------
+   0 |          | -4611686018427387904 |         7 |         | 0              | prefix/common/0/0    |     0 |       0 |       |    -100
+   1 |     1000 |            -48999997 |    -99993 | beta    | v1             | prefix/common/0/1    |  0.25 |   -1.25 | t     |     -97
+   3 |     3000 |            -40999973 |   -299993 | déjà vu | vvv3           | prefix/common/0/3    |  0.75 |         | t     |     -91
+  11 |     1000 | -4611686018427387893 |  -1099993 | déjà vu | vvvvvvvvvvv11  | prefix/common/1/11   |  2.75 |  -13.75 | t     |     -67
+  17 |     2000 |            239000867 |  -1699993 | beta    | vvvv17         | prefix/common/1/17   |  4.25 |  -21.25 |       |     -49
+  63 |          |           3919011907 |  -6299993 |         | vvvvvvvvvvv63  | prefix/common/6/63   | 15.75 |         | f     |      89
+  64 |     4000 |           4046012288 |   6400007 | alpha   | vvvvvvvvvvvv64 | prefix/common/6/64   |    16 |     -80 | f     |      92
+ 149 |     4000 |          22151066603 | -14899993 | beta    | vvvvvv149      | prefix/common/14/149 | 37.25 | -186.25 | f     |     347
+ 150 |        0 |          22450067500 |  15000007 | gamma   | vvvvvvv150     | prefix/common/15/150 |  37.5 |  -187.5 | f     |     350
+ 299 |     4000 |          89351268203 | -29899993 | déjà vu | 299            | prefix/common/29/299 | 74.75 | -373.75 | t     |     797
+(10 rows)
+
+-- every value against the formula it was generated from
+SELECT f, count(*) AS rows,
+       count(*) FILTER (WHERE
+         i32_dict IS DISTINCT FROM CASE WHEN id % 7 = 0 THEN NULL ELSE (id % 5) * 1000 END OR
+         i64_delta <> CASE WHEN id % 11 <> 0 THEN id::bigint * id * 1000003 - 50000000
+                           ELSE -4611686018427387904 + id END OR
+         i32_delta <> (CASE WHEN id % 2 = 0 THEN 1 ELSE -1 END) * id * 100000 + 7 OR
+         s_dict IS DISTINCT FROM CASE WHEN id % 9 = 0 THEN NULL
+                     ELSE (ARRAY['alpha', 'beta', 'gamma', 'déjà vu'])[id % 4 + 1] END OR
+         s_dlba <> repeat('v', id % 13) || id OR
+         s_dba <> 'prefix/common/' || (id / 10) || '/' || id OR
+         f_bss <> id / 4.0 OR
+         d_bss IS DISTINCT FROM CASE WHEN id % 10 = 3 THEN NULL ELSE -id * 1.25 END OR
+         b_rle IS DISTINCT FROM CASE WHEN id % 17 = 0 THEN NULL ELSE (id / 20) % 2 = 0 END OR
+         i64_bss <> id * 3 - 100) AS bad
+FROM (VALUES ('encodings_zstd.parquet'), ('encodings_lz4.parquet')) v(f),
+     LATERAL read_parquet_typed(:'d' || '/' || f) AS t(:enc_cols)
+GROUP BY f ORDER BY f;
+           f            | rows | bad 
+------------------------+------+-----
+ encodings_lz4.parquet  |  300 |   0
+ encodings_zstd.parquet |  300 |   0
+(2 rows)
+
+-- -----------------------------------------------------------------------
+-- Logical types (GZIP pages): DECIMAL on INT32 / INT64 / FIXED / BYTE_ARRAY,
+-- DATE, TIME and TIMESTAMP in all units, legacy INT96 and converted types,
+-- UUID, JSON, ENUM, FLOAT16, INTERVAL, unsigned and 8-bit integers.
+-- -----------------------------------------------------------------------
+SELECT column_name, data_type, parquet_type, nullable
+FROM parquet_schema(:'d' || '/logical.parquet');
+ column_name |          data_type          |              parquet_type               | nullable 
+-------------+-----------------------------+-----------------------------------------+----------
+ id          | integer                     | INT32                                   | f
+ dec9_2      | numeric(9,2)                | INT32 DECIMAL(9,2)                      | t
+ dec18_4     | numeric(18,4)               | INT64 DECIMAL(18,4)                     | t
+ dec38_10    | numeric(38,10)              | FIXED_LEN_BYTE_ARRAY(16) DECIMAL(38,10) | t
+ dec25_5     | numeric(25,5)               | BYTE_ARRAY DECIMAL(25,5)                | t
+ d           | date                        | INT32 DATE                              | t
+ tm_ms       | time without time zone      | INT32 TIME(MILLIS,local)                | t
+ tm_us       | time without time zone      | INT64 TIME(MICROS,local)                | t
+ tm_ns       | time without time zone      | INT64 TIME(NANOS,local)                 | t
+ ts_ms_utc   | timestamp with time zone    | INT64 TIMESTAMP(MILLIS,UTC)             | t
+ ts_us_local | timestamp without time zone | INT64 TIMESTAMP(MICROS,local)           | t
+ ts_ns_utc   | timestamp with time zone    | INT64 TIMESTAMP(NANOS,UTC)              | t
+ ts_legacy   | timestamp with time zone    | INT64 converted(9)                      | t
+ ts96        | timestamp without time zone | INT96                                   | t
+ u           | uuid                        | FIXED_LEN_BYTE_ARRAY(16) UUID           | t
+ j           | jsonb                       | BYTE_ARRAY JSON                         | t
+ en          | text                        | BYTE_ARRAY ENUM                         | t
+ h           | real                        | FIXED_LEN_BYTE_ARRAY(2) FLOAT16         | t
+ iv          | interval                    | FIXED_LEN_BYTE_ARRAY(12) INTERVAL       | t
+ u8          | smallint                    | INT32 INT(8,unsigned)                   | t
+ u16         | integer                     | INT32 converted(12)                     | t
+ u32         | bigint                      | INT32 INT(32,unsigned)                  | t
+ u64         | numeric(20,0)               | INT64 INT(64,unsigned)                  | t
+ i8          | smallint                    | INT32 converted(15)                     | t
+ raw         | bytea                       | BYTE_ARRAY                              | t
+ fixed       | bytea                       | FIXED_LEN_BYTE_ARRAY(2)                 | t
+(26 rows)
+
+\x on
+SELECT * FROM read_parquet_typed(:'d' || '/logical.parquet') AS t(
+  id int, dec9_2 numeric(9,2), dec18_4 numeric(18,4), dec38_10 numeric(38,10),
+  dec25_5 numeric(25,5), d date, tm_ms time, tm_us time, tm_ns time,
+  ts_ms_utc timestamptz, ts_us_local timestamp, ts_ns_utc timestamptz,
+  ts_legacy timestamptz, ts96 timestamp, u uuid, j jsonb, en text, h real,
+  iv interval, u8 smallint, u16 int, u32 bigint, u64 numeric, i8 smallint,
+  raw bytea, fixed bytea)
+ORDER BY id;
+-[ RECORD 1 ]----------------------------------------
+id          | 1
+dec9_2      | 123.45
+dec18_4     | 12345678901234.5678
+dec38_10    | 1000000000000000000000000000.0000000005
+dec25_5     | -10000000000000000000.00001
+d           | 01-01-1970
+tm_ms       | 00:00:00
+tm_us       | 00:00:00.000001
+tm_ns       | 00:00:00
+ts_ms_utc   | Thu Jan 01 00:00:00 1970 UTC
+ts_us_local | Thu Jan 01 00:00:00.000001 1970
+ts_ns_utc   | Thu Jan 01 00:00:00.000001 1970 UTC
+ts_legacy   | Thu Jan 01 00:00:00 1970 UTC
+ts96        | Thu Jan 01 00:00:00 1970
+u           | 01020304-0506-0708-090a-0b0c0d0e0f10
+j           | {"a": [1, 2, {"b": null}]}
+en          | RED
+h           | 1
+iv          | @ 1 mon 2 days 3 secs
+u8          | 0
+u16         | 65535
+u32         | 4294967295
+u64         | 18446744073709551615
+i8          | -128
+raw         | \x00ff
+fixed       | \x6162
+-[ RECORD 2 ]----------------------------------------
+id          | 2
+dec9_2      | -0.99
+dec18_4     | -0.0001
+dec38_10    | -100000000000000000000.0000000000
+dec25_5     | 0.00000
+d           | 12-31-1969
+tm_ms       | 01:00:00.123
+tm_us       | 12:00:00
+tm_ns       | 00:00:00.000001
+ts_ms_utc   | Wed Dec 31 23:59:59.999 1969 UTC
+ts_us_local | Tue Dec 30 23:59:59.999999 1969
+ts_ns_utc   | Wed Dec 31 23:59:59.999998 1969 UTC
+ts_legacy   | Thu Jan 01 00:00:01 1970 UTC
+ts96        | Wed Dec 31 00:00:00.000001 1969
+u           | 02030405-0607-0809-0a0b-0c0d0e0f1011
+j           | []
+en          | GREEN
+h           | -2
+iv          | @ 30 days
+u8          | 255
+u16         | 1
+u32         | 2147483648
+u64         | 9223372036854775808
+i8          | 127
+raw         | \x
+fixed       | \x0001
+-[ RECORD 3 ]----------------------------------------
+id          | 3
+dec9_2      | 0.00
+dec18_4     | 0.0005
+dec38_10    | 0.0000000001
+dec25_5     | 0.00123
+d           | 10-04-2024
+tm_ms       | 23:59:59.999
+tm_us       | 23:59:59.999999
+tm_ns       | 23:59:59.999999
+ts_ms_utc   | Tue Nov 14 22:13:20.123 2023 UTC
+ts_us_local | Tue Nov 14 22:13:20.123456 2023
+ts_ns_utc   | Tue Nov 14 22:13:20.123456 2023 UTC
+ts_legacy   | Wed Dec 31 23:59:59 1969 UTC
+ts96        | Sat Jan 08 01:00:00.000007 2022
+u           | 03040506-0708-090a-0b0c-0d0e0f101112
+j           | "x"
+en          | BLUE
+h           | Infinity
+iv          | @ 1 year 2 mons 0.001 secs
+u8          | 128
+u16         | 0
+u32         | 7
+u64         | 0
+i8          | 0
+raw         | \x616263
+fixed       | \x7a7a
+-[ RECORD 4 ]----------------------------------------
+id          | 4
+dec9_2      | 
+dec18_4     | 
+dec38_10    | 
+dec25_5     | 
+d           | 
+tm_ms       | 
+tm_us       | 
+tm_ns       | 
+ts_ms_utc   | 
+ts_us_local | 
+ts_ns_utc   | 
+ts_legacy   | 
+ts96        | 
+u           | 
+j           | 
+en          | 
+h           | 
+iv          | 
+u8          | 
+u16         | 
+u32         | 
+u64         | 
+i8          | 
+raw         | 
+fixed       | 
+
+\x off
+-- -----------------------------------------------------------------------
+-- Nested values: lists of scalars become arrays (3-level and legacy
+-- 2-level), anything else jsonb (structs, lists of structs, maps, nested
+-- lists).  Snappy pages and LZ4_RAW pages give the same result.
+-- -----------------------------------------------------------------------
+SELECT column_name, data_type, parquet_type FROM parquet_schema(:'d' || '/nested_snappy.parquet');
+ column_name | data_type |      parquet_type       
+-------------+-----------+-------------------------
+ id          | integer   | INT32
+ ints        | integer[] | LIST<INT32>
+ legacy      | integer[] | LIST<repeated INT32>
+ st          | jsonb     | group
+ pts         | jsonb     | group LIST
+ m           | jsonb     | group MAP
+ mat         | jsonb     | group LIST
+ strs        | text[]    | LIST<BYTE_ARRAY STRING>
+(8 rows)
+
+\set nested_cols 'id int, ints int[], legacy int[], st jsonb, pts jsonb, m jsonb, mat jsonb, strs text[]'
+SELECT * FROM read_parquet_typed(:'d' || '/nested_snappy.parquet') AS t(:nested_cols)
+WHERE id <= 6 ORDER BY id;
+ id |   ints   | legacy  |           st           |                         pts                          |           m           |           mat           |    strs    
+----+----------+---------+------------------------+------------------------------------------------------+-----------------------+-------------------------+------------
+  1 | {1,2,3}  | {10,20} | {"a": 1, "b": "x"}     | [{"x": 1, "tags": ["p", "q"]}, {"x": 2, "tags": []}] | {"k1": 1, "k2": null} | [[1, 2], [], null, [3]] | {a,NULL,c}
+  2 | {}       | {}      |                        | []                                                   | {}                    | []                      | {}
+  3 |          | {7}     | {"a": null, "b": null} |                                                      |                       |                         | 
+  4 | {NULL,5} | {}      | {"a": 4, "b": "y"}     | [{"x": null, "tags": null}]                          | {"z": 26}             | [[null]]                | {déjà}
+  5 | {0}      | {5}     | {"a": 5, "b": "r"}     | []                                                   | {}                    | []                      | {ss}
+  6 | {0,1}    | {6}     | {"a": 6, "b": "r"}     | []                                                   | {}                    | []                      | {""}
+(6 rows)
+
+SELECT count(*) AS rows, sum(cardinality(ints)) AS ints, count(st) AS structs
+FROM read_parquet_typed(:'d' || '/nested_lz4raw.parquet') AS t(:nested_cols);
+ rows | ints | structs 
+------+------+---------
+   40 |   59 |      39
+(1 row)
+
+SELECT count(*) AS differing
+FROM read_parquet_typed(:'d' || '/nested_snappy.parquet') AS a(:nested_cols)
+JOIN read_parquet_typed(:'d' || '/nested_lz4raw.parquet') AS b(:nested_cols) USING (id)
+WHERE (a.*)::text <> (b.*)::text;
+ differing 
+-----------
+         0
+(1 row)
+
+-- -----------------------------------------------------------------------
+-- Projection and conversions: columns in any order, a subset, casts to the
+-- declared types (also by name, case-insensitively)
+-- -----------------------------------------------------------------------
+SELECT * FROM read_parquet_typed(:'d' || '/encodings_zstd.parquet')
+  AS t("S_DICT" text, id numeric, i64_bss text) WHERE id < 3 ORDER BY id;
+ S_DICT | id | i64_bss 
+--------+----+---------
+        |  0 | -100
+ beta   |  1 | -97
+ gamma  |  2 | -94
+(3 rows)
+
+SELECT count(*) FROM read_parquet_typed(:'d' || '/logical.parquet') AS t(id int);
+ count 
+-------
+     4
+(1 row)
+
+-- -----------------------------------------------------------------------
+-- write_parquet codecs round trip through the typed reader
+-- -----------------------------------------------------------------------
+CREATE TABLE pq_src AS
+SELECT g AS id, 'v' || g AS s, g * 0.5 AS f, (g % 3 = 0) AS b,
+       CASE WHEN g % 5 = 0 THEN NULL ELSE g END AS n
+FROM generate_series(1, 2500) g;
+SELECT c, write_parquet('SELECT * FROM pq_src ORDER BY id',
+                        '/tmp/pg_parquetio_typed_' || c || '.parquet', c, 1000, 300)
+FROM unnest(ARRAY['none', 'snappy', 'gzip', 'zstd', 'lz4']) c;
+   c    | write_parquet 
+--------+---------------
+ none   |          2500
+ snappy |          2500
+ gzip   |          2500
+ zstd   |          2500
+ lz4    |          2500
+(5 rows)
+
+SELECT c, count(*) AS rows,
+       count(*) FILTER (WHERE (t.*)::text <> (p.*)::text) AS differing
+FROM unnest(ARRAY['none', 'snappy', 'gzip', 'zstd', 'lz4']) c,
+     LATERAL read_parquet_typed('/tmp/pg_parquetio_typed_' || c || '.parquet')
+       AS t(id int, s text, f numeric, b bool, n int)
+     JOIN pq_src p USING (id)
+GROUP BY c ORDER BY c;
+   c    | rows | differing 
+--------+------+-----------
+ gzip   | 2500 |         0
+ lz4    | 2500 |         0
+ none   | 2500 |         0
+ snappy | 2500 |         0
+ zstd   | 2500 |         0
+(5 rows)
+
+SELECT write_parquet('SELECT 1', '/tmp/pg_parquetio_typed_bad.parquet', 'brotli');
+ERROR:  unsupported Parquet compression "brotli"
+HINT:  Supported values are "snappy", "gzip", "zstd", "lz4" and "none" (depending on the libraries the server is built with).
+-- the jsonb reader (read_parquet) keeps working, now with more codecs
+SELECT r FROM read_parquet('/tmp/pg_parquetio_typed_zstd.parquet') r LIMIT 2;
+                          r                           
+------------------------------------------------------
+ {"b": false, "f": "0.5", "n": 1, "s": "v1", "id": 1}
+ {"b": false, "f": "1.0", "n": 2, "s": "v2", "id": 2}
+(2 rows)
+
+-- -----------------------------------------------------------------------
+-- Several files: globs and hive partitions
+-- -----------------------------------------------------------------------
+SELECT * FROM parquet_schema(:'d' || '/hive');
+ column_name | data_type |     parquet_type     | nullable 
+-------------+-----------+----------------------+----------
+ id          | integer   | INT32 INT(32,signed) | t
+ amount      | integer   | INT32 INT(32,signed) | t
+ item        | text      | BYTE_ARRAY STRING    | t
+ year        | bigint    | partition key        | t
+ region      | text      | partition key        | t
+(5 rows)
+
+SELECT year, region, count(*), sum(amount)
+FROM read_parquet_typed(:'d' || '/hive') AS t(id int, amount int, year int, region text)
+GROUP BY 1, 2 ORDER BY 1, 2;
+ year | region | count |  sum  
+------+--------+-------+-------
+ 2023 | eu     |    30 |  4650
+ 2023 | us     |    40 | 20200
+ 2024 | eu     |    30 | 25650
+ 2024 |        |     5 |  5150
+(4 rows)
+
+SELECT count(*), min(id), max(id)
+FROM read_parquet_typed(:'d' || '/hive/year=2023/*/*.parquet',
+                        '{"hive_partitioning": false}') AS t(id int);
+ count | min | max 
+-------+-----+-----
+    70 |   1 |  70
+(1 row)
+
+SELECT count(*), min(id), max(id)
+FROM read_parquet_typed(:'d' || '/hive/**/part-1.parquet') AS t(id int, region text);
+ count | min | max 
+-------+-----+-----
+    20 |  51 |  70
+(1 row)
+
+-- -----------------------------------------------------------------------
+-- Errors
+-- -----------------------------------------------------------------------
+-- (messages naming files show the test data directory as <data>)
+CREATE FUNCTION pq_err(q text, d text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE q;
+  RETURN 'no error';
+EXCEPTION WHEN others THEN
+  RETURN replace(SQLERRM, d, '<data>');
+END $$;
+SELECT pq_err(format('SELECT * FROM read_parquet_typed(%L) AS t(%s)', :'d' || f, c), :'d')
+FROM (VALUES ('/missing.parquet', 'id int'),
+             ('/nothing*.parquet', 'id int'),
+             ('/gen_testfiles.py', 'id int'),
+             ('/logical.parquet', 'nope int'),
+             ('/logical.parquet', 'u int'),
+             ('/mismatch', 'id int, x text')) v(f, c);
+                                 pq_err                                  
+-------------------------------------------------------------------------
+ could not open file "<data>/missing.parquet": No such file or directory
+ no Parquet files match "<data>/nothing*.parquet"
+ "<data>/gen_testfiles.py" is not a valid Parquet file
+ column "nope" does not exist in Parquet file "<data>/logical.parquet"
+ Parquet column "u" of type uuid cannot be read as integer
+ column "x" does not exist in Parquet file "<data>/mismatch/b.parquet"
+(6 rows)
+
+SELECT * FROM read_parquet_typed('/etc/passwd') AS t(id int);
+ERROR:  file path "/etc/passwd" is not in an allowed directory
+HINT:  Set pg_parquetio.allowed_paths to allow this directory.
+SELECT * FROM read_parquet_typed('relative.parquet') AS t(id int);
+ERROR:  Parquet file path "relative.parquet" must be absolute
+SELECT * FROM read_parquet_typed('/tmp/any.parquet');
+ERROR:  a column definition list is required for functions returning "record"
+LINE 1: SELECT * FROM read_parquet_typed('/tmp/any.parquet');
+                      ^
+SELECT * FROM read_parquet_typed(:'d' || '/logical.parquet', '{"bogus": 1}') AS t(id int);
+ERROR:  unknown option "bogus"
+HINT:  Valid options are hive_partitioning, server, credential, region, url_style and endpoint.
+SELECT * FROM read_parquet_typed(:'d' || '/hive', '{"hive_partitioning": "maybe"}') AS t(id int);
+ERROR:  hive_partitioning must be true, false or "auto"
+-- remote locations are off until allowed_urls lists them
+SELECT * FROM read_parquet_typed('https://example.com/x.parquet') AS t(id int);
+ERROR:  remote Parquet access is disabled
+HINT:  A superuser can list allowed URL prefixes in pg_parquetio.allowed_urls.
+SET pg_parquetio.allowed_urls = 'https://allowed.example/';
+SELECT * FROM read_parquet_typed('https://other.example/x.parquet') AS t(id int);
+ERROR:  URL "https://other.example/x.parquet" is not in pg_parquetio.allowed_urls
+RESET pg_parquetio.allowed_urls;
+DROP TABLE pq_src;
+DROP FUNCTION pq_err(text, text);

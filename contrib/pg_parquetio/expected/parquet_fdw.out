@@ -1,0 +1,578 @@
+-- pg_parquetio 1.4: the parquetio foreign data wrapper -- typed foreign
+-- tables, projection and condition pushdown (row group statistics, page
+-- indexes, hive partitions), EXPLAIN, estimates, parallel scans, ANALYZE,
+-- IMPORT FOREIGN SCHEMA, options and privileges.
+CREATE EXTENSION IF NOT EXISTS pg_parquetio;
+NOTICE:  extension "pg_parquetio" already exists, skipping
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set d :abs_srcdir '/data'
+\set f_enc :abs_srcdir '/data/encodings_zstd.parquet'
+\set f_unknown :abs_srcdir '/data/unknown_order.parquet'
+\set f_hive_glob :abs_srcdir '/data/hive/*/region=eu/*.parquet'
+\set f_mismatch :abs_srcdir '/data/mismatch'
+\set f_part :abs_srcdir '/data/hive/year=2023/region=eu/part-0.parquet'
+SELECT set_config('pg_parquetio.allowed_paths', :'d' || ', /tmp', false) IS NOT NULL AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SET timezone = 'UTC';
+SET extra_float_digits = 0;
+CREATE SERVER pq_srv FOREIGN DATA WRAPPER parquetio;
+-- EXPLAIN ANALYZE without the parts that vary between runs
+CREATE FUNCTION pq_explain(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$
+DECLARE l text;
+BEGIN
+  FOR l IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
+    IF l ~ 'Parquet Location' THEN CONTINUE; END IF;
+    RETURN NEXT regexp_replace(l, 'Memory Usage: \S+', 'Memory Usage: N');
+  END LOOP;
+END $$;
+-- the first estimated row count of a plan
+CREATE FUNCTION pq_rows(q text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE l text;
+BEGIN
+  FOR l IN EXECUTE 'EXPLAIN ' || q LOOP
+    RETURN substring(l from 'rows=(\d+)');
+  END LOOP;
+END $$;
+-- error messages with the test data directory shown as <data>
+CREATE FUNCTION pq_err(q text, d text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE q;
+  RETURN 'no error';
+EXCEPTION WHEN others THEN
+  RETURN replace(SQLERRM, d, '<data>');
+END $$;
+-- -----------------------------------------------------------------------
+-- IMPORT FOREIGN SCHEMA: one table per file / directory, or one named table
+-- -----------------------------------------------------------------------
+CREATE SCHEMA pqi;
+IMPORT FOREIGN SCHEMA ignored LIMIT TO (logical, nested_snappy, stats, hive)
+  FROM SERVER pq_srv INTO pqi OPTIONS (filename :'d');
+SELECT c.relname, replace(array_to_string(ft.ftoptions, ', '), :'d', '<data>') AS options,
+       string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' ORDER BY a.attnum) AS columns
+FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid
+JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0
+WHERE c.relnamespace = 'pqi'::regnamespace GROUP BY 1, 2 ORDER BY 1;
+    relname    |                options                |                                                                                                                                                                                                                                                                   columns                                                                                                                                                                                                                                                                    
+---------------+---------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ hive          | filename=<data>/hive                  | id integer, amount integer, item text, year bigint, region text
+ logical       | filename=<data>/logical.parquet       | id integer, dec9_2 numeric(9,2), dec18_4 numeric(18,4), dec38_10 numeric(38,10), dec25_5 numeric(25,5), d date, tm_ms time without time zone, tm_us time without time zone, tm_ns time without time zone, ts_ms_utc timestamp with time zone, ts_us_local timestamp without time zone, ts_ns_utc timestamp with time zone, ts_legacy timestamp with time zone, ts96 timestamp without time zone, u uuid, j jsonb, en text, h real, iv interval, u8 smallint, u16 integer, u32 bigint, u64 numeric(20,0), i8 smallint, raw bytea, fixed bytea
+ nested_snappy | filename=<data>/nested_snappy.parquet | id integer, ints integer[], legacy integer[], st jsonb, pts jsonb, m jsonb, mat jsonb, strs text[]
+ stats         | filename=<data>/stats.parquet         | id integer, dbl double precision, s text, legacy_s text, u bigint, n bigint, nostat bigint, dec numeric(9,2), flag boolean
+(4 rows)
+
+IMPORT FOREIGN SCHEMA ignored FROM SERVER pq_srv INTO public
+  OPTIONS (filename :'f_enc', table_name 'enc');
+SELECT count(*) FROM enc;
+ count 
+-------
+   300
+(1 row)
+
+IMPORT FOREIGN SCHEMA ignored FROM SERVER pq_srv INTO public OPTIONS (bad 'x');
+ERROR:  invalid option "bad"
+HINT:  Valid options are filename, table_name and hive_partitioning.
+-- -----------------------------------------------------------------------
+-- Statistics edge cases: results always equal those of a heap copy;
+-- skipping happens only when the statistics prove no row can match.
+--   dbl: NaN in row group 1 (not covered by min/max): > and >= never skip
+--   s: truncated min/max (bounds, not values); ranges need the C collation
+--   legacy_s: only deprecated min/max fields, in signed order: ignored
+--   u: unsigned 32-bit values above 2^31
+--   n: row group 3 is all NULL;  nostat: no statistics
+-- -----------------------------------------------------------------------
+CREATE TABLE stats_heap AS SELECT * FROM pqi.stats;
+CREATE FUNCTION chk(q text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE a bigint; b bigint; l text; rg text;
+BEGIN
+  EXECUTE 'SELECT count(*) FROM pqi.stats WHERE ' || q INTO a;
+  EXECUTE 'SELECT count(*) FROM stats_heap WHERE ' || q INTO b;
+  FOR l IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM pqi.stats WHERE ' || q LOOP
+    IF l ~ 'Row Groups' THEN rg := substring(l from 'Row Groups: (.*)'); END IF;
+  END LOOP;
+  RETURN format('%s: %s rows, %s | %s', q, a, CASE WHEN a = b THEN 'ok' ELSE 'WRONG (heap: ' || b || ')' END, rg);
+END $$;
+SELECT chk(q) FROM unnest(ARRAY[
+  'dbl > 15', 'dbl >= 15', 'dbl < 5', 'dbl = 15', 'dbl = ''NaN''', 'dbl IN (5, 33)',
+  's = ''banana3''', 's < ''apricot'' COLLATE "C"', 's BETWEEN ''apa'' AND ''apz'' COLLATE "C"',
+  's >= ''cherry9'' COLLATE "C"', 's > ''b'' COLLATE "C"',
+  'legacy_s = ''a3''', 'legacy_s = ''é13''', 'legacy_s < ''b'' COLLATE "C"',
+  'u > 3000000000', 'u = 4000000025', 'u < 5',
+  'n IS NULL', 'n IS NOT NULL', 'n = 35', 'n > 20', 'n IN (1, 2)',
+  'nostat = 10', 'dec = 2.5', 'dec > 40', 'flag', 'NOT flag',
+  'id = 5 AND dbl = 5', 'id = 5 OR id = 35', 'id < 0', 'id = NULL::int',
+  'id::bigint = 5', 'id + 0 = 5'
+]) q;
+                                                  chk                                                  
+-------------------------------------------------------------------------------------------------------
+ dbl > 15: 27 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+ dbl >= 15: 27 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+ dbl < 5: 5 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ dbl = 15: 0 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ dbl = 'NaN': 5 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+ dbl IN (5, 33): 2 rows, ok | 2 read, 2 skipped by statistics, 0 by page index
+ s = 'banana3': 1 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ s < 'apricot' COLLATE "C": 10 rows, ok | 2 read, 2 skipped by statistics, 0 by page index
+ s BETWEEN 'apa' AND 'apz' COLLATE "C": 20 rows, ok | 2 read, 2 skipped by statistics, 0 by page index
+ s >= 'cherry9' COLLATE "C": 1 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ s > 'b' COLLATE "C": 20 rows, ok | 2 read, 2 skipped by statistics, 0 by page index
+ legacy_s = 'a3': 1 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+ legacy_s = 'é13': 1 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+ legacy_s < 'b' COLLATE "C": 10 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+ u > 3000000000: 10 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ u = 4000000025: 1 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ u < 5: 5 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ n IS NULL: 10 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ n IS NOT NULL: 30 rows, ok | 3 read, 1 skipped by statistics, 0 by page index
+ n = 35: 0 rows, ok | 0 read, 4 skipped by statistics, 0 by page index
+ n > 20: 9 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ n IN (1, 2): 2 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ nostat = 10: 1 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+ dec = 2.5: 1 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ dec > 40: 7 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ flag: 20 rows, ok | 2 read, 2 skipped by statistics, 0 by page index
+ NOT flag: 20 rows, ok | 2 read, 2 skipped by statistics, 0 by page index
+ id = 5 AND dbl = 5: 1 rows, ok | 1 read, 3 skipped by statistics, 0 by page index
+ id = 5 OR id = 35: 2 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+ id < 0: 0 rows, ok | 0 read, 4 skipped by statistics, 0 by page index
+ id = NULL::int: 0 rows, ok | 
+ id::bigint = 5: 1 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+ id + 0 = 5: 1 rows, ok | 4 read, 0 skipped by statistics, 0 by page index
+(33 rows)
+
+-- unknown column order: statistics are not used
+CREATE FOREIGN TABLE unknown_order (id int) SERVER pq_srv
+  OPTIONS (filename :'f_unknown');
+SELECT * FROM unknown_order WHERE id = 3;
+ id 
+----
+  3
+(1 row)
+
+-- parameters are evaluated at execution
+PREPARE p(int) AS SELECT count(*) FROM pqi.stats WHERE id > $1;
+SELECT pq_explain('EXECUTE p(35)');
+                                  pq_explain                                  
+------------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Foreign Scan on stats (actual rows=4.00 loops=1)
+         Filter: (id > 35)
+         Rows Removed by Filter: 6
+         Parquet Columns: id
+         Parquet Filter: (id > 35)
+         Parquet Files: 1 read, 0 pruned
+         Parquet Row Groups: 1 read, 3 skipped by statistics, 0 by page index
+(8 rows)
+
+EXECUTE p(35);
+ count 
+-------
+     4
+(1 row)
+
+EXECUTE p(-1);
+ count 
+-------
+    40
+(1 row)
+
+DEALLOCATE p;
+-- joins: runtime parameters from the outer side
+SELECT s.id, s.u FROM (VALUES (2), (25)) v(x)
+  JOIN LATERAL (SELECT * FROM pqi.stats WHERE id = v.x) s ON true ORDER BY 1;
+ id |     u      
+----+------------
+  2 |          2
+ 25 | 4000000025
+(2 rows)
+
+-- -----------------------------------------------------------------------
+-- Page index (written by write_parquet): pages are skipped inside row groups
+-- -----------------------------------------------------------------------
+SELECT write_parquet('SELECT g AS id, g % 7 AS k, ''r'' || g AS s FROM generate_series(1, 6000) g',
+                     '/tmp/pg_parquetio_fdw_pages.parquet', 'snappy', 2000, 250);
+ write_parquet 
+---------------
+          6000
+(1 row)
+
+CREATE FOREIGN TABLE pages (id int, k int, s text) SERVER pq_srv
+  OPTIONS (filename '/tmp/pg_parquetio_fdw_pages.parquet');
+SELECT pq_explain('SELECT * FROM pages WHERE id BETWEEN 2100 AND 2200');
+                               pq_explain                               
+------------------------------------------------------------------------
+ Foreign Scan on pages (actual rows=101.00 loops=1)
+   Filter: ((id >= 2100) AND (id <= 2200))
+   Rows Removed by Filter: 149
+   Parquet Columns: id, k, s
+   Parquet Filter: (id >= 2100), (id <= 2200)
+   Parquet Files: 1 read, 0 pruned
+   Parquet Row Groups: 1 read, 2 skipped by statistics, 0 by page index
+   Parquet Pages Skipped: 21
+(8 rows)
+
+SELECT count(*), min(id), max(id) FROM pages WHERE id BETWEEN 2100 AND 2200;
+ count | min  | max  
+-------+------+------
+   101 | 2100 | 2200
+(1 row)
+
+SELECT pq_explain('SELECT s FROM pages WHERE id IN (10, 4999)');
+                               pq_explain                               
+------------------------------------------------------------------------
+ Foreign Scan on pages (actual rows=2.00 loops=1)
+   Filter: (id = ANY ('{10,4999}'::integer[]))
+   Rows Removed by Filter: 498
+   Parquet Columns: id, s
+   Parquet Filter: (id = ANY ('{10,4999}'::integer[]))
+   Parquet Files: 1 read, 0 pruned
+   Parquet Row Groups: 2 read, 1 skipped by statistics, 0 by page index
+   Parquet Pages Skipped: 28
+(8 rows)
+
+SELECT s FROM pages WHERE id IN (10, 4999) ORDER BY 1;
+   s   
+-------
+ r10
+ r4999
+(2 rows)
+
+SET pg_parquetio.enable_page_index = off;
+SELECT pq_explain('SELECT s FROM pages WHERE id IN (10, 4999)');
+                               pq_explain                               
+------------------------------------------------------------------------
+ Foreign Scan on pages (actual rows=2.00 loops=1)
+   Filter: (id = ANY ('{10,4999}'::integer[]))
+   Rows Removed by Filter: 3998
+   Parquet Columns: id, s
+   Parquet Filter: (id = ANY ('{10,4999}'::integer[]))
+   Parquet Files: 1 read, 0 pruned
+   Parquet Row Groups: 2 read, 1 skipped by statistics, 0 by page index
+(7 rows)
+
+RESET pg_parquetio.enable_page_index;
+SET pg_parquetio.enable_pushdown = off;
+SELECT pq_explain('SELECT s FROM pages WHERE id IN (10, 4999)');
+                               pq_explain                               
+------------------------------------------------------------------------
+ Foreign Scan on pages (actual rows=2.00 loops=1)
+   Filter: (id = ANY ('{10,4999}'::integer[]))
+   Rows Removed by Filter: 5998
+   Parquet Columns: id, s
+   Parquet Files: 1 read, 0 pruned
+   Parquet Row Groups: 3 read, 0 skipped by statistics, 0 by page index
+(6 rows)
+
+RESET pg_parquetio.enable_pushdown;
+-- row counts come from the metadata alone; LIMIT stops reading early
+SELECT pq_explain('SELECT count(*) FROM pages');
+                                  pq_explain                                  
+------------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Foreign Scan on pages (actual rows=6000.00 loops=1)
+         Parquet Columns: (none, row count only)
+         Parquet Files: 1 read, 0 pruned
+         Parquet Row Groups: 3 read, 0 skipped by statistics, 0 by page index
+(5 rows)
+
+SELECT pq_explain('SELECT * FROM pages LIMIT 3');
+                                  pq_explain                                  
+------------------------------------------------------------------------------
+ Limit (actual rows=3.00 loops=1)
+   ->  Foreign Scan on pages (actual rows=3.00 loops=1)
+         Parquet Columns: id, k, s
+         Parquet Files: 1 read, 0 pruned
+         Parquet Row Groups: 1 read, 0 skipped by statistics, 0 by page index
+(5 rows)
+
+-- -----------------------------------------------------------------------
+-- Hive partitions: pruning by partition values (NULL for the default
+-- partition), partition columns typed by IMPORT
+-- -----------------------------------------------------------------------
+SELECT year, region, count(*), sum(amount) FROM pqi.hive GROUP BY 1, 2 ORDER BY 1, 2;
+ year | region | count |  sum  
+------+--------+-------+-------
+ 2023 | eu     |    30 |  4650
+ 2023 | us     |    40 | 20200
+ 2024 | eu     |    30 | 25650
+ 2024 |        |     5 |  5150
+(4 rows)
+
+SELECT pq_explain('SELECT sum(amount) FROM pqi.hive WHERE year = 2024');
+                                  pq_explain                                  
+------------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Foreign Scan on hive (actual rows=35.00 loops=1)
+         Filter: (year = 2024)
+         Parquet Columns: amount, year
+         Parquet Filter: (year = 2024)
+         Parquet Files: 2 read, 3 pruned
+         Parquet Row Groups: 2 read, 0 skipped by statistics, 0 by page index
+(7 rows)
+
+SELECT pq_explain('SELECT count(*) FROM pqi.hive WHERE region IS NULL');
+                                  pq_explain                                  
+------------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Foreign Scan on hive (actual rows=5.00 loops=1)
+         Filter: (region IS NULL)
+         Parquet Columns: region
+         Parquet Filter: (region IS NULL)
+         Parquet Files: 1 read, 4 pruned
+         Parquet Row Groups: 1 read, 0 skipped by statistics, 0 by page index
+(7 rows)
+
+SELECT pq_explain('SELECT id FROM pqi.hive WHERE region = ''us'' AND id > 60');
+                               pq_explain                               
+------------------------------------------------------------------------
+ Foreign Scan on hive (actual rows=10.00 loops=1)
+   Filter: ((id > 60) AND (region = 'us'::text))
+   Rows Removed by Filter: 10
+   Parquet Columns: id, region
+   Parquet Filter: (id > 60), (region = 'us'::text)
+   Parquet Files: 2 read, 3 pruned
+   Parquet Row Groups: 1 read, 1 skipped by statistics, 0 by page index
+(7 rows)
+
+SELECT sum(id) FROM pqi.hive WHERE region = 'us' AND id > 60;
+ sum 
+-----
+ 655
+(1 row)
+
+CREATE FOREIGN TABLE hive_glob (id int, item text) SERVER pq_srv
+  OPTIONS (filename :'f_hive_glob', hive_partitioning 'false');
+SELECT count(*), min(item), max(item) FROM hive_glob;
+ count |  min  |  max   
+-------+-------+--------
+    60 | item1 | item99
+(1 row)
+
+CREATE FOREIGN TABLE mism (id int, x text) SERVER pq_srv OPTIONS (filename :'f_mismatch');
+SELECT pq_err('SELECT * FROM mism', :'d');
+                                pq_err                                 
+-----------------------------------------------------------------------
+ column "x" does not exist in Parquet file "<data>/mismatch/b.parquet"
+(1 row)
+
+CREATE FOREIGN TABLE mism_id (id int) SERVER pq_srv OPTIONS (filename :'f_mismatch');
+SELECT * FROM mism_id ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+-- -----------------------------------------------------------------------
+-- Columns: renamed with column_name, declared with other types, nested
+-- -----------------------------------------------------------------------
+CREATE FOREIGN TABLE renamed (key int OPTIONS (column_name 'id'), amount numeric,
+                              label varchar(5) OPTIONS (column_name 'item'))
+  SERVER pq_srv OPTIONS (filename :'f_part');
+SELECT * FROM renamed WHERE key < 3 ORDER BY key;
+ key | amount | label 
+-----+--------+-------
+   1 |     10 | item1
+   2 |     20 | item2
+(2 rows)
+
+SELECT pq_explain('SELECT key FROM renamed WHERE amount = 20');
+                               pq_explain                               
+------------------------------------------------------------------------
+ Foreign Scan on renamed (actual rows=1.00 loops=1)
+   Filter: (amount = '20'::numeric)
+   Rows Removed by Filter: 29
+   Parquet Columns: id, amount
+   Parquet Filter: (amount = '20'::numeric)
+   Parquet Files: 1 read, 0 pruned
+   Parquet Row Groups: 1 read, 0 skipped by statistics, 0 by page index
+(7 rows)
+
+SELECT id, ints, pts -> 0 -> 'tags' AS tags, m ->> 'k1' AS k1
+FROM pqi.nested_snappy WHERE id IN (1, 4) ORDER BY id;
+ id |   ints   |    tags    | k1 
+----+----------+------------+----
+  1 | {1,2,3}  | ["p", "q"] | 1
+  4 | {NULL,5} | null       | 
+(2 rows)
+
+SELECT id, st FROM pqi.nested_snappy WHERE st IS NULL OR id = 4 ORDER BY id;
+ id |         st         
+----+--------------------
+  2 | 
+  4 | {"a": 4, "b": "y"}
+(2 rows)
+
+SELECT id, d, ts_ns_utc, u64 FROM pqi.logical WHERE u64 > 10 ORDER BY id;
+ id |     d      |              ts_ns_utc              |         u64          
+----+------------+-------------------------------------+----------------------
+  1 | 01-01-1970 | Thu Jan 01 00:00:00.000001 1970 UTC | 18446744073709551615
+  2 | 12-31-1969 | Wed Dec 31 23:59:59.999998 1969 UTC |  9223372036854775808
+(2 rows)
+
+-- -----------------------------------------------------------------------
+-- Estimates from metadata, ANALYZE, parallel scans
+-- -----------------------------------------------------------------------
+SELECT write_parquet('SELECT g AS id, g % 100 AS k, md5(g::text) AS h FROM generate_series(1, 200000) g',
+                     '/tmp/pg_parquetio_fdw_big.parquet', 'zstd', 20000);
+ write_parquet 
+---------------
+        200000
+(1 row)
+
+CREATE FOREIGN TABLE big (id int, k int, h text) SERVER pq_srv
+  OPTIONS (filename '/tmp/pg_parquetio_fdw_big.parquet');
+EXPLAIN (COSTS OFF) SELECT * FROM big;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Foreign Scan on big
+   Parquet Location: /tmp/pg_parquetio_fdw_big.parquet
+   Parquet Columns: id, k, h
+   Parquet Files: 1 (0 pruned at planning)
+   Parquet Row Groups: 10 (0 skippable by statistics at planning)
+(5 rows)
+
+-- estimates: rows from the metadata, narrowed by skippable row groups
+SELECT pq_rows('SELECT * FROM big') AS all_rows,
+       pq_rows('SELECT * FROM big WHERE id > 190000') AS last_row_group,
+       pq_rows('SELECT * FROM big WHERE id < 0') AS none;
+ all_rows | last_row_group | none 
+----------+----------------+------
+ 200000   | 20000          | 1
+(1 row)
+
+ANALYZE big;
+SELECT reltuples FROM pg_class WHERE relname = 'big';
+ reltuples 
+-----------
+    200000
+(1 row)
+
+SELECT attname, n_distinct FROM pg_stats WHERE tablename = 'big' AND attname = 'k';
+ attname | n_distinct 
+---------+------------
+ k       |        100
+(1 row)
+
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 2;
+EXPLAIN (COSTS OFF) SELECT k, count(*) FROM big WHERE h > 'f' GROUP BY k;
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Finalize GroupAggregate
+   Group Key: k
+   ->  Gather Merge
+         Workers Planned: 2
+         ->  Sort
+               Sort Key: k
+               ->  Partial HashAggregate
+                     Group Key: k
+                     ->  Parallel Foreign Scan on big
+                           Filter: (h > 'f'::text)
+                           Parquet Location: /tmp/pg_parquetio_fdw_big.parquet
+                           Parquet Columns: k, h
+                           Parquet Files: 1 (0 pruned at planning)
+                           Parquet Row Groups: 10 (0 skippable by statistics at planning)
+(14 rows)
+
+SELECT count(*), sum(id), count(DISTINCT k) FROM big WHERE h > 'f';
+ count |    sum     | count 
+-------+------------+-------
+ 12555 | 1248161853 |   100
+(1 row)
+
+RESET max_parallel_workers_per_gather;
+SELECT count(*), sum(id), count(DISTINCT k) FROM big WHERE h > 'f';
+ count |    sum     | count 
+-------+------------+-------
+ 12555 | 1248161853 |   100
+(1 row)
+
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+RESET min_parallel_table_scan_size;
+-- -----------------------------------------------------------------------
+-- Options and privileges
+-- -----------------------------------------------------------------------
+CREATE FOREIGN TABLE nofile (id int) SERVER pq_srv;
+ERROR:  filename is required for parquetio foreign tables
+CREATE FOREIGN TABLE badopt (id int) SERVER pq_srv OPTIONS (filename '/tmp/x', bogus 'y');
+ERROR:  invalid option "bogus"
+HINT:  Valid options in this context are: filename, hive_partitioning, region, url_style
+CREATE FOREIGN TABLE badhive (id int) SERVER pq_srv OPTIONS (filename '/tmp/x', hive_partitioning 'perhaps');
+ERROR:  hive_partitioning must be true, false or auto
+CREATE SERVER pq_bad FOREIGN DATA WRAPPER parquetio OPTIONS (filename '/tmp/x');
+ERROR:  invalid option "filename"
+HINT:  Valid options in this context are: region, endpoint, url_style, credential
+CREATE SERVER pq_s3 FOREIGN DATA WRAPPER parquetio
+  OPTIONS (region 'eu-west-1', endpoint 'http://127.0.0.1:9', url_style 'path');
+CREATE USER MAPPING FOR CURRENT_USER SERVER pq_s3
+  OPTIONS (access_key_id 'AKIDEXAMPLE', secret_access_key 'secret');
+CREATE FOREIGN TABLE remote_t (id int) SERVER pq_s3 OPTIONS (filename 's3://bucket/t.parquet');
+SELECT * FROM remote_t;
+ERROR:  remote Parquet access is disabled
+HINT:  A superuser can list allowed URL prefixes in pg_parquetio.allowed_urls.
+CREATE ROLE regress_pq_reader;
+GRANT USAGE ON FOREIGN SERVER pq_srv TO regress_pq_reader;
+GRANT SELECT ON pqi.hive TO regress_pq_reader;
+GRANT USAGE, CREATE ON SCHEMA pqi TO regress_pq_reader;
+GRANT USAGE ON FOREIGN DATA WRAPPER parquetio TO regress_pq_reader;
+SET ROLE regress_pq_reader;
+SELECT count(*) FROM pqi.hive;
+ count 
+-------
+   105
+(1 row)
+
+-- naming files needs pg_read_server_files (as with file_fdw)
+CREATE FOREIGN TABLE pqi.mine (id int) SERVER pq_srv OPTIONS (filename '/tmp/x.parquet');
+ERROR:  only superuser or a role with privileges of the pg_read_server_files role may specify the filename option of a parquetio foreign table
+-- endpoints are for superusers (no requests to arbitrary hosts)
+CREATE SERVER pq_mine FOREIGN DATA WRAPPER parquetio OPTIONS (endpoint 'http://evil');
+ERROR:  only superuser may set the endpoint option
+ALTER SERVER pq_s3 OPTIONS (SET endpoint 'http://evil');
+ERROR:  must be owner of foreign server pq_s3
+SELECT * FROM read_parquet_typed('s3://bucket/t.parquet') AS t(id int);
+ERROR:  permission denied to read remote Parquet files
+DETAIL:  Only roles with privileges of the "pg_read_server_files" role may read remote files with this function.
+HINT:  Grant SELECT on a parquetio foreign table instead.
+RESET ROLE;
+-- -----------------------------------------------------------------------
+-- Cleanup
+-- -----------------------------------------------------------------------
+REVOKE ALL ON pqi.hive FROM regress_pq_reader;
+REVOKE ALL ON SCHEMA pqi FROM regress_pq_reader;
+REVOKE ALL ON FOREIGN DATA WRAPPER parquetio FROM regress_pq_reader;
+REVOKE ALL ON FOREIGN SERVER pq_srv FROM regress_pq_reader;
+DROP ROLE regress_pq_reader;
+DROP TABLE stats_heap;
+DROP SCHEMA pqi CASCADE;
+NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to foreign table pqi.hive
+drop cascades to foreign table pqi.logical
+drop cascades to foreign table pqi.nested_snappy
+drop cascades to foreign table pqi.stats
+DROP SERVER pq_srv CASCADE;
+NOTICE:  drop cascades to 8 other objects
+DETAIL:  drop cascades to foreign table enc
+drop cascades to foreign table unknown_order
+drop cascades to foreign table pages
+drop cascades to foreign table hive_glob
+drop cascades to foreign table mism
+drop cascades to foreign table mism_id
+drop cascades to foreign table renamed
+drop cascades to foreign table big
+DROP SERVER pq_s3 CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to user mapping for postgres on server pq_s3
+drop cascades to foreign table remote_t
+DROP FUNCTION chk(text);
+DROP FUNCTION pq_explain(text);
+DROP FUNCTION pq_rows(text);
+DROP FUNCTION pq_err(text, text);
+DROP EXTENSION pg_parquetio;

@@ -143,7 +143,7 @@ ORDER BY ord;
 -- -----------------------------------------------------------------------
 -- Errors
 -- -----------------------------------------------------------------------
-SELECT write_parquet('SELECT 1', :'f_fail', 'zstd');
+SELECT write_parquet('SELECT 1', :'f_fail', 'brotli');
 SELECT write_parquet('SELECT 1', :'f_fail', 'snappy', 0);
 SELECT write_arrow('SELECT 1', :'f_fail', 0);
 SELECT arrow_ipc_stream('SELECT 1', -1);
