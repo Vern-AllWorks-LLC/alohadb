@@ -257,7 +257,7 @@ function isHex(c) {
 	return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66);
 }
 
-function pctDecode(s) { return native.utf8Decode(pctDecodeBytes(s), false, true); }
+function pctDecode(s) { return s.indexOf('%') < 0 ? s : native.utf8Decode(pctDecodeBytes(s), false, true); }
 
 /* application/x-www-form-urlencoded byte serializer */
 function formEncode(s) {
@@ -378,7 +378,25 @@ const userinfoKeep = (c) => pathKeep(c) && !(c === 0x2f || c === 0x3a || c === 0
 											 (c >= 0x5b && c <= 0x5e) || c === 0x7c);
 const opaqueKeep = (c) => !C0(c);
 
-function enc(s, keep) { return pctEncodeBytes(native.utf8Encode(s), keep); }
+/* per encode set: a table of the ASCII bytes kept as they are */
+const keepTables = new Map();
+
+function enc(s, keep) {
+	let t = keepTables.get(keep);
+	if (t === undefined) {
+		t = new Uint8Array(128);
+		for (let c = 0; c < 128; c++)
+			t[c] = keep(c) ? 1 : 0;
+		keepTables.set(keep, t);
+	}
+	/* fast path: nothing to escape */
+	for (let i = 0; i < s.length; i++) {
+		const c = s.charCodeAt(i);
+		if (c >= 0x80 || t[c] === 0)
+			return pctEncodeBytes(native.utf8Encode(s), (b) => b < 0x80 && t[b] === 1);
+	}
+	return s;
+}
 
 function parseHost(input, special) {
 	if (input.startsWith('[')) {
@@ -1328,10 +1346,8 @@ return {
 	runTimers,
 	clearTimers() { timers.clear(); },
 	makeRequest(j) {
-		let url = j.url;
-		if (typeof url !== 'string' || !URL.canParse(url))
-			url = 'http://localhost' + (j.path || '/') + (j.rawQuery ? '?' + j.rawQuery :
-				(j.query && typeof j.query === 'object' && Object.keys(j.query).length ? '?' + new URLSearchParams(j.query) : ''));
+		const fallback = () => 'http://localhost' + (j.path || '/') + (j.rawQuery ? '?' + j.rawQuery :
+			(j.query && typeof j.query === 'object' && Object.keys(j.query).length ? '?' + new URLSearchParams(j.query) : ''));
 		const method = j.method || 'GET';
 		const headers = new Headers();
 		if (j.headers && typeof j.headers === 'object')
@@ -1347,7 +1363,10 @@ return {
 			else if (j.body !== null && j.body !== undefined)
 				body = JSON.stringify(j.body);
 		}
-		return new Request(url, { method, headers, body });
+		const init = { method, headers, body };
+		if (typeof j.url === 'string')
+			try { return new Request(j.url, init); } catch (e) { /* not a URL: rebuild it */ }
+		return new Request(fallback(), init);
 	},
 	makeContext(j) {
 		const pending = waitList;
@@ -1365,7 +1384,8 @@ return {
 			throw new TypeError('the function returned Response.error()');
 		if (st.used)
 			throw new TypeError('the returned Response body has already been used');
-		return { status: st.status, statusText: st.statusText, headers: [...st.headers], body: st.bytes };
+		return { status: st.status, statusText: st.statusText,
+				 headers: st.headers[kState].list.map(([k, v]) => [k, v]), body: st.bytes };
 	},
 	/* a Response as {status, headers, body} for SQL callers */
 	responseEnvelope(p, parseJson) {

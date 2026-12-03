@@ -548,6 +548,54 @@ drop_entry(PgJsEntry *e)
 	free_entry(e);
 }
 
+/* the prelude compiled once per backend (engine bytecode, our own source) */
+static uint8_t *prelude_bytecode = NULL;
+static size_t prelude_bytecode_len = 0;
+
+/* evaluate the prelude script in e, returning its function */
+static JSValue
+load_prelude(PgJsEntry *e)
+{
+	JSContext  *ctx = e->ctx;
+	JSValue		fn;
+	JSValue		r;
+
+	if (prelude_bytecode == NULL)
+	{
+		size_t		len;
+		uint8_t    *buf;
+
+		fn = js_eval(e, pgjs_prelude_src, strlen(pgjs_prelude_src), "<pg_js prelude>",
+					 JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+		if (JS_IsException(fn))
+			report_exception(e);
+		buf = JS_WriteObject(ctx, &len, fn, JS_WRITE_OBJ_BYTECODE);
+		if (buf)
+		{
+			uint8_t    *copy = MemoryContextAlloc(TopMemoryContext, len);
+
+			memcpy(copy, buf, len);
+			js_free(ctx, buf);
+			prelude_bytecode = copy;
+			prelude_bytecode_len = len;
+		}
+		else
+			JS_FreeValue(ctx, JS_GetException(ctx));
+	}
+	else
+	{
+		fn = JS_ReadObject(ctx, prelude_bytecode, prelude_bytecode_len, JS_READ_OBJ_BYTECODE);
+		if (JS_IsException(fn))
+			report_exception(e);
+	}
+	engine_frames++;
+	r = JS_EvalFunction(ctx, fn);
+	engine_frames--;
+	if (JS_IsException(r))
+		report_exception(e);
+	return r;
+}
+
 /* a runtime and context with the web APIs installed */
 static void
 init_runtime(PgJsEntry *e)
@@ -566,9 +614,7 @@ init_runtime(PgJsEntry *e)
 	e->func = JS_UNDEFINED;
 	e->this_val = JS_UNDEFINED;
 
-	prelude = js_eval(e, pgjs_prelude_src, strlen(pgjs_prelude_src), "<pg_js prelude>", JS_EVAL_TYPE_GLOBAL);
-	if (JS_IsException(prelude))
-		report_exception(e);
+	prelude = load_prelude(e);
 	native = JS_NewObject(e->ctx);
 	pgjs_add_native(e->ctx, native);
 	e->internals = js_call(e, prelude, JS_UNDEFINED, 1, (JSValueConst *) &native);
