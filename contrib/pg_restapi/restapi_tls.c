@@ -78,6 +78,7 @@ bool		restapi_ssl = false;
 static char *restapi_ssl_cert_file = NULL;
 static char *restapi_ssl_key_file = NULL;
 static char *restapi_ssl_ciphers = NULL;
+static char *restapi_ssl_groups = NULL;
 static int	restapi_ssl_min_protocol_version = PG_TLS1_2_VERSION;
 static int	restapi_ssl_handshake_timeout = 10;	/* seconds */
 
@@ -146,6 +147,14 @@ restapi_tls_define_gucs(void)
 							   "TLS 1.3 cipher suites are OpenSSL's defaults.",
 							   &restapi_ssl_ciphers,
 							   "HIGH:!aNULL",
+							   PGC_SIGHUP,
+							   GUC_SUPERUSER_ONLY,
+							   NULL, NULL, NULL);
+	DefineCustomStringVariable("pg_restapi.ssl_groups",
+							   "Key exchange groups of the pg_restapi HTTPS server (OpenSSL syntax, colon-separated).",
+							   "The default puts hybrid post-quantum key exchange (X25519 with ML-KEM-768) first; with an OpenSSL older than 3.5 it falls back to X25519:prime256v1. Empty uses OpenSSL's defaults.",
+							   &restapi_ssl_groups,
+							   SSL_GROUPS_DEFAULT,
 							   PGC_SIGHUP,
 							   GUC_SUPERUSER_ONLY,
 							   NULL, NULL, NULL);
@@ -354,6 +363,25 @@ tls_build_ctx(int elevel)
 				 errmsg("pg_restapi: could not set pg_restapi.ssl_ciphers \"%s\": %s",
 						restapi_ssl_ciphers, tls_errmsg(ERR_get_error()))));
 		goto fail;
+	}
+	if (restapi_ssl_groups && restapi_ssl_groups[0])
+	{
+		bool		ok = SSL_CTX_set1_groups_list(ctx, restapi_ssl_groups) == 1;
+
+		/* the hybrid group of the default needs OpenSSL 3.5 */
+		if (!ok && strcmp(restapi_ssl_groups, SSL_GROUPS_DEFAULT) == 0)
+		{
+			ERR_clear_error();
+			ok = SSL_CTX_set1_groups_list(ctx, SSL_GROUPS_CLASSIC) == 1;
+		}
+		if (!ok)
+		{
+			ereport(elevel,
+					(errcode(ERRCODE_CONFIG_FILE_ERROR),
+					 errmsg("pg_restapi: could not set pg_restapi.ssl_groups \"%s\": %s",
+							restapi_ssl_groups, tls_errmsg(ERR_get_error()))));
+			goto fail;
+		}
 	}
 	SSL_CTX_set_alpn_select_cb(ctx, tls_alpn_cb, NULL);
 	ERR_clear_error();

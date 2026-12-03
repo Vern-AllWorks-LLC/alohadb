@@ -113,6 +113,15 @@ extern PGDLLIMPORT char *ssl_dh_params_file;
 extern PGDLLIMPORT char *SSLCipherSuites;
 extern PGDLLIMPORT char *SSLCipherList;
 extern PGDLLIMPORT char *SSLECDHCurve;
+
+/*
+ * Default ssl_groups: hybrid post-quantum key exchange (X25519 combined with
+ * ML-KEM-768) first, then the classical groups.  With an OpenSSL that does
+ * not know the hybrid group (before 3.5), the default falls back to
+ * SSL_GROUPS_CLASSIC.
+ */
+#define SSL_GROUPS_DEFAULT "X25519MLKEM768:X25519:prime256v1"
+#define SSL_GROUPS_CLASSIC "X25519:prime256v1"
 extern PGDLLIMPORT bool SSLPreferServerCiphers;
 #ifdef USE_SSL
 extern PGDLLIMPORT bool ssl_loaded_verify_locations;

@@ -145,9 +145,9 @@ pg_vault_store(PG_FUNCTION_ARGS)
 
 	ret = SPI_execute_with_args(
 		"INSERT INTO pg_vault_secrets (key, value, description, created_at, updated_at) "
-		"VALUES ($1, pgp_sym_encrypt($2, $3), $4, now(), now()) "
+		"VALUES ($1, pgp_sym_encrypt($2, $3, 'cipher-algo=aes256'), $4, now(), now()) "
 		"ON CONFLICT (key) DO UPDATE SET "
-		"  value = pgp_sym_encrypt($2, $3), "
+		"  value = pgp_sym_encrypt($2, $3, 'cipher-algo=aes256'), "
 		"  description = COALESCE($4, pg_vault_secrets.description), "
 		"  updated_at = now()",
 		4, argtypes, values, nulls, false, 0);
@@ -361,7 +361,7 @@ pg_vault_rotate_key(PG_FUNCTION_ARGS)
 
 	ret = SPI_execute_with_args(
 		"UPDATE pg_vault_secrets "
-		"SET value = pgp_sym_encrypt(pgp_sym_decrypt(value, $1), $2), "
+		"SET value = pgp_sym_encrypt(pgp_sym_decrypt(value, $1), $2, 'cipher-algo=aes256'), "
 		"    updated_at = now()",
 		2, argtypes, values, NULL, false, 0);
 

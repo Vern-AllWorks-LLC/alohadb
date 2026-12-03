@@ -1549,7 +1549,12 @@ include_dir 'conf.d'
         list.  It does not need to match the key type used by the server
         certificate.  This parameter can only be set in the
         <filename>postgresql.conf</filename> file or on the server command line.
-        The default is <literal>X25519:prime256v1</literal>.
+        The default is <literal>X25519MLKEM768:X25519:prime256v1</literal>:
+        hybrid post-quantum key exchange (X25519 combined with ML-KEM-768),
+        used with clients whose <productname>OpenSSL</productname> offers it
+        (3.5 and later), then the classical groups.  With an
+        <productname>OpenSSL</productname> older than 3.5 the default becomes
+        <literal>X25519:prime256v1</literal>.
        </para>
 
        <para>
