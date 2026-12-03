@@ -65,7 +65,7 @@ tests += {
       'parquet_v11',
       'parquet_write',
       'parquet_typed',
-      'parquet_fdw',
+      'parquetio_fdw',
     ],
   },
 }

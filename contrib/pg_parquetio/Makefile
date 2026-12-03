@@ -29,7 +29,7 @@ DATA = pg_parquetio--1.0.sql \
 	pg_parquetio--1.3--1.4.sql
 PGFILEDESC = "pg_parquetio - Parquet, CSV, and JSON reader; Parquet and Arrow writer"
 
-REGRESS = parquet_v11 parquet_write parquet_typed parquet_fdw
+REGRESS = parquet_v11 parquet_write parquet_typed parquetio_fdw
 
 # remote reads need libcurl
 ifeq ($(with_libcurl),yes)
