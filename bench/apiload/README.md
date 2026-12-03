@@ -1,7 +1,7 @@
 # API load: the `pg_restapi` HTTP server
 
-An HTTP load test of the REST/RPC/auth server that `pg_restapi` runs as a
-background worker, with a small closed-loop load generator written with
+An HTTP load test of the REST/RPC/auth server that `pg_restapi` runs in
+background workers (`pg_restapi.workers`), with a small closed-loop load generator written with
 Python's `asyncio` and no third-party packages ([`loadgen.py`](loadgen.py)).
 
 ## Method
@@ -56,14 +56,43 @@ export BENCH_BIN=/path/to/alohadb/bin BENCH_DATA=/scratch/api BENCH_PORT=55962
 
 Arguments after `--` go to `loadgen.py` (`--scenarios`, `--concurrency`,
 `--signin-concurrency` (default 1,4,16), `--duration`, `--warmup`,
-`--settle`, `--keepalive both|on|off`).
+`--settle`, `--keepalive both|on|off`). To compare worker counts, add
+`pg_restapi.workers = N` to the cluster's `postgresql.conf` (restart), run
+once per setting with different `--out` directories and put the runs side
+by side with `compare.py "1 worker=a/apiload.json" "2 workers=b/apiload.json"`.
+[`mpload.py`](mpload.py) is a multi-process client for the `rest_read`
+request, to cross-check results that the single-process load generator
+may limit (`mpload.py --port P --apikey <anon key>`).
 Results: `results/apiload.json` (every point) and `results/summary.md`
 ([`summarize.py`](summarize.py)). The load generator and the server share
 the machine unless you run `loadgen.py` elsewhere (`--url`, and drop
 `--server-pid`): on a small machine the Python client's own CPU use caps
 the measured throughput, which the `client CPU` column shows.
 
-## Results of the included run
+## Several workers (after 21.8)
+
+`pg_restapi.workers` runs several HTTP worker processes (see the main
+README). [`results/workers.md`](results/workers.md) compares one and two
+workers on the same 2 vCPU machine (two alternating runs each, quiet
+machine). Mean of the two runs, req/s:
+
+| Scenario | keep-alive on, c = 16: 1 → 2 workers | keep-alive off, c = 16: 1 → 2 workers |
+|---|---:|---:|
+| `rest_read` | 3,151 → 4,549 (1.44x) | 2,925 → 2,592 (0.89x) |
+| `rest_write` | 1,264 → 1,977 (1.56x) | 1,247 → 1,425 (1.14x) |
+| `rpc` | 1,194 → 1,828 (1.53x) | 1,094 → 1,419 (1.30x) |
+| `rest_rpc` | 3,227 → 4,354 (1.35x) | 2,956 → 2,561 (0.87x) |
+| `auth_signin` | 16 → 30 (1.89x) | 16 → 30 (1.88x) |
+
+Sign-ins now use both CPUs; with keep-alive, reads and writes gain
+1.2–1.7x from 4 connections on. At one connection nothing changes. Small
+reads without keep-alive measured 0.74–0.98x with `loadgen.py` (and 0.97x
+at 4, 1.10–1.20x from 16 connections with the multi-process `mpload.py`):
+see `results/workers.md` for why, and for the cause of the sign-in
+"collapse" reported below (a WAL group-commit stall, now fixed, and CPU
+starvation on the shared machine).
+
+## Results of the included run (21.7)
 
 Scale: default scenarios and levels, 4 s per point, 20 users, `items` with
 100,000 rows; client and server on the project's shared 2 vCPU / 7.5 GiB
@@ -86,8 +115,8 @@ Peak throughput and latency per scenario (best concurrency level):
 
 Observations:
 
-- **One worker serves everything.** `pg_restapi` handles all HTTP requests in
-  a single background worker, so requests are processed one at a time:
+- **One worker serves everything** (21.7; see *Several workers* above).
+  `pg_restapi` handled all HTTP requests in a single background worker, so requests are processed one at a time:
   server CPU stayed below one core, throughput flattens from about 4–16
   concurrent connections on, and beyond that latency grows linearly with
   concurrency (p50 ≈ concurrency / throughput, e.g. 30–140 ms at 64
@@ -100,6 +129,9 @@ Observations:
   with p50 2.5 s while the server used only 0.3 cores (reproduced three
   times; with keep-alive the same load runs at 13 req/s, CPU-bound). Worth a
   look at how the worker accepts new connections while a slow request runs.
+  (Investigated after 21.8: not reproducible on a quiet machine; a WAL
+  group-commit stall, since fixed, and CPU starvation; see
+  `results/workers.md`.)
 - **Keep-alive** results were mixed: with it, `rest_list`, `rest_write` and
   `rpc` ran 1.6–5x faster at one connection, while `rest_read` was equal and
   `rest_rpc` faster without it. Over loopback without TLS a TCP handshake costs
@@ -111,8 +143,9 @@ Observations:
   = on`) top out around 400–500 req/s on this disk.
 - The `/rpc` function-call API (API key) peaked at about a quarter of the
   throughput of the same function through `/rest/v1/rpc` (anon JWT): 426 vs
-  1,772 req/s; at one connection the two were close. The cause (for example
-  the per-request API key lookup) was not investigated.
+  1,772 req/s; at one connection the two were close. (Cause, fixed after
+  21.8: every API-key request updated the key's `last_used_at`, a row lock
+  and a WAL flush per request.)
 - No request failed (errors 0 at every point). The largest server process RSS
   was 58 MB.
 
