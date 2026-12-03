@@ -26,6 +26,7 @@
 #include "common/file_utils.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
+#include "foreign/foreign.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
 #include "utils/builtins.h"
@@ -33,6 +34,7 @@
 #include "utils/hsearch.h"
 #include "utils/jsonb.h"
 #include "utils/memutils.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
@@ -239,6 +241,20 @@ load_credential(PqRemoteOpts *ro, const char *label)
 	SPI_finish();
 }
 
+/* the user mapping of the current user (or PUBLIC) for a server, or NULL */
+UserMapping *
+pq_user_mapping(Oid serverid)
+{
+	Oid			userid = GetUserId();
+
+	if (SearchSysCacheExists2(USERMAPPINGUSERSERVER, ObjectIdGetDatum(userid),
+							  ObjectIdGetDatum(serverid)) ||
+		SearchSysCacheExists2(USERMAPPINGUSERSERVER, ObjectIdGetDatum(InvalidOid),
+							  ObjectIdGetDatum(serverid)))
+		return GetUserMapping(userid, serverid);
+	return NULL;
+}
+
 /*
  * Options understood for remote access (server options, user mapping
  * options, or the options jsonb of the SQL functions, flattened to
@@ -432,6 +448,27 @@ walk_dir(const char *dir, bool recursive, int depth, List **out)
 	FreeDir(d);
 }
 
+static bool ends_with(const char *s, const char *suffix);
+
+/* a .parquet file, or a directory with one somewhere below it */
+bool
+pq_has_parquet_files(const char *path)
+{
+	struct stat st;
+	List	   *files = NIL;
+	ListCell   *lc;
+
+	if (stat(path, &st) != 0)
+		return false;
+	if (!S_ISDIR(st.st_mode))
+		return ends_with(path, ".parquet");
+	walk_dir(path, true, 0, &files);
+	foreach(lc, files)
+		if (ends_with((char *) lfirst(lc), ".parquet"))
+			return true;
+	return false;
+}
+
 static bool
 ends_with(const char *s, const char *suffix)
 {
@@ -553,6 +590,15 @@ pq_expand(const char *spec, PqRemoteOpts *ro, int hive)
 		char	   *key;
 
 		pq_check_remote_allowed(spec);
+		if (ro && ro->endpoint && ro->endpoint[0])
+		{
+			/* requests go to the endpoint: it must be allowed as well */
+			char	   *ep = pstrdup(ro->endpoint);
+
+			while (strlen(ep) > 0 && ep[strlen(ep) - 1] == '/')
+				ep[strlen(ep) - 1] = '\0';
+			pq_check_remote_allowed(psprintf("%s/", ep));
+		}
 		kind = PQS_S3;
 		if (slash == NULL || slash == b)
 		{

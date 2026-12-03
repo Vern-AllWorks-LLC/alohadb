@@ -315,6 +315,7 @@ extern bool pq_is_url(const char *spec);
 extern void pq_check_remote_allowed(const char *url);
 extern void pq_check_local_allowed(const char *path);
 extern List *pq_expand(const char *spec, PqRemoteOpts *ro, int hive);
+extern bool pq_has_parquet_files(const char *path);
 extern PqSource *pq_source_open(PqLocation *loc, PqRemoteOpts *ro,
 								PqScanCounters *cnt);
 extern void pq_source_read(PqSource *src, int64 off, int64 len, uint8 *dst,
@@ -324,6 +325,8 @@ extern PqFileMeta *pq_meta_get(PqSource *src, PqScanCounters *cnt);
 extern void pq_meta_release(PqFileMeta *fm);
 extern char *pq_redact(const char *name);
 extern PqRemoteOpts *pq_remote_opts_from_list(List *options, PqRemoteOpts *base);
+struct UserMapping;
+extern struct UserMapping *pq_user_mapping(Oid serverid);
 
 /* pq_remote.c (libcurl; stubs when built without it) */
 typedef struct PqHttpResult

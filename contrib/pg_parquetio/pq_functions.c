@@ -146,16 +146,7 @@ parse_options(Jsonb *opts, const char *spec, int *hive, PqRemoteOpts **ro)
 
 		if (aclres != ACLCHECK_OK)
 			aclcheck_error(aclres, OBJECT_FOREIGN_SERVER, srv->servername);
-		PG_TRY();
-		{
-			um = GetUserMapping(GetUserId(), srv->serverid);
-		}
-		PG_CATCH();
-		{
-			FlushErrorState();
-			um = NULL;
-		}
-		PG_END_TRY();
+		um = pq_user_mapping(srv->serverid);
 		if (um)
 			pq_remote_opts_from_list(um->options, r);
 		pq_remote_opts_from_list(srv->options, r);

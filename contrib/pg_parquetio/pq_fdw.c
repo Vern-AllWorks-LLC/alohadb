@@ -214,16 +214,7 @@ get_table_options(Oid relid, char **spec, int *hive, PqRemoteOpts **ro)
 	if (*spec != NULL && pq_is_url(*spec))
 	{
 		/* user mapping first, then server, then table options */
-		PG_TRY();
-		{
-			um = GetUserMapping(GetUserId(), ft->serverid);
-		}
-		PG_CATCH();
-		{
-			FlushErrorState();
-			um = NULL;
-		}
-		PG_END_TRY();
+		um = pq_user_mapping(ft->serverid);
 		if (um)
 			pq_remote_opts_from_list(um->options, r);
 		pq_remote_opts_from_list(srv->options, r);
@@ -1243,16 +1234,7 @@ parquetImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 				 errmsg("only superuser or a role with privileges of the pg_read_server_files role may import parquetio foreign tables")));
 	if (pq_is_url(spec))
 	{
-		PG_TRY();
-		{
-			um = GetUserMapping(GetUserId(), serverOid);
-		}
-		PG_CATCH();
-		{
-			FlushErrorState();
-			um = NULL;
-		}
-		PG_END_TRY();
+		um = pq_user_mapping(serverOid);
 		if (um)
 			pq_remote_opts_from_list(um->options, ro);
 		pq_remote_opts_from_list(srv->options, ro);
@@ -1290,18 +1272,9 @@ parquetImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 			char	   *path = (char *) lfirst(lc);
 			char	   *name = table_name_for(path);
 
-			PG_TRY();
-			{
+			/* a subdirectory without Parquet files is not a table */
+			if (pq_has_parquet_files(path))
 				cmds = lappend(cmds, create_table_sql(stmt, name, path, hive, ro));
-			}
-			PG_CATCH();
-			{
-				/* a subdirectory without Parquet files is not a table */
-				if (geterrcode() != ERRCODE_UNDEFINED_FILE)
-					PG_RE_THROW();
-				FlushErrorState();
-			}
-			PG_END_TRY();
 		}
 		return cmds;
 	}
