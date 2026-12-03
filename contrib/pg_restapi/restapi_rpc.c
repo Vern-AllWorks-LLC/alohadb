@@ -187,6 +187,12 @@ role_is_allowed(const char *name)
 /*
  * Look up an ak_ key; returns its role (palloc'd) or NULL.  Keys live in
  * pg_restapi_api_keys of the pg_restapi extension in this database (1.1+).
+ *
+ * last_used_at is refreshed at most once a minute per key, and never waits
+ * for another request doing it (SKIP LOCKED): updating it on every request
+ * held the key's row lock until commit, so all requests with one key ran
+ * one at a time across the HTTP workers, and every read paid for a WAL
+ * flush.
  */
 static char *
 api_key_role(const char *key)
@@ -196,6 +202,8 @@ api_key_role(const char *key)
 	char	   *sql;
 	char	   *nsp = NULL;
 	char	   *role = NULL;
+	bool		stale;
+	bool		isnull;
 	int			ret;
 
 	ret = SPI_execute("SELECT n.nspname FROM pg_catalog.pg_extension e "
@@ -207,17 +215,28 @@ api_key_role(const char *key)
 		return NULL;
 	nsp = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
 
-	sql = psprintf("UPDATE %s.pg_restapi_api_keys k "
-				   "SET last_used_at = pg_catalog.now() "
+	sql = psprintf("SELECT k.role, k.last_used_at IS NULL OR "
+				   "k.last_used_at < pg_catalog.now() - interval '1 minute' "
+				   "FROM %s.pg_restapi_api_keys k "
 				   "WHERE k.key_hash = pg_catalog.sha256(pg_catalog.convert_to($1, 'UTF8')) "
 				   "AND k.revoked_at IS NULL "
-				   "AND (k.expires_at IS NULL OR k.expires_at > pg_catalog.now()) "
-				   "RETURNING k.role",
+				   "AND (k.expires_at IS NULL OR k.expires_at > pg_catalog.now())",
 				   quote_identifier(nsp));
 	values[0] = CStringGetTextDatum(key);
 	ret = SPI_execute_with_args(sql, 1, argtypes, values, NULL, false, 1);
-	if (ret == SPI_OK_UPDATE_RETURNING && SPI_processed == 1)
-		role = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+	if (ret != SPI_OK_SELECT || SPI_processed != 1)
+		return NULL;
+	role = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+	stale = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
+	if (stale && !isnull)
+	{
+		sql = psprintf("UPDATE %s.pg_restapi_api_keys k SET last_used_at = pg_catalog.now() "
+					   "WHERE k.id = (SELECT id FROM %s.pg_restapi_api_keys "
+					   "WHERE key_hash = pg_catalog.sha256(pg_catalog.convert_to($1, 'UTF8')) "
+					   "FOR UPDATE SKIP LOCKED)",
+					   quote_identifier(nsp), quote_identifier(nsp));
+		(void) SPI_execute_with_args(sql, 1, argtypes, values, NULL, false, 0);
+	}
 	return role;
 }
 
