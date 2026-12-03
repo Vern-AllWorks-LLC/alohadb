@@ -171,10 +171,14 @@ call_function(RestApiRequest *req, const char *fname, const char *rest)
 		nulls[6] = ' ';
 		values[7] = CStringGetTextDatum(request_url(req));
 		nulls[7] = ' ';
-		/* a body that is not text travels as base64 */
+		/*
+		 * A body that is not UTF-8 text travels as base64 (always outside
+		 * UTF-8 databases, where the text form would not keep the bytes).
+		 */
 		if (req->body && req->body_len > 0 &&
-			(memchr(req->body, '\0', req->body_len) != NULL ||
-			 !pg_verify_mbstr(GetDatabaseEncoding(), req->body, req->body_len, true)))
+			(GetDatabaseEncoding() != PG_UTF8 ||
+			 memchr(req->body, '\0', req->body_len) != NULL ||
+			 !pg_verify_mbstr(PG_UTF8, req->body, req->body_len, true)))
 		{
 			bytea	   *b = palloc(VARHDRSZ + req->body_len);
 

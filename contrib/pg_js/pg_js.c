@@ -465,40 +465,68 @@ interrupt_handler(JSContext *ctx, void *opaque)
  * ---------------------------------------------------------------- */
 #define PGJS_ALLOC_FLAGS	(MCXT_ALLOC_HUGE | MCXT_ALLOC_NO_OOM)
 
+/*
+ * Each block starts with its requested size: the engine writes up to the
+ * "usable size" of a block (it grows strings in place), so that must be
+ * exactly what was asked for, never the allocator's rounded-up chunk.
+ */
+#define PGJS_HDR	MAXALIGN(sizeof(size_t))
+
+static void *
+pgjs_alloc(MemoryContext cxt, size_t size, int flags)
+{
+	char	   *p;
+
+	if (size > SIZE_MAX - PGJS_HDR)
+		return NULL;
+	p = MemoryContextAllocExtended(cxt, size + PGJS_HDR, PGJS_ALLOC_FLAGS | flags);
+	if (p == NULL)
+		return NULL;
+	*(size_t *) p = size;
+	return p + PGJS_HDR;
+}
+
 static void *
 pgjs_calloc(void *opaque, size_t count, size_t size)
 {
 	if (size != 0 && count > SIZE_MAX / size)
 		return NULL;
-	return MemoryContextAllocExtended((MemoryContext) opaque, Max(count * size, 1),
-									  PGJS_ALLOC_FLAGS | MCXT_ALLOC_ZERO);
+	return pgjs_alloc((MemoryContext) opaque, count * size, MCXT_ALLOC_ZERO);
 }
 
 static void *
 pgjs_malloc(void *opaque, size_t size)
 {
-	return MemoryContextAllocExtended((MemoryContext) opaque, Max(size, 1), PGJS_ALLOC_FLAGS);
+	return pgjs_alloc((MemoryContext) opaque, size, 0);
 }
 
 static void
 pgjs_free(void *opaque, void *ptr)
 {
 	if (ptr)
-		pfree(ptr);
+		pfree((char *) ptr - PGJS_HDR);
 }
 
 static void *
 pgjs_realloc(void *opaque, void *ptr, size_t size)
 {
+	char	   *p;
+
 	if (ptr == NULL)
 		return pgjs_malloc(opaque, size);
-	return repalloc_extended(ptr, Max(size, 1), PGJS_ALLOC_FLAGS);
+	if (size > SIZE_MAX - PGJS_HDR)
+		return NULL;
+	p = repalloc_extended((char *) ptr - PGJS_HDR, size + PGJS_HDR, PGJS_ALLOC_FLAGS);
+	if (p == NULL)
+		return NULL;
+	*(size_t *) p = size;
+	return p + PGJS_HDR;
 }
 
 static size_t
 pgjs_usable_size(const void *ptr)
 {
-	return GetMemoryChunkSpace((void *) ptr);
+	return ptr ? *(const size_t *) ((const char *) ptr - PGJS_HDR) : 0;
 }
 
 static const JSMallocFunctions pgjs_malloc_funcs = {
@@ -1683,6 +1711,19 @@ run_entry(PgJsEntry *e, PgJsSource *src, FunctionCallInfo fcinfo, MemoryContext 
 	return result;
 }
 
+/*
+ * Does an idle context keep too much memory?  The heap keeps its blocks
+ * after objects are freed; a context that grew past half the heap limit
+ * (at most 32MB) is rebuilt on its next call rather than kept.
+ */
+static bool
+heap_too_big(PgJsEntry *e)
+{
+	Size		cap = Min((Size) pgjs_memory_limit_kb * 1024 / 2, (Size) 32 * 1024 * 1024);
+
+	return e->heap != NULL && MemoryContextMemAllocated(e->heap, true) > cap;
+}
+
 /* ----------------------------------------------------------------
  * Handlers
  * ---------------------------------------------------------------- */
@@ -1722,7 +1763,7 @@ pg_js_call_handler(PG_FUNCTION_ARGS)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	if (e->depth == 0 && (e->broken || !pgjs_context_reuse))
+	if (e->depth == 0 && (e->broken || !pgjs_context_reuse || heap_too_big(e)))
 		drop_entry(e);
 	if (SPI_finish() != SPI_OK_FINISH)
 		elog(ERROR, "SPI_finish failed");
