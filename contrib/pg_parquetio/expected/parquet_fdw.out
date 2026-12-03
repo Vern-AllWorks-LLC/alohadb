@@ -569,10 +569,9 @@ drop cascades to foreign table mism
 drop cascades to foreign table mism_id
 drop cascades to foreign table renamed
 drop cascades to foreign table big
+DROP USER MAPPING FOR CURRENT_USER SERVER pq_s3;
 DROP SERVER pq_s3 CASCADE;
-NOTICE:  drop cascades to 2 other objects
-DETAIL:  drop cascades to user mapping for postgres on server pq_s3
-drop cascades to foreign table remote_t
+NOTICE:  drop cascades to foreign table remote_t
 DROP FUNCTION chk(text);
 DROP FUNCTION pq_explain(text);
 DROP FUNCTION pq_rows(text);

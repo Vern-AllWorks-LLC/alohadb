@@ -1,0 +1,452 @@
+{
+ "system": "AlohaDB 21.9 (Parquet via parquetio FDW)",
+ "date": "2026-12-03",
+ "machine": "2 vCPU, 7.5 GiB RAM, x86_64",
+ "rows": 2000000,
+ "primary_key": false,
+ "cold_runs": true,
+ "loadavg_before": "1.65 2.04 1.59",
+ "loadavg_after": "1.88 1.98 1.61",
+ "load_time": 26.89,
+ "vacuum_analyze_time": 10.82,
+ "data_size": 201187574,
+ "database_size": 8304319,
+ "extra": {
+  "copy_time": 16.32,
+  "write_parquet_time": 10.56
+ },
+ "parquet_skipping": [
+  {
+   "query": 1,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 2,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 3,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 4,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 5,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 6,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 7,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 8,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 9,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 10,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 11,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 12,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 13,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 14,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 15,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 16,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 17,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 18,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 19,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 20,
+   "row_groups": "14 read, 2 skipped by statistics, 0 by page index",
+   "pages_skipped": 41
+  },
+  {
+   "query": 21,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 22,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 23,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 7
+  },
+  {
+   "query": 24,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 1794
+  },
+  {
+   "query": 25,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 26,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 27,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 28,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 29,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 30,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 31,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 32,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 33,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 34,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 35,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 36,
+   "row_groups": "16 read, 0 skipped by statistics, 0 by page index",
+   "pages_skipped": 0
+  },
+  {
+   "query": 37,
+   "row_groups": "10 read, 6 skipped by statistics, 0 by page index",
+   "pages_skipped": 31
+  },
+  {
+   "query": 38,
+   "row_groups": "10 read, 6 skipped by statistics, 0 by page index",
+   "pages_skipped": 24
+  },
+  {
+   "query": 39,
+   "row_groups": "10 read, 6 skipped by statistics, 0 by page index",
+   "pages_skipped": 40
+  },
+  {
+   "query": 40,
+   "row_groups": "10 read, 6 skipped by statistics, 0 by page index",
+   "pages_skipped": 48
+  },
+  {
+   "query": 41,
+   "row_groups": "10 read, 6 skipped by statistics, 0 by page index",
+   "pages_skipped": 31
+  },
+  {
+   "query": 42,
+   "row_groups": "10 read, 6 skipped by statistics, 0 by page index",
+   "pages_skipped": 37
+  },
+  {
+   "query": 43,
+   "row_groups": "10 read, 6 skipped by statistics, 0 by page index",
+   "pages_skipped": 25
+  }
+ ],
+ "result": [
+  [
+   0.0783,
+   0.0666,
+   0.067
+  ],
+  [
+   0.0856,
+   0.0657,
+   0.0663
+  ],
+  [
+   0.1729,
+   0.1502,
+   0.1444
+  ],
+  [
+   0.1258,
+   0.1097,
+   0.107
+  ],
+  [
+   0.305,
+   0.2655,
+   0.2764
+  ],
+  [
+   0.769,
+   0.6381,
+   0.4795
+  ],
+  [
+   0.1329,
+   0.102,
+   0.1018
+  ],
+  [
+   0.1093,
+   0.0951,
+   0.0796
+  ],
+  [
+   1.0406,
+   0.8704,
+   0.8599
+  ],
+  [
+   1.0292,
+   0.9834,
+   0.9928
+  ],
+  [
+   0.2404,
+   0.2256,
+   0.1655
+  ],
+  [
+   0.2421,
+   0.188,
+   0.1956
+  ],
+  [
+   0.2821,
+   0.223,
+   0.2215
+  ],
+  [
+   0.6022,
+   0.4046,
+   0.4112
+  ],
+  [
+   0.4612,
+   0.2731,
+   0.276
+  ],
+  [
+   0.3158,
+   0.3044,
+   0.3976
+  ],
+  [
+   0.6784,
+   0.5303,
+   0.5553
+  ],
+  [
+   0.4574,
+   0.4884,
+   0.5572
+  ],
+  [
+   1.3727,
+   1.2712,
+   1.2501
+  ],
+  [
+   0.0596,
+   0.0373,
+   0.0368
+  ],
+  [
+   0.3735,
+   0.3592,
+   0.327
+  ],
+  [
+   0.4484,
+   0.4108,
+   0.3752
+  ],
+  [
+   0.6707,
+   0.7188,
+   0.698
+  ],
+  [
+   1.5789,
+   1.5504,
+   1.5059
+  ],
+  [
+   0.1521,
+   0.1296,
+   0.1125
+  ],
+  [
+   0.1842,
+   0.1544,
+   0.149
+  ],
+  [
+   0.1512,
+   0.1416,
+   0.1407
+  ],
+  [
+   0.6655,
+   0.6592,
+   0.5219
+  ],
+  [
+   5.1978,
+   5.0855,
+   5.1226
+  ],
+  [
+   1.689,
+   1.641,
+   1.7912
+  ],
+  [
+   0.5078,
+   0.3415,
+   0.3377
+  ],
+  [
+   0.5559,
+   0.3761,
+   0.3782
+  ],
+  [
+   2.452,
+   2.2684,
+   1.981
+  ],
+  [
+   1.158,
+   1.1123,
+   1.0916
+  ],
+  [
+   1.207,
+   1.2947,
+   1.1617
+  ],
+  [
+   0.4456,
+   0.3943,
+   0.4627
+  ],
+  [
+   0.6388,
+   0.5299,
+   0.4852
+  ],
+  [
+   0.2826,
+   0.2796,
+   0.252
+  ],
+  [
+   0.2607,
+   0.1677,
+   0.1912
+  ],
+  [
+   1.023,
+   0.9216,
+   0.9415
+  ],
+  [
+   0.189,
+   0.1217,
+   0.1128
+  ],
+  [
+   0.2583,
+   0.2476,
+   0.1693
+  ],
+  [
+   0.2726,
+   0.1983,
+   0.2006
+  ]
+ ]
+}

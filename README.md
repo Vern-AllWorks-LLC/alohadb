@@ -633,20 +633,25 @@ SELECT region, sum(amount) FROM sales WHERE year = 2024 AND sold_at >= '2024-06-
 - **Projection:** only the column chunks of referenced columns are read; `count(*)` reads no column data at all.
 - **Conditions** `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (...)`, `IS [NOT] NULL` and boolean columns, compared with a constant, a parameter or an outer-query value, are checked against each row group's min/max/null-count statistics, against the page index (per-page statistics, written by `write_parquet` and most writers) to read only the pages that can match, and against hive partition values to skip whole files. Every condition is still checked on the rows returned, so skipping never changes results. It is conservative: text ranges are used only under the `C` collation (Parquet orders strings by bytes; equality works with any deterministic collation), `>` / `>=` on floating-point columns never skip (NaN sorts high in PostgreSQL but is not in Parquet statistics), and statistics with an unknown sort order, legacy statistics of strings and unsigned values, and truncated-statistics edge cases are handled as the format specification prescribes.
 - **Estimates:** row counts and sizes come from the file metadata (with row groups the constant conditions rule out subtracted), so joins plan sensibly without `ANALYZE`; `ANALYZE` samples rows for column statistics.
+- **Late materialization:** the scan evaluates the filter as soon as the columns it references are read and decodes the other columns only for rows that pass; pages of those columns without a passing row are never decoded.
 - **LIMIT:** the scan streams one row group at a time, so a `LIMIT` stops it after the first row group(s).
 - **Parallel scans** split the row groups of all files among the workers.
 - `EXPLAIN` shows what is read and skipped:
 
 ```text
- Foreign Scan on hits (actual rows=1.00 loops=1)
-   Filter: (userid = '435090932899640449'::bigint)
-   Rows Removed by Filter: 15999
-   Parquet Location: /data/hits.parquet
-   Parquet Columns: userid
-   Parquet Filter: (userid = '435090932899640449'::bigint)
-   Parquet Files: 1 read, 0 pruned
-   Parquet Row Groups: 1 read, 15 skipped by statistics, 0 by page index
-   Parquet Pages Skipped: 6
+-- the 2M-row analytics benchmark table (bench/analytics), 16 row groups
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT count(*) FROM hits
+  WHERE CounterID = 62 AND EventDate BETWEEN '2013-07-14' AND '2013-07-15';
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Foreign Scan on hits (actual rows=613490.00 loops=1)
+         Filter: ((eventdate >= '2013-07-14'::date) AND (eventdate <= '2013-07-15'::date) AND (counterid = 62))
+         Rows Removed by Filter: 606158
+         Parquet Location: /data/hits.parquet
+         Parquet Columns: eventdate, counterid
+         Parquet Filter: (eventdate >= '2013-07-14'::date), (eventdate <= '2013-07-15'::date), (counterid = 62)
+         Parquet Files: 1 read, 0 pruned
+         Parquet Row Groups: 10 read, 6 skipped by statistics, 0 by page index
+         Parquet Pages Skipped: 10
 ```
 
 `SET pg_parquetio.enable_pushdown = off` (or `enable_page_index = off`) turns skipping off for comparisons.

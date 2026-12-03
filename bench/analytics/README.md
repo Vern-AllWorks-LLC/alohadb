@@ -108,3 +108,34 @@ kept the load average at 6.5–10, was 2.9–4.1x slower (heap load 215 s;
 hot geometric means 4.2 s heap and 1.4 s columnar). That run is not
 included; it shows how sensitive these timings are to other load on the
 machine.
+
+## Parquet variant (`--engines parquet`)
+
+`--engines heap,columnar,parquet` adds a third engine: the rows are loaded
+into a heap table, written to one zstd-compressed Parquet file with
+`write_parquet()` (row groups of 131,072 rows, pages of at most 20,000 rows,
+page indexes), the heap table is dropped, and `hits` becomes a foreign table
+of `pg_parquetio`'s typed `parquetio` wrapper (`IMPORT FOREIGN SCHEMA`;
+`ANALYZE` replaces `VACUUM ANALYZE`). The Parquet file lives in
+`BENCH_PARQUET_DIR` (default `$BENCH_DATA.parquet`) and is evicted from the
+page cache before cold runs like the data directory. After the timed runs
+every query runs once more under `EXPLAIN ANALYZE` to record the row groups
+and pages the scan skipped (`parquet-skipping.tsv`, `parquet_skipping` in
+`parquet.json`).
+
+Results in [`results/hits-2m-parquet`](results/hits-2m-parquet/summary.md)
+(same 2 M rows and machine as above, AlohaDB 21.9 release build, all three
+engines in one run, cold first run + 2 hot runs):
+
+| | heap | pg_columnar | Parquet (parquetio FDW) |
+|---|---:|---:|---:|
+| Size | 1,410 MiB | 185 MiB | 192 MiB (file) |
+| 43 queries, cold | 52.4 s, geomean 1.095 s | 32.2 s, geomean 0.490 s | 28.9 s, geomean 0.411 s |
+| 43 queries, hot | 45.8 s, geomean 0.921 s | 28.2 s, geomean 0.407 s | 25.2 s, geomean 0.330 s |
+
+Row-group statistics skip 6 of 16 row groups for the counter-62 queries
+(Q37–Q43; the counter's rows start about 0.6 M rows into the file) and 2 for
+Q20; late materialization skips 1,794 pages of the other 104 columns in Q24
+(`SELECT *` with a `LIKE` filter), which is still the Parquet engine's worst
+query (1.5 s hot vs 0.67 s for heap) because every column of the matching
+rows must be decoded. Q30 (0.9x) is the other query where heap wins.

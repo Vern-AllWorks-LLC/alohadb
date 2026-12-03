@@ -37,6 +37,7 @@
 #include "common/hmac.h"
 #include "common/sha2.h"
 #include "miscadmin.h"
+#include "pgtime.h"
 #include "utils/builtins.h"
 
 #include "pq_internal.h"
@@ -236,8 +237,8 @@ sign_s3(PqRequest *rq, PqRemoteOpts *ro, const char *method,
 {
 	static const char *empty_hash =
 		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-	time_t		now = time(NULL);
-	struct tm	tmv;
+	pg_time_t	now = (pg_time_t) time(NULL);
+	struct pg_tm *tmv;
 	char		amzdate[32];
 	char		datestamp[16];
 	StringInfoData creq;
@@ -256,13 +257,9 @@ sign_s3(PqRequest *rq, PqRemoteOpts *ro, const char *method,
 	if (ro->access_key == NULL || ro->secret_key == NULL)
 		return headers;			/* anonymous request */
 
-#ifdef WIN32
-	gmtime_s(&tmv, &now);
-#else
-	gmtime_r(&now, &tmv);
-#endif
-	strftime(amzdate, sizeof(amzdate), "%Y%m%dT%H%M%SZ", &tmv);
-	strftime(datestamp, sizeof(datestamp), "%Y%m%d", &tmv);
+	tmv = pg_gmtime(&now);
+	pg_strftime(amzdate, sizeof(amzdate), "%Y%m%dT%H%M%SZ", tmv);
+	pg_strftime(datestamp, sizeof(datestamp), "%Y%m%d", tmv);
 
 	signed_headers = ro->session_token
 		? "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"

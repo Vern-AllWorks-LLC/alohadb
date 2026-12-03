@@ -1410,8 +1410,11 @@ pq_reader_skip_to(PqLeafReader *lr, int64 row)
 				/* jump to the last page starting at or before "row" */
 				int			s = lr->seg;
 
-				if (lr->pos >= lr->segs[s].len || lr->segs[s].first_row < 0)
+				if (s < lr->nsegs &&
+					(lr->pos >= lr->segs[s].len || lr->segs[s].first_row < 0))
 					s++;
+				if (s >= lr->nsegs)
+					pq_corrupt("row outside the pages of the page index");
 				while (s + 1 < lr->nsegs && lr->segs[s + 1].first_row >= 0 &&
 					   lr->segs[s + 1].first_row <= row)
 				{
