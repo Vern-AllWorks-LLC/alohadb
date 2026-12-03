@@ -246,6 +246,10 @@ try:
     write_file_keys([jwk(ec1, 'file-ec')])
     expect_ok('a changed key set file is read again', token(ec1, 'ES256', claims(), 'file-ec'))
     expect_401('... and its old keys are gone', token(rsa1, 'RS256', claims(), 'rsa1'), 'no JWT signing key')
+    # every HTTP worker has its own copy: let each of them read the new file
+    # (each call is a new connection, spread over the workers)
+    for _ in range(6 * nworkers if nworkers > 1 else 0):
+        call(token(ec1, 'ES256', claims(), 'file-ec'))
     with open(jwks_file, 'w') as f:
         f.write('{"keys": [')
     time.sleep(1.1)
