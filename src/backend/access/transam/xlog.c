@@ -600,6 +600,8 @@ typedef struct GroupCommitWaiter
 typedef struct GroupCommitState
 {
 	pg_atomic_uint32 flush_in_progress; /* 1 if a leader is flushing */
+	pg_atomic_uint32 flush_generation;	/* advanced when a leader has
+										 * flushed and emptied the queue */
 	slock_t		queue_lock;		/* protects queue manipulation */
 	int			num_waiters;	/* number of queued waiters */
 	GroupCommitWaiter waiters[GROUP_COMMIT_MAX_WAITERS];
@@ -2863,6 +2865,7 @@ XLogFlush(XLogRecPtr record)
 		pg_atomic_read_u32(&groupCommitState->flush_in_progress) != 0)
 	{
 		bool	queued = false;
+		uint32	generation = 0;
 
 		SpinLockAcquire(&groupCommitState->queue_lock);
 		if (pg_atomic_read_u32(&groupCommitState->flush_in_progress) != 0 &&
@@ -2872,6 +2875,7 @@ XLogFlush(XLogRecPtr record)
 
 			groupCommitState->waiters[idx].flush_lsn = record;
 			groupCommitState->waiters[idx].pgprocno = MyProcNumber;
+			generation = pg_atomic_read_u32(&groupCommitState->flush_generation);
 			queued = true;
 		}
 		SpinLockRelease(&groupCommitState->queue_lock);
@@ -2882,12 +2886,23 @@ XLogFlush(XLogRecPtr record)
 			 * Wait for the leader to flush our LSN.  We use a latch wait
 			 * with a timeout to handle edge cases where the leader might
 			 * have already finished before we started waiting.
+			 *
+			 * The leader collects the queued LSNs before it writes, so a
+			 * waiter that queued after that (or behind a second leader) can
+			 * be woken with its LSN not yet flushed, its queue entry gone.
+			 * Nobody would flush for it then until some other backend
+			 * happened to flush further, which stalled commits for seconds
+			 * under light concurrency.  Once the queue it joined has been
+			 * served (the generation moved on), flush through the normal
+			 * path below instead of waiting.
 			 */
 			for (;;)
 			{
 				RefreshXLogWriteResult(LogwrtResult);
 				if (record <= LogwrtResult.Flush)
 					return;
+				if (pg_atomic_read_u32(&groupCommitState->flush_generation) != generation)
+					break;
 
 				(void) WaitLatch(&MyProc->procLatch,
 								 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
@@ -2901,7 +2916,7 @@ XLogFlush(XLogRecPtr record)
 					return;
 			}
 		}
-		/* If queue was full, fall through to normal flush path */
+		/* If queue was full or not served, fall through to normal flush path */
 	}
 
 	START_CRIT_SECTION();
@@ -3091,6 +3106,7 @@ XLogFlush(XLogRecPtr record)
 			memcpy(wake_list, groupCommitState->waiters,
 				   num_to_wake * sizeof(GroupCommitWaiter));
 		groupCommitState->num_waiters = 0;
+		pg_atomic_fetch_add_u32(&groupCommitState->flush_generation, 1);
 		SpinLockRelease(&groupCommitState->queue_lock);
 
 		/* Clear flush_in_progress before waking, so new leaders can start */
@@ -5293,6 +5309,7 @@ XLOGShmemInit(void)
 		{
 			memset(groupCommitState, 0, sizeof(GroupCommitState));
 			pg_atomic_init_u32(&groupCommitState->flush_in_progress, 0);
+			pg_atomic_init_u32(&groupCommitState->flush_generation, 0);
 			SpinLockInit(&groupCommitState->queue_lock);
 			groupCommitState->num_waiters = 0;
 			groupCommitState->last_flush_latency_ns = 0;
