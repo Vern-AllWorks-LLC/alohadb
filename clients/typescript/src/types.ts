@@ -11,92 +11,12 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 export type JsonObject = { [key: string]: Json };
 export type TimeLike = string | Date;
 
-/** The memory scope.  With a tenant-bound API key the server fills in tenantId itself. */
+/** The default scope (used by AlohaDB Pro memory).  With a tenant-bound API key the server fills in tenantId itself. */
 export interface Scope {
   tenantId?: string;
   userId?: string;
   agentId?: string;
   sessionId?: string;
-}
-
-export interface Message {
-  role: string;
-  content: string | Json;
-  [key: string]: Json | undefined;
-}
-
-/** A memory as returned by recall, without the scores. */
-export interface Memory {
-  id: number;
-  kind: string;
-  content: string;
-  metadata: JsonObject;
-  valid_from: string;
-}
-
-/** A recalled memory with the fused score and each signal's score. */
-export interface RecallHit extends Memory {
-  score: number;
-  semantic: number | null;
-  keyword: number | null;
-  graph: number | null;
-  recency: number | null;
-  importance: number | null;
-}
-
-export interface MemoryVersion {
-  version: number;
-  memory_id: number;
-  kind: string;
-  content: string;
-  metadata: JsonObject;
-  importance: number | null;
-  valid_from: string;
-  valid_to: string | null;
-  superseded_by: number | null;
-  forgotten_at: string | null;
-  is_current: boolean;
-}
-
-/** add, duplicate, update, unchanged, delete, none, link, unlink or skipped. */
-export interface IngestAction {
-  action: string;
-  memory_id: number | null;
-  previous_id: number | null;
-  kind: string | null;
-  content: string | null;
-  importance: number | null;
-  reason: string | null;
-}
-
-export interface QueueStatus {
-  status: string;
-  items: number;
-  oldest: string | null;
-  newest: string | null;
-}
-
-export interface QueueStats {
-  statuses: QueueStatus[];
-  pending: number;
-  done: number;
-  failed: number;
-  total: number;
-}
-
-export interface ProcessedItem {
-  queue_id: number;
-  status: string;
-  actions: number;
-  error: string | null;
-}
-
-export interface DocumentResult {
-  document: string;
-  title: string | null;
-  chunks: number;
-  queueIds: number[];
-  actions: IngestAction[];
 }
 
 export interface TraceSummary {
