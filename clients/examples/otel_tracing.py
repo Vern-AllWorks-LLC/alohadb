@@ -46,5 +46,5 @@ provider.shutdown()   # flush
 for t in db.traces.recent(minutes=10):
     print(t["trace_id"], t["root_name"], t["span_count"], t["total_tokens"])
 
-# 3. Queue quiet traced conversations for memory extraction.
-print("queued conversations:", db.memory.enqueue_from_traces(idle="1 minute"))
+# 3. With AlohaDB Pro (alohadb_pro.AlohaDB), quiet traced conversations can be
+#    queued for memory extraction: db.memory.enqueue_from_traces(idle="1 minute")

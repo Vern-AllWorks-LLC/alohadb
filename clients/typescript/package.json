@@ -1,7 +1,7 @@
 {
   "name": "@alohadb/client",
-  "version": "0.1.0",
-  "description": "Client SDK for AlohaDB: agent memory, Cypher graphs and agent traces over HTTP (zero dependencies)",
+  "version": "0.2.0",
+  "description": "Client SDK for AlohaDB: RPC API, Cypher graphs and agent traces over HTTP (zero dependencies)",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -28,9 +28,8 @@
   "keywords": [
     "alohadb",
     "postgresql",
-    "agent-memory",
     "llm",
-    "rag",
+    "agents",
     "opentelemetry",
     "cypher"
   ],

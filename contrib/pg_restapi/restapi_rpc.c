@@ -6,8 +6,8 @@
  *	  POST /rpc/<function> calls a SQL function with the JSON request body
  *	  as named arguments:
  *
- *	    POST /rpc/agentmem_recall  {"user_id": "u1", "query": "tea", "k": 5}
- *	    ->  SELECT ... FROM agentmem_recall(user_id => 'u1', query => 'tea', k => 5)
+ *	    POST /rpc/graph_cypher  {"graph": "g", "query": "MATCH (n) RETURN n.name AS name"}
+ *	    ->  SELECT ... FROM graph_cypher(graph => 'g', query => 'MATCH ...')
  *
  *	  Only functions in the schemas listed in pg_restapi.rpc_schemas are
  *	  reachable (empty, the default, disables the API), and only those the

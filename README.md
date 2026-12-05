@@ -1,6 +1,6 @@
 # AlohaDB
 
-AlohaDB is an AI-native database built on PostgreSQL 18 (currently based on 18.7). It extends standard PostgreSQL with a suite of purpose-built extensions for modern application development — including real-time change notifications, in-database ML inference, vector search, time-travel queries, columnar storage, GraphQL and REST APIs, natural-language-to-SQL, and encrypted audit logging. Every feature ships as a standard `CREATE EXTENSION` module, so it composes naturally with the PostgreSQL you already know. All AlohaDB extensions are MIT-licensed.
+AlohaDB is an AI-native database built on PostgreSQL 18 (currently based on 18.7). It extends standard PostgreSQL with a suite of purpose-built extensions for modern application development — including real-time change notifications, in-database ML inference, vector search, time-travel queries, columnar storage, GraphQL and REST APIs, and encrypted audit logging. Every feature ships as a standard `CREATE EXTENSION` module, so it composes naturally with the PostgreSQL you already know. All AlohaDB extensions in this repository are MIT-licensed; LLM document extraction, agent memory and natural-language-to-SQL are licensed add-ons (see *AlohaDB Pro* below).
 
 Since 21.0, AlohaDB uses the stock PostgreSQL program and file names (`postgres`, `psql`, `initdb`, `pg_ctl`, `postgresql.conf`, `pg_hba.conf`, ...), and every AlohaDB extension is named `pg_*`, so PostgreSQL tools, drivers, packaging scripts and tutorials work unchanged. Coming from AlohaDB 20.x? See [Names in AlohaDB 21 and upgrading from 20.x](#names-in-alohadb-21-and-upgrading-from-20x).
 
@@ -172,27 +172,17 @@ SELECT model_rollback('churn');
 
 **Use case:** Track experiments and promote, compare, or roll back model versions in production.
 
-### `pg_nl2sql` — Natural language to SQL
+### AlohaDB Pro — LLM document extraction, agent memory, natural language to SQL
 
-Natural language to SQL translation via an LLM API, with optional read-only execution and plain-English explanations, plus `pg_llm_complete()` for any other LLM call from SQL (used by `agentmem_ingest()`).
+Licensed add-on extensions, installed into AlohaDB with a licence key (offline check; nothing is sent anywhere). Licences and documentation: info@vernallworks.com.
 
-```sql
-CREATE EXTENSION pg_nl2sql;
-ALTER SYSTEM SET pg_nl2sql.endpoint = 'https://api.anthropic.com/v1/messages';
-ALTER SYSTEM SET pg_nl2sql.api_key = 'sk-ant-...';
-SELECT pg_reload_conf();
-SELECT pg_nl2sql('top 5 customers by revenue last month');
-SELECT * FROM pg_nl2sql_execute('how many orders shipped today')
-  AS t(order_count bigint);
-SELECT pg_llm_complete('Classify the sentiment: "late again"', system => 'Answer with one word.',
-                       max_tokens => 1000, effort => 'low');
-SELECT pg_llm_complete('Extract the city', json_schema => '{"type": "object", "properties": {"city": {"type": "string"}},
-                       "required": ["city"], "additionalProperties": false}')::jsonb;
-```
+| Extension | What it does |
+|---|---|
+| `pg_docextract` | reads documents (PDF, Word, Excel, PowerPoint, legacy Office, OpenDocument, HTML, text, CSV, images) and has an LLM enter their data into your tables: the JSON schema is generated from the tables' columns, child tables are filled per parent row, long documents are split, processed documents are archived outside the database |
+| `pg_agentmem` | long-term memory for AI agents: memories from conversations, hybrid recall (vector, keyword, entity graph, recency, importance), time versions, tenant-bound roles |
+| `pg_nl2sql` | natural language to SQL, and `pg_llm_complete()` for LLM calls from SQL |
 
-`pg_llm_complete(prompt, system, max_tokens DEFAULT 16000, model, json_schema, effort)` returns the reply text. `json_schema` asks for structured JSON output, and `effort` (`low` … `max`) is sent to Anthropic endpoints. A refusal or a reply cut off at `max_tokens` raises an error instead of returning partial text, and the call can be cancelled (`statement_timeout`, `pg_cancel_backend`). It is not granted to `PUBLIC`, because calls cost money and send data to an outside service: `GRANT EXECUTE ON FUNCTION pg_llm_complete TO app_role`. Settings: `pg_nl2sql.endpoint`, `pg_nl2sql.api_key` (superuser-only; hidden from other users), `pg_nl2sql.model` (default `claude-opus-5-5`), `pg_nl2sql.api_format` (`auto`, `anthropic`, `openai` for OpenAI-compatible `/chat/completions` servers, or `generic`), `pg_nl2sql.timeout` (default 300 s) and `pg_nl2sql.anthropic_version`.
-
-**Use case:** Let non-technical users query data conversationally without writing SQL.
+`pg_agentmem` and `pg_nl2sql` were part of AlohaDB up to 21.10 (those releases remain available under the MIT licence). The `alohadb-pro` Python and `@alohadb/pro` TypeScript packages add `memory` and `extract` to the client SDKs and provide the MCP server.
 
 ### `pg_federated` — Federated learning
 
@@ -363,76 +353,6 @@ SELECT * FROM context_rerank(:candidates, 'Apple invoice status');    -- boosts/
 ```
 
 **Use case:** Disambiguate homonyms and rerank search results based on contextual intent.
-
-### `pg_agentmem` — Long-term agent memory with hybrid recall
-
-Long-term memory for AI agents. Memories are scoped by `tenant_id`, `user_id`, `agent_id` and `session_id` (a NULL level means "shared at the broader level", so a session sees its user's and tenant's memories), deduplicated by normalized content, and versioned in time: `agentmem_update()` (or `supersedes =>`) closes the old version instead of deleting it, so `agentmem_history()` lists every version and every recall can run `as_of` any past time. Entities mentioned by memories and weighted, time-versioned relations between them form a context graph. `agentmem_recall()` fuses five signals with weighted Reciprocal Rank Fusion — vector cosine similarity, keyword (`ts_rank_cd`, any query word may match), graph proximity (entities named in the query, found by name or alias, expanded N hops over the relations), recency (exponential half-life) and importance — and returns every per-signal score. `agentmem_context()` turns the top memories into one prompt-ready text block within an approximate token budget. Pure SQL/PL/pgSQL with no required dependencies; optional integrations: `agentmem_register_graph()` registers the memory graph with `pg_graph` (query it with `graph_cypher()`), and `agentmem_configure(embedding_model => 'name@version')` makes memories and queries that come without a vector get embedded through `pg_embeddings`.
-
-```sql
-CREATE EXTENSION pg_agentmem;
-SELECT agentmem_remember(tenant_id => 'acme', user_id => 'u42', content => 'Ada prefers morning meetings',
-                         kind => 'preference', entities => '["Ada"]', embedding => :vec, importance => 0.8);
-SELECT agentmem_link('Ada', 'works_on', 'Apollo', tenant_id => 'acme');
-SELECT agentmem_update(17, 'Ada prefers afternoon meetings');        -- supersede: v1 is kept as history
-SELECT * FROM agentmem_history(17);
-SELECT id, content, score, semantic, keyword, graph, recency, importance
-  FROM agentmem_recall(tenant_id => 'acme', user_id => 'u42', query => 'When should I meet Ada?',
-                       query_embedding => :qvec, k => 5,
-                       filters => '{"kinds": ["preference", "fact"], "metadata": {"project": "apollo"}}',
-                       weights => '{"graph": 1.5, "half_life_hours": 72}');
-SELECT agentmem_context(tenant_id => 'acme', user_id => 'u42', query => 'Ada', token_budget => 500);
-SELECT * FROM agentmem_recall(user_id => 'u42', query => 'Ada', as_of => '2026-01-01');   -- what was known then
-SELECT agentmem_forget(17);                     -- soft: closes the version; hard => true deletes all versions
-SELECT agentmem_configure(notify => true);      -- pg_notify('agentmem', '{"op": "remember", "id": .., "scope": {..}}')
-SELECT agentmem_register_graph('memory');       -- needs pg_graph
-SELECT * FROM graph_cypher('memory', 'MATCH (m:Memory)-[:MENTIONS]->(:Entity {name: $e})
-                                      WHERE m.valid_to IS NULL RETURN m.content AS memory', '{"e": "Ada"}');
-```
-
-| Function | Purpose |
-|---|---|
-| `agentmem_remember(tenant_id, user_id, agent_id, session_id, content, kind, metadata, entities, embedding, importance, supersedes, source, observed_at)` | store a memory; identical normalized content in the same scope returns the existing id and bumps it (access count, highest importance, merged metadata); `entities` is a jsonb array of names or `{"name", "kind", "aliases", "role"}` objects; `source` holds provenance such as OTel `trace_id`/`span_id`; `observed_at` back-dates `valid_from` |
-| `agentmem_update(id, content, ...)` | new version; omitted fields, scope and entity links are carried over (links by entity id, with their roles) |
-| `agentmem_forget(id, hard DEFAULT false)` | soft: close the current version (still visible `as_of` earlier); hard: delete every version |
-| `agentmem_history(id)` | all versions, oldest first |
-| `agentmem_entity(name, kind, tenant_id, aliases, metadata)`, `agentmem_link(src, relation, dst, weight, tenant_id, ...)`, `agentmem_unlink(src, relation, dst, tenant_id)` | entities (resolved by name or alias, case and punctuation insensitive) and versioned relations (relation names are trimmed); see **Tenancy** |
-| `agentmem_recall(tenant_id, user_id, agent_id, session_id, query, query_embedding, k, filters, as_of, weights, read_only)` | hybrid recall; updates `access_count`/`last_accessed` of the returned memories unless `read_only` |
-| `agentmem_context(tenant_id, user_id, agent_id, session_id, query, token_budget, k, ...)` | prompt-ready text block (about chars/4 tokens) |
-| `agentmem_ingest(input, tenant_id, user_id, agent_id, session_id, messages, source, observed_at, instructions, k_existing, dry_run)` | extract memories from conversation text or a `messages` array; see **Ingest** |
-| `agentmem_enqueue(input, tenant_id, user_id, agent_id, session_id, messages, source, observed_at, instructions, not_before)`, `agentmem_process_queue(max_items, max_attempts, max_seconds)`, `agentmem_queue_stats()`, `agentmem_purge_queue(older_than, include_failed)`, `agentmem_schedule(schedule, max_items, from_traces, tenant_id)` | background ingestion; see **Background ingestion** |
-| `agentmem_enqueue_from_traces(tenant_id, idle, lookback, max_conversations, service_name)` | queue conversations recorded by `pg_agenttrace`; see **Traces become memory** |
-| `agentmem_grant(role, tenant_id, read_only)`, `agentmem_revoke(role)` | give a role access, optionally bound to one tenant; see **Tenant-bound roles** |
-| `agentmem_configure(notify, embedding_model, extractor, extract_model)`, `agentmem_register_graph(graph_name)`, `agentmem_default_weights()` | settings and integrations |
-
-**Ingest.** `agentmem_ingest()` turns raw conversation text into memories. It recalls the `k_existing` (default 20) existing memories most relevant to the text and hands them, with the text, to an extractor. The extractor proposes actions: add a memory, update (supersede) or delete (soft-forget) an existing one, or leave it alone. It can also add relations between named entities or end existing ones ("Maria left Acme" closes `works_at`, so the relation's history is kept). The extractor is shown the current relations of the entities in those memories or named in the text. The actions are applied through `agentmem_remember` / `agentmem_update` / `agentmem_forget` / `agentmem_link`, so deduplication, versions, entity resolution and embeddings work as usual. It returns one row per action (`add`, `duplicate`, `update`, `unchanged`, `delete`, `none`, `link`, `unlink` or `skipped`; for `link`/`unlink` rows `memory_id` is the relation id), with the extractor's reason. `dry_run => true` only reports the actions. The default extractor makes one LLM call through `pg_nl2sql`'s `pg_llm_complete()`, with a fixed system prompt (`agentmem_extraction_prompt()`) and structured JSON output (`agentmem_extraction_schema()`); pick its model with `agentmem_configure(extract_model => 'claude-haiku-5-5')`. Any function `(input text, context jsonb) RETURNS jsonb` that returns the same shape can replace it: `agentmem_configure(extractor => 'my_extractor')`. The context holds `now`, `scope`, `existing` (id, kind, content, editable) and `instructions`. Guard rails: the extractor can only update or delete memories it was shown that belong to exactly the ingest scope, and only end relations it was shown within the tenant, so text in a transcript cannot alter other users' memories or shared ones (such actions come back as `skipped`). A call applies at most 200 actions, and everything runs with the caller's privileges.
-
-```sql
-CREATE EXTENSION pg_nl2sql;                     -- endpoint and api_key set as in pg_nl2sql
-SELECT action, content, reason
-  FROM agentmem_ingest(messages => '[{"role": "user", "content": "I moved to Berlin and now work at Initech."},
-                                     {"role": "assistant", "content": "Congratulations!"}]',
-                       tenant_id => 'acme', user_id => 'u42', source => '{"conversation": "c-981"}');
-```
-
-**Background ingestion** (`pg_agentmem` 1.2). `agentmem_enqueue()` takes the same input as `agentmem_ingest()` and returns at once with a queue id, so an agent never waits for the LLM. `agentmem_process_queue()` works through the items that are due. Each item runs in its own subtransaction, concurrent workers skip each other's items (`SKIP LOCKED`), and a failed item is retried after 2, 4, 8 … minutes, then marked `failed` after `max_attempts` with the error kept. `agentmem_schedule()` runs this from `pg_cronjobs` every minute by default. `agentmem_queue_stats()` shows the backlog, and `agentmem_purge_queue()` removes old finished items.
-
-**Traces become memory.** With `pg_agenttrace` in the same database, `agentmem_enqueue_from_traces()` queues every traced conversation (`gen_ai.conversation.id`) that has been quiet for `idle` (default 10 minutes). It uses the conversation's last chat span, whose OpenTelemetry GenAI messages (`gen_ai.input.messages` + `gen_ai.output.messages`, or the older `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` attributes) hold the whole exchange. The user comes from `user.id` / `enduser.id`, and the agent from the GenAI agent id or name. A conversation is queued again when new spans arrive, and ingest then updates rather than duplicates. `agentmem_schedule(from_traces => true)` does both steps on each run, so an instrumented agent gets long-term memory with no memory calls in its code.
-
-```sql
-SELECT agentmem_enqueue(messages => '[{"role": "user", "content": "I moved to Berlin."}]', tenant_id => 'acme', user_id => 'u42');
-SELECT agentmem_schedule('* * * * *', max_items => 20, from_traces => true, tenant_id => 'acme');   -- needs pg_cronjobs
-SELECT * FROM agentmem_queue_stats();
-```
-
-**Tenant-bound roles.** `agentmem_grant('acme_agent', 'acme')` gives a role access to agent memory and binds it to tenant `acme`. Row-level security then limits that role to its tenant's rows; it can read global rows (`tenant_id` NULL, such as world knowledge) but not change them. The API functions fill in `tenant_id` from the binding and refuse any other tenant (SQLSTATE 42501). This is what makes the HTTP API safe for multi-tenant use: an API key acts as a bound role, so a client cannot reach another tenant's memories whatever arguments it sends. Unbound roles and the extension owner are not restricted. `read_only => true` grants reads only (call `agentmem_recall` with `read_only => true`), and `agentmem_revoke(role)` removes the access and the binding.
-
-**Tenancy.** Calls with a `tenant_id` only read and write that tenant's entities and relations; global entities (`tenant_id` NULL, created by calls without a tenant) are never modified from a tenant. When a name is unknown in the tenant but matches a global entity, the tenant gets its own *overlay* entity (`global_id` = the global entity) that starts as a copy of the global entity's name, kind, aliases and metadata; the tenant's aliases, metadata, mentions and relations go to the overlay, so they never show up in other tenants' entity resolution, recall or the `agentmem_register_graph()` graph. Recall treats an overlay and its global entity as one node, so relations between global entities (world knowledge) still connect a tenant's memories. `agentmem_unlink()` closes only relations between entities of the caller's scope.
-
-**Scoring.** For each memory, `score = Σ wₛ / (rrf_k + rankₛ)` over the signals that ranked it. Semantic, keyword and graph each rank their own top candidates (`pool`, default `max(5k, 50)`); when any of them is active only the memories they retrieve are ranked, otherwise (no query) every visible memory is, by recency and importance. Recency is `0.5 ^ (age_hours / half_life_hours)` with the age measured from `valid_from` to `as_of`. The graph score of a memory is the sum, over its entities, of `graph_decay ^ hops × Π min(weight, 1)` along the strongest relation path (at most `graph_hops` hops) from an entity named in the query (or listed in `filters.entities`); relations are followed in both directions, only if valid at `as_of` and only between entities visible to the recall (the tenant's and global ones). The walk is a breadth-first relaxation that keeps the best strength per entity, so its cost grows with hops × relations, not with the number of paths; `graph_decay` must be between 0 and 1. Defaults (`agentmem_default_weights()`): `semantic` 1.0, `keyword` 1.0, `graph` 0.8, `recency` 0.3, `importance` 0.2, `rrf_k` 60, `half_life_hours` 168, `graph_hops` 2, `graph_decay` 0.5; a weight of 0 switches a signal off. `filters` keys: `metadata` (jsonb containment), `kinds`/`kind`, `from`/`to` (on `valid_from`), `min_importance`, `entities`, `scope` (`inherit`, the default: a NULL argument level matches every value and memories with a NULL level are inherited; `exact`: every level must match exactly, a NULL argument matching only NULL, so `exact` without `tenant_id` sees only global memories).
-
-**Indexes and embeddings.** GIN indexes cover the `tsvector` column and `metadata`, B-trees the scope columns and validity ranges, and a GIN index on normalized entity names finds the entities named in a query. The `embedding` column is a dimension-agnostic `vector` (semantic recall only compares vectors of the query's dimension); once an installation settles on one model, fix the dimension and add an HNSW index: `ALTER TABLE agentmem_memories ALTER COLUMN embedding TYPE vector(1536); CREATE INDEX ON agentmem_memories USING hnsw (embedding vector_cosine_ops);`. Keyword search uses the `english` text search configuration. Notifications (`agentmem_configure(notify => true)`) carry ids and scope only, never content, and are sent at commit; no HTTP is done from the database.
-
-**Use case:** Give agents durable per-user memory that knows what was true when, and retrieves by meaning, words, related people and projects, and freshness at once — explorable as a graph with Cypher.
 
 ### `pg_intent` — Intent classification & why-indexing
 
@@ -790,7 +710,7 @@ Auto-generated REST API served by a background-worker HTTP server (needs `shared
 ```sql
 CREATE EXTENSION pg_restapi;
 SELECT pg_restapi_create_key('acme-agent', 'acme_agent', '90 days');   -- shown once
-SELECT pg_restapi_rpc('agentmem_recall', '{"user_id": "u42", "query": "tea"}');   -- same call from SQL
+SELECT pg_restapi_rpc('graph_cypher', '{"graph": "g", "query": "MATCH (n) RETURN n.name AS name"}');   -- same call from SQL
 SELECT pg_restapi_handle('GET', '/api/users');
 SELECT * FROM pg_restapi_endpoints();
 SELECT * FROM pg_restapi_status();
@@ -970,17 +890,17 @@ CREATE POLICY members_write ON realtime.messages FOR INSERT TO authenticated
 
 **Limits and settings** (all reloadable): `pg_restapi.max_connections` (default 256, read at worker start; WebSocket clients hold a slot of worker 0; Windows is limited to 56 by `WaitForMultipleObjects()`), `pg_restapi.realtime` (on), `pg_restapi.realtime_max_message_size` (1MB per received message), `pg_restapi.realtime_max_buffer` (4MB of unsent data per connection: a client that does not keep up is disconnected instead of slowing the worker), `pg_restapi.realtime_max_channels` (100 per connection), `pg_restapi.realtime_max_events_per_second` (100 messages per connection; excess is dropped), `pg_restapi.realtime_heartbeat_timeout` (60 s without any message closes the connection; the JavaScript client sends a heartbeat every 25 s), `pg_restapi.realtime_max_changes_per_poll` (1000), `pg_restapi.realtime_message_retention` (3 days), `pg_restapi.realtime_compression` (on) and `pg_restapi.realtime_max_record_size` (1MB; larger records are sent empty with `errors: "Error 413: Payload Too Large"`). With `pg_restapi.ssl = on` the endpoint is `wss://` (see *TLS* above). All Realtime sessions are served by worker 0 (see *Several workers*): each change costs one SQL check per distinct subscriber identity, so very large fan-outs of postgres_changes are better served by Broadcast from a trigger (`realtime.send`). Tests: `contrib/pg_restapi/realtime_test/test_realtime.sh` (JavaScript client end to end, 146 checks: postgres_changes incl. TRUNCATE, broadcast, presence, replay, persist, retention, compression, tokens, 270 sockets, slow clients, server restart), `contrib/pg_restapi/fuzz/run_ws_fuzz.sh` (frame parser, permessage-deflate negotiation and (de)compression fuzzing, also under valgrind).
 
-### Client SDKs and MCP server
+### Client SDKs
 
 Agents reach AlohaDB over HTTP through the `pg_restapi` function-call API: `POST /rpc/<function>` with a JSON object of named arguments calls a SQL function (set-returning functions answer with an array of row objects, scalar ones with the value), and `GET /rpc` lists the callable functions with their arguments. Only functions in the schemas listed in `pg_restapi.rpc_schemas` are reachable, and only those the caller's role may EXECUTE. Requests authenticate with an API key (`Authorization: Bearer ak_...`) that acts as one non-superuser role; only the key's SHA-256 hash is stored. Errors come back as `{"error", "sqlstate", "detail", "hint"}` with status 400 (bad input, or the function raised), 401 (bad key), 403 (privilege, or another tenant: SQLSTATE 42501), 404 (unknown function or no EXECUTE), 503 (retryable: serialization failure, deadlock, lock timeout) or 500. The SDKs in `clients/` wrap this API:
 
 | Package | Contents |
 |---|---|
-| `clients/python` (`alohadb`) | sync and async client (Python 3.9+, one dependency: httpx), `alohadb-mcp` MCP server (`alohadb[mcp]`, Python 3.10+) |
+| `clients/python` (`alohadb`) | sync and async client (Python 3.9+, one dependency: httpx) and the `alohadb` command-line tool for local development |
 | `clients/typescript` (`@alohadb/client`) | TypeScript client with no runtime dependencies (global `fetch`, Node 18+), ESM + type declarations |
-| `clients/examples` | a Claude agent loop with memory, MCP configuration for Claude Code / Claude Desktop, OpenTelemetry setup |
+| `clients/examples` | OpenTelemetry setup for agents |
 
-Both clients have the same surface: `rpc()` and `functions()`; `memory` (remember, recall with per-signal scores, context, ingest, enqueue, update, forget, history, entity, link, unlink, queue stats, add a document); `graph` (`graph_cypher` reads, `graph_cypher_exec` writes); `traces` (trace summaries, span tree, rollups, cost, and `otel_config()` for the OpenTelemetry exporter); a bound default scope (`memory.scoped(user_id=...)`); typed errors by status and SQLSTATE; and automatic retries of 503 responses with exponential backoff.
+Both clients have the same surface: `rpc()` and `functions()`; `graph` (`graph_cypher` reads, `graph_cypher_exec` writes); `traces` (trace summaries, span tree, rollups, cost, and `otel_config()` for the OpenTelemetry exporter); typed errors by status and SQLSTATE; and automatic retries of 503 responses with exponential backoff. Agent memory (`memory`) and document extraction (`extract`) come with the AlohaDB Pro client packages, which extend these clients; on the open-source clients `db.memory` raises an error that says so.
 
 **Server setup.** In `postgresql.conf` (the RPC API is off while `rpc_schemas` is empty; add `agenttrace` to expose the trace analysis functions):
 
@@ -991,16 +911,14 @@ pg_restapi.rpc_schemas = 'public, agenttrace'
 pg_restapi.default_role = ''                  # API keys only: no anonymous requests
 ```
 
-Then create a role per tenant (or per application), bind it to its tenant and issue a key. `agentmem_grant(role, tenant)` gives the role access to agent memory and binds it to the tenant: row-level security limits it to that tenant's rows, the memory functions fill in `tenant_id` from the binding and refuse any other tenant, so a leaked key exposes one tenant only.
+Then create a role per application (or per tenant) with the privileges it needs, and issue a key. A key acts as that one role, so ordinary grants and row-level security decide what a client can reach.
 
 ```sql
-CREATE EXTENSION pg_restapi;  CREATE EXTENSION pg_agentmem;  CREATE EXTENSION pg_graph;  CREATE EXTENSION pg_agenttrace;
+CREATE EXTENSION pg_restapi;  CREATE EXTENSION pg_graph;  CREATE EXTENSION pg_agenttrace;
 CREATE ROLE acme_agent;
-SELECT agentmem_grant('acme_agent', 'acme');                 -- read_only => true for recall/context only
 SELECT agenttrace.agenttrace_grant_reader('acme_agent');     -- optional: trace analysis
 SELECT pg_restapi_create_key('acme-prod', 'acme_agent');     -- returns ak_... once; optional expiry: , '90 days'
 SELECT pg_restapi_revoke_key('acme-prod');                   -- later, to revoke it
-SELECT agentmem_schedule('* * * * *');                       -- work the ingest queue every minute (pg_cronjobs)
 ```
 
 Graph writes through `graph_cypher_exec` need ordinary table privileges on the label tables (`GRANT SELECT, INSERT, UPDATE, DELETE ON ... TO acme_agent`).
@@ -1014,13 +932,9 @@ pip install alohadb
 ```python
 from alohadb import AlohaDB
 
-db = AlohaDB("http://db-host:8432", api_key="ak_...", user_id="u42")   # or ALOHADB_URL / ALOHADB_API_KEY
-db.memory.remember("Ada prefers morning meetings", kind="preference", entities=["Ada"])
-hits = db.memory.recall("When should I meet Ada?", k=5)     # RecallHit: score, semantic, keyword, graph, recency, importance
-block = db.memory.context("When should I meet Ada?", token_budget=500)
-db.memory.enqueue(messages=[{"role": "user", "content": "I moved to Berlin."}])   # background extraction
-db.memory.add_document(url="https://example.com/handbook.html")   # text/Markdown/HTML, chunked and queued
-rows = db.graph.cypher("memory", "MATCH (e:Entity) RETURN e.name AS name LIMIT 5")
+db = AlohaDB("http://db-host:8432", api_key="ak_...")   # or ALOHADB_URL / ALOHADB_API_KEY
+db.rpc("my_function", x=1)                                         # any function in rpc_schemas
+rows = db.graph.cypher("org", "MATCH (p:Person) RETURN p.name AS name LIMIT 5")
 env = db.traces.otel_config("otlp-token", service_name="my-agent")   # OTEL_EXPORTER_OTLP_* variables
 ```
 
@@ -1030,21 +944,12 @@ env = db.traces.otel_config("otlp-token", service_name="my-agent")   # OTEL_EXPO
 
 ```ts
 import { AlohaDB } from "@alohadb/client";
-const db = new AlohaDB({ baseUrl: "http://db-host:8432", apiKey: "ak_...", userId: "u42" });
-await db.memory.remember("Ada prefers morning meetings", { kind: "preference" });
-const hits = await db.memory.recall("When should I meet Ada?", { k: 5 });
-await db.memory.addDocument({ path: "./handbook.md" });
+const db = new AlohaDB({ baseUrl: "http://db-host:8432", apiKey: "ak_..." });
+const rows = await db.graph.cypher("org", "MATCH (p:Person) RETURN p.name AS name LIMIT 5");
+await db.rpc("my_function", { x: 1 });
 ```
 
-**MCP server.** `pip install 'alohadb[mcp]'` installs `alohadb-mcp`, an MCP server (stdio, or `--transport streamable-http`) built on the official MCP Python SDK. It is configured with `ALOHADB_URL`, `ALOHADB_API_KEY` and the default scope `ALOHADB_USER_ID` / `ALOHADB_AGENT_ID` (optionally `ALOHADB_GRAPH`), and offers the tools `remember`, `recall`, `get_context`, `ingest_conversation` (queued, or `now=true` to extract at once), `forget`, `update_memory`, `memory_history`, `link_entities`, `add_document` and `graph_query` (read-only Cypher), a queue-status resource and an `answer_with_memory` prompt. In Claude Code:
-
-```
-claude mcp add alohadb -e ALOHADB_URL=http://db-host:8432 -e ALOHADB_API_KEY=ak_... -e ALOHADB_USER_ID=u42 -- alohadb-mcp
-```
-
-For Claude Desktop and project `.mcp.json` files see `clients/examples/mcp.json`. Details: `clients/python/README.md`, `clients/typescript/README.md`.
-
-**Use case:** Give any agent (a Python or TypeScript service, or Claude through MCP) per-user long-term memory and graph queries over HTTP, with per-tenant API keys and no database driver in the agent.
+Details: `clients/python/README.md`, `clients/typescript/README.md`.
 
 ### `pg_storage` — file storage (`/storage/v1`)
 
@@ -1943,6 +1848,18 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### 21.11.0 — December 2026
+
+**LLM document extraction and AlohaDB Pro.**
+
+- **AlohaDB Pro.** LLM-based extraction of data from files, agent memory and natural-language-to-SQL are now licensed add-on extensions, shipped separately and installed into AlohaDB with a licence key (checked offline):
+  - **New: `pg_docextract`** reads PDF, Word, Excel, PowerPoint, legacy Office and OpenDocument files, HTML, text, CSV and images and has the LLM enter their data into ordinary tables, with the JSON schema generated from the table definitions, child tables filled per parent row, long documents split, and processed files archived to a dated directory outside the database.
+  - **`pg_agentmem` and `pg_nl2sql` moved to AlohaDB Pro** and are no longer included in the AlohaDB packages. Releases up to 21.10 keep them under the MIT licence.
+  - Details and licences: info@vernallworks.com.
+- **Client SDKs split.** `alohadb` (Python) 0.2 and `@alohadb/client` (TypeScript) 0.2 keep `rpc()`, `functions()`, `graph`, `traces`, errors and retries, and the local development CLI. `memory` and the MCP server move to the AlohaDB Pro client packages (`alohadb-pro`, `@alohadb/pro`, with a new `extract`). On the open-source clients `db.memory` raises an error that names the Pro package.
+- **Tests:** `contrib/pg_restapi/test_rpc_http.sh` now covers the RPC API and API keys with its own test functions.
+- **Upgrading:** a binary swap from 21.10; databases that use neither extension need nothing. The 21.11 packages no longer contain `pg_agentmem` and `pg_nl2sql`: where a database uses them, install AlohaDB Pro into the new installation and run `ALTER EXTENSION pg_nl2sql UPDATE; ALTER EXTENSION pg_agentmem UPDATE` (or stay on 21.10); otherwise their functions fail after the upgrade.
 
 ### 21.10.0 — December 2026
 

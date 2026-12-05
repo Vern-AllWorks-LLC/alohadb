@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
 from urllib.parse import urlsplit, urlunsplit
 
-from .types import (IngestAction, MemoryVersion, ProcessedItem, QueueStats, RecallHit, Scope)
+from .types import Scope
 
 Json = Any
 Messages = Sequence[Mapping[str, Any]]
@@ -78,112 +78,6 @@ def as_messages(messages: Optional[Messages]) -> Optional[List[Dict[str, Any]]]:
 
 def _rows(parse: Callable[[Mapping[str, Any]], Any]) -> Callable[[Json], List[Any]]:
     return lambda data: [parse(r) for r in (data or [])]
-
-
-# ---------------------------------------------------------------- memory
-
-def remember(scope: Scope, content: str, *, kind: Optional[str], metadata: Optional[Mapping[str, Any]],
-             entities: Optional[Sequence[Any]], embedding: Optional[Sequence[float]],
-             importance: Optional[float], supersedes: Optional[int], source: Optional[Mapping[str, Any]],
-             observed_at: TimeLike, **levels: Optional[str]) -> Call:
-    return Call("agentmem_remember", {**scoped(scope, ALL_LEVELS, **levels), **clean(
-        content=content, kind=kind, metadata=metadata, entities=entities, embedding=_vec(embedding),
-        importance=importance, supersedes=supersedes, source=source, observed_at=observed_at)}, int)
-
-
-def _vec(v: Optional[Sequence[float]]) -> Optional[str]:
-    # the vector type's text form ('[1,2,3]'); a JSON array would be converted as a SQL array
-    return None if v is None else "[" + ",".join(repr(float(x)) for x in v) + "]"
-
-
-def recall(scope: Scope, query: Optional[str], *, k: Optional[int], query_embedding: Optional[Sequence[float]],
-           filters: Optional[Mapping[str, Any]], kinds: Optional[Sequence[str]], as_of: TimeLike,
-           weights: Optional[Mapping[str, Any]], read_only: Optional[bool], **levels: Optional[str]) -> Call:
-    f = dict(filters or {})
-    if kinds:
-        f["kinds"] = list(kinds)
-    return Call("agentmem_recall", {**scoped(scope, ALL_LEVELS, **levels), **clean(
-        query=query, k=k, query_embedding=_vec(query_embedding), filters=f or None, as_of=as_of,
-        weights=weights, read_only=read_only)}, _rows(RecallHit.from_row))
-
-
-def context(scope: Scope, query: Optional[str], *, token_budget: Optional[int], k: Optional[int],
-            query_embedding: Optional[Sequence[float]], filters: Optional[Mapping[str, Any]],
-            as_of: TimeLike, weights: Optional[Mapping[str, Any]], read_only: Optional[bool],
-            **levels: Optional[str]) -> Call:
-    return Call("agentmem_context", {**scoped(scope, ALL_LEVELS, **levels), **clean(
-        query=query, token_budget=token_budget, k=k, query_embedding=_vec(query_embedding), filters=filters,
-        as_of=as_of, weights=weights, read_only=read_only)}, lambda d: d or "")
-
-
-def ingest(scope: Scope, input: Optional[str], *, messages: Optional[Messages], source: Optional[Mapping[str, Any]],
-           observed_at: TimeLike, instructions: Optional[str], k_existing: Optional[int],
-           dry_run: Optional[bool], **levels: Optional[str]) -> Call:
-    if not input and not messages:
-        raise ValueError("ingest needs input text or messages")
-    return Call("agentmem_ingest", {**scoped(scope, ALL_LEVELS, **levels), **clean(
-        input=input, messages=as_messages(messages), source=source, observed_at=observed_at,
-        instructions=instructions, k_existing=k_existing, dry_run=dry_run)}, _rows(IngestAction.from_row))
-
-
-def enqueue(scope: Scope, input: Optional[str], *, messages: Optional[Messages], source: Optional[Mapping[str, Any]],
-            observed_at: TimeLike, instructions: Optional[str], not_before: TimeLike,
-            **levels: Optional[str]) -> Call:
-    if not input and not messages:
-        raise ValueError("enqueue needs input text or messages")
-    return Call("agentmem_enqueue", {**scoped(scope, ALL_LEVELS, **levels), **clean(
-        input=input, messages=as_messages(messages), source=source, observed_at=observed_at,
-        instructions=instructions, not_before=not_before)}, int)
-
-
-def update(id: int, content: str, *, metadata: Optional[Mapping[str, Any]], embedding: Optional[Sequence[float]],
-           importance: Optional[float], kind: Optional[str], entities: Optional[Sequence[Any]],
-           source: Optional[Mapping[str, Any]]) -> Call:
-    return Call("agentmem_update", clean(id=id, content=content, metadata=metadata, embedding=_vec(embedding),
-                                         importance=importance, kind=kind, entities=entities, source=source), int)
-
-
-def forget(id: int, hard: bool) -> Call:
-    return Call("agentmem_forget", clean(id=id, hard=hard or None), bool)
-
-
-def history(id: int) -> Call:
-    return Call("agentmem_history", {"id": id}, _rows(MemoryVersion.from_row))
-
-
-def entity(scope: Scope, name: str, *, kind: Optional[str], aliases: Optional[Sequence[str]],
-           metadata: Optional[Mapping[str, Any]], tenant_id: Optional[str]) -> Call:
-    return Call("agentmem_entity", {**scoped(scope, TENANT, tenant_id=tenant_id), **clean(
-        name=name, kind=kind, aliases=aliases, metadata=metadata)}, int)
-
-
-def link(scope: Scope, src: str, relation: str, dst: str, *, weight: Optional[float],
-         metadata: Optional[Mapping[str, Any]], src_kind: Optional[str], dst_kind: Optional[str],
-         source: Optional[Mapping[str, Any]], valid_from: TimeLike, tenant_id: Optional[str]) -> Call:
-    return Call("agentmem_link", {**scoped(scope, TENANT, tenant_id=tenant_id), **clean(
-        src=src, relation=relation, dst=dst, weight=weight, metadata=metadata, src_kind=src_kind,
-        dst_kind=dst_kind, source=source, valid_from=valid_from)}, int)
-
-
-def unlink(scope: Scope, src: str, relation: str, dst: str, *, tenant_id: Optional[str]) -> Call:
-    return Call("agentmem_unlink", {**scoped(scope, TENANT, tenant_id=tenant_id),
-                                    **clean(src=src, relation=relation, dst=dst)}, int)
-
-
-def queue_stats() -> Call:
-    return Call("agentmem_queue_stats", {}, QueueStats.from_rows)
-
-
-def process_queue(max_items: Optional[int], max_attempts: Optional[int], max_seconds: Optional[int]) -> Call:
-    return Call("agentmem_process_queue", clean(max_items=max_items, max_attempts=max_attempts,
-                                                max_seconds=max_seconds), _rows(ProcessedItem.from_row))
-
-
-def enqueue_from_traces(scope: Scope, *, idle: Interval, lookback: Interval, max_conversations: Optional[int],
-                        service_name: Optional[str], tenant_id: Optional[str]) -> Call:
-    return Call("agentmem_enqueue_from_traces", {**scoped(scope, TENANT, tenant_id=tenant_id), **clean(
-        idle=interval(idle), lookback=interval(lookback), max_conversations=max_conversations,
-        service_name=service_name)}, int)
 
 
 # ---------------------------------------------------------------- graph

@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "alohadb"
 dynamic = ["version"]
-description = "Client SDK and MCP server for AlohaDB: agent memory, Cypher graphs and agent traces over HTTP"
+description = "Client SDK and local dev CLI for AlohaDB: function calls, Cypher graphs and agent traces over HTTP"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
 authors = [{ name = "AlohaDB" }]
-keywords = ["alohadb", "postgresql", "agent memory", "mcp", "llm", "rag", "opentelemetry"]
+keywords = ["alohadb", "postgresql", "graph", "cypher", "opentelemetry"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -22,12 +22,10 @@ classifiers = [
 dependencies = ["httpx>=0.24,<1"]
 
 [project.optional-dependencies]
-mcp = ["mcp>=2,<3; python_version >= '3.10'"]
 cli = ["psycopg[binary]>=3.1,<4"]
 test = ["pytest>=7", "pytest-asyncio>=0.21"]
 
 [project.scripts]
-alohadb-mcp = "alohadb.mcp_server:main"
 alohadb = "alohadb.cli:main"
 
 [project.urls]

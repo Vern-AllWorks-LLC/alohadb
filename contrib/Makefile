@@ -36,7 +36,6 @@ SUBDIRS = \
 		pg_learned_stats \
 		pg_tiering \
 		pg_bitemporal \
-		pg_agentmem \
 		pg_embeddings \
 		pg_graph \
 		pg_lineage \
@@ -96,9 +95,9 @@ ALWAYS_SUBDIRS += xml2
 endif
 
 ifeq ($(with_libcurl),yes)
-SUBDIRS += pg_federated pg_nl2sql
+SUBDIRS += pg_federated
 else
-ALWAYS_SUBDIRS += pg_federated pg_nl2sql
+ALWAYS_SUBDIRS += pg_federated
 endif
 
 ifeq ($(with_selinux),yes)
