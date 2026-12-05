@@ -16,6 +16,8 @@
  */
 #include "postgres.h"
 
+#include <limits.h>
+
 #include <sys/stat.h>
 
 #include "access/xact.h"

@@ -20,6 +20,8 @@
  */
 #include "postgres.h"
 
+#include <limits.h>
+
 #ifdef HAVE_LIBZ
 #include <zlib.h>
 #endif
