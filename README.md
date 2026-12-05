@@ -1507,6 +1507,39 @@ SELECT * FROM pg_vault_list();
 
 **Use case:** Safely store API keys and credentials that other in-database extensions need at runtime.
 
+### `pg_postquantum` — Post-quantum cryptography
+
+ML-KEM key encapsulation (FIPS 203), ML-DSA signatures (FIPS 204) and public-key encryption of stored data that stays confidential when quantum computers can break today's elliptic curves and RSA. Data encrypted with classical public keys today can be recorded now and decrypted later ("harvest now, decrypt later"); `pq_encrypt` protects against that. Requires AlohaDB built with OpenSSL 3.5 or later (all release packages and the Docker image are); `pq_available()` tells. Trusted: database owners can install it.
+
+```sql
+CREATE EXTENSION pg_postquantum;
+
+-- Encrypt for a recipient: hybrid X25519 + ML-KEM-768 by default
+CREATE TABLE keys AS SELECT * FROM pq_kem_keypair();          -- public_key, private_key
+SELECT pq_encrypt('card 4111-...', public_key) FROM keys;      -- bytea envelope
+SELECT pq_decrypt_text(:envelope, private_key) FROM keys;
+
+-- Signatures
+SELECT * FROM pq_sign_keypair('ML-DSA-65');
+SELECT pq_sign(convert_to('payload', 'UTF8'), :private_key);
+SELECT pq_verify(convert_to('payload', 'UTF8'), :signature, :public_key);
+
+-- Raw KEM, to agree a 32-byte key with another program
+SELECT * FROM pq_kem_encapsulate(:public_key, 'ML-KEM-1024'); -- ciphertext, shared_secret
+SELECT pq_kem_decapsulate(:private_key, :ciphertext, 'ML-KEM-1024');
+```
+
+| Function | Algorithms (default first) |
+|---|---|
+| `pq_kem_keypair(alg)`, `pq_kem_encapsulate(public_key, alg)`, `pq_kem_decapsulate(private_key, ciphertext, alg)` | `X25519-ML-KEM-768`, `ML-KEM-768`, `ML-KEM-1024`, `ML-KEM-512` |
+| `pq_sign_keypair(alg)`, `pq_sign(message, private_key, alg)`, `pq_verify(message, signature, public_key, alg)` | `ML-DSA-65`, `ML-DSA-44`, `ML-DSA-87` |
+| `pq_encrypt(data, public_key)`, `pq_decrypt(data, private_key)`, `pq_decrypt_text(...)` | the key's: `X25519-ML-KEM-768`, `ML-KEM-768`, `ML-KEM-1024` |
+| `pq_public_key(private_key, alg)` | any of the above |
+
+`X25519-ML-KEM-768` combines ML-KEM-768 with X25519 using the X-Wing combiner (SHA3-256 over both shared secrets, the X25519 ciphertext and public key), so data stays protected as long as either algorithm holds. Keys are the raw FIPS encodings (hybrid: ML-KEM key followed by the 32-byte X25519 key). `pq_encrypt` encrypts with AES-256-GCM under a fresh key per message; the envelope is `PQE1`, a scheme byte, the KEM ciphertext, a 12-byte nonce, the ciphertext and a 16-byte tag, with everything before the nonce authenticated. Choose `ML-KEM-1024` / `ML-DSA-87` for CNSA 2.0. Private keys are as sensitive as passwords: keep them out of the database where possible (decrypt in the application), or store them with `pg_vault`. Tests: `contrib/pg_postquantum/sql`.
+
+**Use case:** Encrypt personal or regulated data so that recordings of the database, its backups or its replication stream can't be decrypted years from now, and sign records with signatures that will stay unforgeable.
+
 ### `pg_query_store` — Query store & index advisor
 
 Query Store with per-statement timing history plus an index advisor and unused-index detector.
@@ -1913,11 +1946,14 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ### 21.10.0 — December 2026
 
-**JavaScript edge functions and typed Parquet reads with pushdown.**
+**JavaScript edge functions, typed Parquet reads with pushdown, and post-quantum cryptography.**
 
 - **JavaScript functions and edge functions (`pg_js`):** a new trusted procedural language, `js`, on an embedded ES2023+ engine built from vendored source, with web-platform APIs (`Request`, `Response`, `Headers`, `URL`, `TextEncoder`, Web Crypto digests and HMAC, timers, `console`, `fetch()` restricted by `pg_js.fetch_allowed_hosts`), SQL access as the caller (``sql`...` `` and `db.query`), secrets (`env.get`), per-function-and-role cached contexts and heap, time and stack limits. `/functions/v1/<name>` passes JavaScript functions the full request (headers, URL, binary bodies) and sends the `Response` they return. `alohadb functions new|deploy|list|invoke|delete` manages `functions/<name>/index.js`. See `pg_js`.
 - **Typed Parquet reads (`pg_parquetio` 1.4):** the new `parquetio` foreign data wrapper and `read_parquet_typed()` query Parquet files (a file, a directory, a glob, hive-style `key=value` partitions, `https://` URLs and `s3://` objects) with real column types instead of `jsonb` rows: decimals, dates, times and timestamps in every unit, UUIDs, JSON, unsigned integers, lists as arrays and other nesting as `jsonb`, every common encoding (dictionary, RLE, DELTA_*, BYTE_STREAM_SPLIT, data page v2) and codec (Snappy, GZIP, ZSTD, LZ4). Only referenced columns are read; conditions skip row groups and pages by statistics and files by partition value, with results unchanged; estimates come from the file metadata; scans run in parallel over row groups; `EXPLAIN` shows files, row groups and pages read and skipped; `IMPORT FOREIGN SCHEMA` creates tables from the files. Remote files are read with HTTP range requests (S3 with AWS Signature V4, S3-compatible endpoints) and need `pg_parquetio.allowed_urls`. `write_parquet()` gains `gzip`, `zstd` and `lz4`, a `page_rows` argument and page indexes. `pg_parquetio.allowed_paths` prefixes now match whole path components (`/data` no longer allows `/data2`). See *Parquet foreign tables* under `pg_parquetio` and `bench/analytics` (Parquet variant of the analytics benchmark). Run `ALTER EXTENSION pg_parquetio UPDATE`.
-- **Upgrading:** a binary swap from 21.9. Run `ALTER EXTENSION pg_parquetio UPDATE` in each database that has it; `CREATE EXTENSION pg_js` to use JavaScript functions.
+- **Post-quantum cryptography (`pg_postquantum`):** a new trusted extension with ML-KEM key encapsulation (FIPS 203), ML-DSA signatures (FIPS 204) and `pq_encrypt`/`pq_decrypt`, public-key encryption of stored data with hybrid X25519 + ML-KEM-768 (X-Wing combiner) and AES-256-GCM, so data recorded today can't be decrypted later with a quantum computer. See `pg_postquantum`.
+- **Post-quantum TLS in the Linux packages:** the Linux release packages bundled Ubuntu 22.04's OpenSSL 3.0, which has no ML-KEM, so the hybrid `X25519MLKEM768` default of 21.9 fell back to X25519 there. They now bundle OpenSSL 3.5 LTS (3.5.10), and every package's smoke test checks that the server negotiates `X25519MLKEM768`. macOS, Windows and the Docker image already had OpenSSL 3.5 or later.
+- **`pgcrypto`:** `pgp_sym_encrypt` and `pgp_pub_encrypt` encrypt with AES-256 by default instead of AES-128 (Grover's algorithm halves the strength of symmetric keys against a quantum computer). Existing data decrypts as before; pass `cipher-algo=aes128` for the old behaviour.
+- **Upgrading:** a binary swap from 21.9. Run `ALTER EXTENSION pg_parquetio UPDATE` in each database that has it; `CREATE EXTENSION pg_js` to use JavaScript functions and `CREATE EXTENSION pg_postquantum` for post-quantum cryptography.
 
 ### 21.9.0 — December 2026
 

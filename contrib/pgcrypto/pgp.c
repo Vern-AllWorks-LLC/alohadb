@@ -37,7 +37,7 @@
 /*
  * Defaults.
  */
-static int	def_cipher_algo = PGP_SYM_AES_128;
+static int	def_cipher_algo = PGP_SYM_AES_256;
 static int	def_s2k_cipher_algo = -1;
 static int	def_s2k_mode = PGP_S2K_ISALTED;
 static int	def_s2k_count = -1;

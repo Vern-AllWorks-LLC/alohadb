@@ -1,0 +1,6 @@
+# pg_postquantum extension
+comment = 'post-quantum cryptography: ML-KEM, ML-DSA and hybrid encryption'
+default_version = '1.0'
+module_pathname = '$libdir/pg_postquantum'
+relocatable = true
+trusted = true
