@@ -77,6 +77,8 @@
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 #include "utils/varlena.h"
+#include "utils/json.h"
+#include "mb/pg_wchar.h"
 
 #include "pg_restapi.h"
 
@@ -777,6 +779,77 @@ restapi_req_header(RestApiRequest *req, const char *name)
 		return NULL;
 	}
 	return buf.data;
+}
+
+/*
+ * restapi_req_headers_json
+ *		Append all request headers to buf as a JSON object: names lower-cased,
+ *		repeated headers joined with ", ", headers whose lower-case name is in
+ *		skip (NULL-terminated) or whose value is not valid UTF-8 left out.
+ *		Only valid while the connection's read buffer is.
+ */
+void
+restapi_req_headers_json(RestApiRequest *req, StringInfo buf, const char *const *skip)
+{
+	const char *pos = req->hdr_start;
+	const char *hname;
+	const char *val;
+	int			name_len;
+	int			vlen;
+	int			n = 0;
+	char	  **names = NULL;
+	StringInfoData *vals = NULL;
+
+	if (pos != NULL && req->hdr_end != NULL)
+	{
+		int			cap = 16;
+
+		names = palloc(sizeof(char *) * cap);
+		vals = palloc(sizeof(StringInfoData) * cap);
+		while (next_header(&pos, req->hdr_end, &hname, &name_len, &val, &vlen))
+		{
+			char	   *lname = pnstrdup(hname, name_len);
+			bool		skipped = false;
+			int			i;
+
+			for (char *c = lname; *c; c++)
+				*c = pg_tolower((unsigned char) *c);
+			for (i = 0; skip && skip[i]; i++)
+				if (strcmp(lname, skip[i]) == 0)
+					skipped = true;
+			if (skipped || !pg_verify_mbstr(PG_UTF8, val, vlen, true))
+				continue;
+			for (i = 0; i < n; i++)
+				if (strcmp(names[i], lname) == 0)
+					break;
+			if (i < n)
+			{
+				appendStringInfoString(&vals[i], ", ");
+				appendBinaryStringInfo(&vals[i], val, vlen);
+				continue;
+			}
+			if (n == cap)
+			{
+				cap *= 2;
+				names = repalloc(names, sizeof(char *) * cap);
+				vals = repalloc(vals, sizeof(StringInfoData) * cap);
+			}
+			names[n] = lname;
+			initStringInfo(&vals[n]);
+			appendBinaryStringInfo(&vals[n], val, vlen);
+			n++;
+		}
+	}
+	appendStringInfoChar(buf, '{');
+	for (int i = 0; i < n; i++)
+	{
+		if (i > 0)
+			appendStringInfoString(buf, ", ");
+		escape_json(buf, names[i]);
+		appendStringInfoString(buf, ": ");
+		escape_json_with_len(buf, vals[i].data, vals[i].len);
+	}
+	appendStringInfoChar(buf, '}');
 }
 
 /* ----------------------------------------------------------------

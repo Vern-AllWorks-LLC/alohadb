@@ -1,0 +1,6 @@
+# pg_js extension
+comment = 'JavaScript procedural language (js) and edge-function runtime'
+default_version = '1.0'
+module_pathname = '$libdir/pg_js'
+relocatable = false
+superuser = true

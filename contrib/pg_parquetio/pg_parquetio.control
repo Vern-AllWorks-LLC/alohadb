@@ -1,4 +1,4 @@
-comment = 'AlohaDB Parquet, CSV, and JSON file reader; Parquet and Arrow IPC writer'
-default_version = '1.3'
+comment = 'AlohaDB Parquet, CSV, and JSON file reader; Parquet and Arrow IPC writer; typed Parquet foreign tables'
+default_version = '1.4'
 module_pathname = '$libdir/pg_parquetio'
 relocatable = false

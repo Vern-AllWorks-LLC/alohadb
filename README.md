@@ -572,19 +572,119 @@ SELECT * FROM ndarray_storage('temps');                                -- chunks
 
 **Use case:** Keep large scientific, imaging or ML feature arrays inside the database and compute slices and statistics where the data lives.
 
-### `pg_parquetio` — Parquet, CSV & JSON reader; Parquet & Arrow writer
+### `pg_parquetio` — Parquet, CSV & JSON reader; Parquet & Arrow writer; Parquet foreign tables
 
-Read Parquet, CSV and JSON files directly as sets of `jsonb` rows, and export any query straight to Parquet or a memory-mappable Arrow IPC file that ML dataloaders, dataframe libraries and lakehouse engines read without an ETL round trip. Writing requires `pg_write_server_files` and a directory listed in `pg_parquetio.allowed_paths`; `arrow_ipc_stream()` returns Arrow stream messages to the client instead.
+Read Parquet, CSV and JSON files directly, query Parquet files (local, HTTP(S) or S3) as typed tables with column and row-group skipping, and export any query straight to Parquet or a memory-mappable Arrow IPC file that ML dataloaders, dataframe libraries and lakehouse engines read without an ETL round trip. Writing requires `pg_write_server_files` and a directory listed in `pg_parquetio.allowed_paths`; `arrow_ipc_stream()` returns Arrow stream messages to the client instead.
 
 ```sql
 CREATE EXTENSION pg_parquetio;
-SELECT * FROM read_parquet('/data/sales.parquet');
+SELECT * FROM read_parquet('/data/sales.parquet');                 -- one jsonb per row
+SELECT * FROM read_parquet_typed('/data/sales.parquet')            -- typed rows, only these columns are read
+         AS t(id bigint, region text, amount numeric(12,2), sold_at timestamptz);
+SELECT * FROM parquet_schema('/data/sales.parquet');               -- columns and the types they read as
 SELECT * FROM read_csv('/data/import.csv', ',', true);
-SELECT write_parquet('SELECT id, ts, embedding FROM events', '/data/events.parquet', 'snappy');
+SELECT write_parquet('SELECT id, ts, embedding FROM events', '/data/events.parquet', 'zstd');
 SELECT write_arrow('SELECT id, embedding FROM items', '/data/items.arrow');
 ```
 
-**Use case:** Query files on disk in place, and hand query results to ML training and lakehouse tools as Parquet/Arrow without a separate ETL step.
+**Use case:** Query files on disk or in object storage in place, with the column types and data skipping of a columnar engine, and hand query results to ML training and lakehouse tools as Parquet/Arrow without a separate ETL step.
+
+#### Parquet foreign tables (`parquetio`)
+
+The `parquetio` foreign data wrapper (extension version 1.4) turns one Parquet file, a directory, a glob pattern, an S3 prefix or an HTTP(S) URL into a typed foreign table. `IMPORT FOREIGN SCHEMA` reads the schema from the (first) file; a directory without `table_name` gives one table per `*.parquet` file and per subdirectory.
+
+```sql
+CREATE SERVER parquet_files FOREIGN DATA WRAPPER parquetio;
+IMPORT FOREIGN SCHEMA ignored FROM SERVER parquet_files INTO public
+  OPTIONS (filename '/data/sales', table_name 'sales');           -- /data/sales/year=2024/region=eu/*.parquet
+CREATE FOREIGN TABLE events (id bigint, kind text, at timestamptz, tags text[])
+  SERVER parquet_files OPTIONS (filename '/data/events/**/*.parquet');
+SELECT region, sum(amount) FROM sales WHERE year = 2024 AND sold_at >= '2024-06-01' GROUP BY region;
+```
+
+- **Locations** (`filename`): a file; a directory (every `*.parquet` below it); a glob with `*` and `?` (within a path component), `[...]` and `**` (any number of directories); `s3://bucket/key`, `s3://bucket/prefix/` or an S3 glob; an `http://` / `https://` URL. Files and directories starting with `.` or `_` are ignored. All files must have the referenced columns.
+- **Hive partitions:** `key=value` directories become columns (`hive_partitioning` `'auto'` by default, `'true'`, `'false'`); `IMPORT` types them `bigint`, `date` or `text`, and `__HIVE_DEFAULT_PARTITION__` reads as NULL.
+- **Columns** are matched by name (exact, then case-insensitive); the column option `column_name` maps another name. A declared type other than the natural one below is converted with the usual cast.
+- **Types:**
+
+  | Parquet | PostgreSQL |
+  |---|---|
+  | BOOLEAN | `boolean` |
+  | INT32 / INT(8,16) signed, INT(8) unsigned | `integer` / `smallint` |
+  | INT(16) unsigned, INT(32) unsigned | `integer`, `bigint` |
+  | INT64, INT(64) unsigned | `bigint`, `numeric(20,0)` |
+  | FLOAT, DOUBLE, FLOAT16 | `real`, `double precision`, `real` |
+  | DECIMAL(p,s) on INT32 / INT64 / FIXED_LEN_BYTE_ARRAY / BYTE_ARRAY | `numeric(p,s)` |
+  | DATE | `date` |
+  | TIME (millis, micros, nanos) | `time` (nanoseconds truncated) |
+  | TIMESTAMP adjusted to UTC / local (millis, micros, nanos); legacy INT96 | `timestamptz` / `timestamp`; INT96 `timestamp` |
+  | STRING / UTF8, ENUM | `text` |
+  | JSON | `jsonb` |
+  | UUID | `uuid` |
+  | INTERVAL | `interval` |
+  | other BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY, BSON | `bytea` |
+  | LIST of a scalar (3-level or legacy repeated field) | array of the element type |
+  | structs, maps, lists of lists or structs | `jsonb` |
+
+- **Encodings and codecs:** PLAIN, PLAIN_DICTIONARY / RLE_DICTIONARY, RLE, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT; data pages v1 and v2; UNCOMPRESSED, SNAPPY, GZIP, ZSTD, LZ4 and LZ4_RAW (GZIP / ZSTD / LZ4 when the server is built with zlib / libzstd / liblz4). BROTLI, LZO and encrypted files are rejected with a clear error.
+
+#### Skipping data
+
+- **Projection:** only the column chunks of referenced columns are read; `count(*)` reads no column data at all.
+- **Conditions** `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (...)`, `IS [NOT] NULL` and boolean columns, compared with a constant, a parameter or an outer-query value, are checked against each row group's min/max/null-count statistics, against the page index (per-page statistics, written by `write_parquet` and most writers) to read only the pages that can match, and against hive partition values to skip whole files. Every condition is still checked on the rows returned, so skipping never changes results. It is conservative: text ranges are used only under the `C` collation (Parquet orders strings by bytes; equality works with any deterministic collation), `>` / `>=` on floating-point columns never skip (NaN sorts high in PostgreSQL but is not in Parquet statistics), and statistics with an unknown sort order, legacy statistics of strings and unsigned values, and truncated-statistics edge cases are handled as the format specification prescribes.
+- **Estimates:** row counts and sizes come from the file metadata (with row groups the constant conditions rule out subtracted), so joins plan sensibly without `ANALYZE`; `ANALYZE` samples rows for column statistics.
+- **Late materialization:** the scan evaluates the filter as soon as the columns it references are read and decodes the other columns only for rows that pass; pages of those columns without a passing row are never decoded.
+- **LIMIT:** the scan streams one row group at a time, so a `LIMIT` stops it after the first row group(s).
+- **Parallel scans** split the row groups of all files among the workers.
+- `EXPLAIN` shows what is read and skipped:
+
+```text
+-- the 2M-row analytics benchmark table (bench/analytics), 16 row groups
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT count(*) FROM hits
+  WHERE CounterID = 62 AND EventDate BETWEEN '2013-07-14' AND '2013-07-15';
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Foreign Scan on hits (actual rows=613490.00 loops=1)
+         Filter: ((eventdate >= '2013-07-14'::date) AND (eventdate <= '2013-07-15'::date) AND (counterid = 62))
+         Rows Removed by Filter: 606158
+         Parquet Location: /data/hits.parquet
+         Parquet Columns: eventdate, counterid
+         Parquet Filter: (eventdate >= '2013-07-14'::date), (eventdate <= '2013-07-15'::date), (counterid = 62)
+         Parquet Files: 1 read, 0 pruned
+         Parquet Row Groups: 10 read, 6 skipped by statistics, 0 by page index
+         Parquet Pages Skipped: 10
+```
+
+`SET pg_parquetio.enable_pushdown = off` (or `enable_page_index = off`) turns skipping off for comparisons.
+
+#### Remote files: HTTP(S) and S3
+
+Remote files are read with HTTP range requests (libcurl): the footer with one request for the file's tail, then only the column chunks (or pages) the query needs, with nearby ranges coalesced. Parsed footers are cached per session (`pg_parquetio.metadata_cache_entries`) and revalidated with one `HEAD` per statement (ETag / Last-Modified); local files by size and modification time. S3 requests are signed with AWS Signature Version 4; S3-compatible stores work with `endpoint` and `url_style`.
+
+```sql
+SET pg_parquetio.allowed_urls = 's3://lake/, https://data.example.org/';   -- superuser
+CREATE SERVER lake FOREIGN DATA WRAPPER parquetio
+  OPTIONS (region 'eu-north-1');                            -- endpoint 'https://objects.internal:9000', url_style 'path'
+CREATE USER MAPPING FOR analyst SERVER lake
+  OPTIONS (access_key_id '...', secret_access_key '...');  -- or OPTIONS (credential 'prod') from pg_objectstore
+CREATE FOREIGN TABLE trips (vendor int, fare numeric(10,2), pickup timestamp, day date)
+  SERVER lake OPTIONS (filename 's3://lake/trips/');       -- s3://lake/trips/day=2024-06-01/part-0.parquet ...
+SELECT * FROM read_parquet_typed('https://data.example.org/t.parquet') AS t(id int, name text);
+SELECT * FROM read_parquet_typed('s3://lake/t.parquet', '{"server": "lake"}') AS t(id int);
+```
+
+Server options: `region` (default `us-east-1`), `endpoint` (superuser only), `url_style` (`virtual` or `path`; path style is the default with an `endpoint`), `credential`. User mapping options: `access_key_id`, `secret_access_key`, `session_token`, `credential` (a label registered with `objectstore_credential_register()` of `pg_objectstore`, read with the querying user's privileges). Without credentials requests are unsigned (public buckets). The functions take the same settings in their `options` argument (`server`, `credential`, `region`, `url_style`, `endpoint`, `hive_partitioning`).
+
+#### Security
+
+- **Local files:** every file read must lie in `pg_parquetio.allowed_paths` (superuser setting; prefixes now match whole path components, and symbolic links are resolved first).
+- **Remote files:** nothing is fetched unless the URL starts with an entry of `pg_parquetio.allowed_urls` (superuser setting, empty by default; `*` allows all). For S3 with an `endpoint`, the endpoint URL must be allowed too. Only `http` and `https` are used, redirects are not followed, connections time out after `pg_parquetio.remote_timeout` seconds without progress (default 30), `pg_parquetio.remote_max_mb` caps the bytes one scan reads, and `pg_parquetio.max_footer_mb` caps metadata size. Cancelling a query interrupts a transfer.
+- **Who can read what:** as with `file_fdw`, only superusers and members of `pg_read_server_files` may set a foreign table's `filename` (or `IMPORT FOREIGN SCHEMA`); other roles read the tables they are granted `SELECT` on. `read_parquet_typed()` / `parquet_schema()` on a remote location also need superuser or `pg_read_server_files` (and `USAGE` on a `server` they name). Credentials live in user mappings (visible only to their user and superusers) or in `pg_objectstore`'s credential table; they are never written to the log, and signed query strings are not shown in messages.
+
+#### Writing Parquet
+
+`write_parquet(query, path, compression, row_group_rows, page_rows)` writes `snappy` (default), `gzip`, `zstd`, `lz4` (LZ4_RAW) or `none` pages of at most `page_rows` rows (default 20000), with column statistics and a page index (ColumnIndex and OffsetIndex) for page-level skipping by any reader.
+
+**Tests:** `meson test --suite pg_parquetio` (regression tests on committed files from `data/gen_testfiles.py` covering every encoding, codec, logical type, nesting and statistics edge case); remote reads: `contrib/pg_parquetio/test_remote/test_remote.sh <port>` against a local HTTP / S3 fake that verifies SigV4 and counts the bytes transferred (optionally repeated against a second S3 emulator with request authentication).
 
 ### `pg_objectstore` — S3, GCS & Azure storage
 
@@ -762,7 +862,20 @@ pg_restapi.jwt_aud = 'my-api'                               # recommended when t
 - **SQL:** `pg_restapi_jwt_verify(token)` accepts these tokens too. `pg_restapi_jwt_verify_jwks(token, jwks)` checks a token's signature, `exp` and `nbf` against a key set given as `jsonb` and returns the claims, leaving the other checks to the caller. pg_auth uses it for `signInWithIdToken`.
 - HS256 and public-key tokens can be used side by side. Public-key tokens need AlohaDB built with OpenSSL, which every release build is. Tests: `contrib/pg_restapi/test_jwks_http.py`.
 
-**Functions.** `/functions/v1/<name>` calls `<functions_schema>.<name>(request jsonb)` as the caller's role, with dashes in `<name>` turned into underscores. The function can be written in SQL, PL/pgSQL or Python (`pg_python`). The `request` argument holds `method`, `path`, `query`, `headers.content-type`, `body` (JSON or text), `claims` and `role`. The return type decides the response: `jsonb`/`json` gives JSON, `text` gives plain text, `bytea` gives binary, and `void` gives 204. Return `pg_restapi_http_response` (`status`, `headers`, `body`) to choose the status and Content-Type yourself.
+**Functions.** `/functions/v1/<name>` calls `<functions_schema>.<name>(request jsonb)` as the caller's role, with dashes in `<name>` turned into underscores. The function can be written in SQL, PL/pgSQL, Python (`pg_python`) or JavaScript (`pg_js`, see below). The `request` argument holds `method`, `path`, `query`, `headers.content-type`, `body` (JSON or text), `claims` and `role`. The return type decides the response: `jsonb`/`json` gives JSON, `text` gives plain text, `bytea` gives binary, and `void` gives 204. Return `pg_restapi_http_response` (`status`, `headers`, `body`) to choose the status and Content-Type yourself.
+
+**JavaScript edge functions.** A function in language `js` gets a fuller `request`: `headers` holds every request header except the credentials the server consumed (`Authorization`, `apikey`, `X-PG-Role`, `Proxy-Authorization`), plus `url` (the full request URL), `rawQuery` and, for a body that is not text, `bodyBase64` (with `body` null). Written as a module, its default export receives a web-platform `Request` and returns a `Response`, whose status, headers (except hop-by-hop, `Content-Length` and CORS headers, which the server sets) and bytes are sent as they are. `alohadb functions new|deploy|list|invoke|delete` manages them from `functions/<name>/index.js`. An exception that escapes the function gives 500 `{"error": "internal error"}` (the message goes to the server log); SQL errors keep their usual status.
+
+```js
+// functions/hello/index.js -- alohadb functions deploy hello
+export default {
+  async fetch(req, env, ctx) {
+    const { name } = await req.json();
+    const [row] = await sql`select count(*)::int as n from notes where owner = ${ctx.claims.sub}`;
+    return Response.json({ hello: name, notes: row.n }, { headers: { 'cache-control': 'no-store' } });
+  },
+};
+```
 
 ```sql
 CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
@@ -770,7 +883,7 @@ CREATE FUNCTION functions.hello(request jsonb) RETURNS jsonb LANGUAGE sql
 -- client.functions.invoke('hello', { body: { name: 'Ada' } })
 ```
 
-**Migrations and types.** The `alohadb` command (`pip install "alohadb[cli]"`, see `clients/python`) applies SQL migrations with checksums (`alohadb migration new|up|status|repair`), writes a migration from the differences between a database and the migrations (`alohadb db diff`, a catalog-based diff through a temporary shadow database) and deploys pending migrations to another database (`alohadb db push [--dry-run]`). It also generates the `Database` TypeScript type for `createClient<Database>()` (`alohadb gen types typescript`) and signs keys (`alohadb gen keys`).
+**Migrations and types.** The `alohadb` command (`pip install "alohadb[cli]"`, see `clients/python`) applies SQL migrations with checksums (`alohadb migration new|up|status|repair`), writes a migration from the differences between a database and the migrations (`alohadb db diff`, a catalog-based diff through a temporary shadow database) and deploys pending migrations to another database (`alohadb db push [--dry-run]`). It also generates the `Database` TypeScript type for `createClient<Database>()` (`alohadb gen types typescript`), signs keys (`alohadb gen keys`) and deploys JavaScript edge functions (`alohadb functions new|deploy|list|invoke|delete`).
 
 **Container image and local stack.** `docker/Dockerfile` builds an AlohaDB image from the source tree (released as `ghcr.io/vern-allworks-llc/alohadb`); its entrypoint initializes the database on first start and can enable this backend (`ALOHADB_AUTH=on`, `ALOHADB_STORAGE=on`, `ALOHADB_REALTIME=on`, `ALOHADB_JWT_SECRET`). `docker/compose.yaml`, or `alohadb start|status|stop` with docker or podman, runs a local development stack with SQL on port 54320 and this HTTP API on port 8432. See `docker/README.md`.
 
@@ -1394,6 +1507,39 @@ SELECT * FROM pg_vault_list();
 
 **Use case:** Safely store API keys and credentials that other in-database extensions need at runtime.
 
+### `pg_postquantum` — Post-quantum cryptography
+
+ML-KEM key encapsulation (FIPS 203), ML-DSA signatures (FIPS 204) and public-key encryption of stored data that stays confidential when quantum computers can break today's elliptic curves and RSA. Data encrypted with classical public keys today can be recorded now and decrypted later ("harvest now, decrypt later"); `pq_encrypt` protects against that. Requires AlohaDB built with OpenSSL 3.5 or later (all release packages and the Docker image are); `pq_available()` tells. Trusted: database owners can install it.
+
+```sql
+CREATE EXTENSION pg_postquantum;
+
+-- Encrypt for a recipient: hybrid X25519 + ML-KEM-768 by default
+CREATE TABLE keys AS SELECT * FROM pq_kem_keypair();          -- public_key, private_key
+SELECT pq_encrypt('card 4111-...', public_key) FROM keys;      -- bytea envelope
+SELECT pq_decrypt_text(:envelope, private_key) FROM keys;
+
+-- Signatures
+SELECT * FROM pq_sign_keypair('ML-DSA-65');
+SELECT pq_sign(convert_to('payload', 'UTF8'), :private_key);
+SELECT pq_verify(convert_to('payload', 'UTF8'), :signature, :public_key);
+
+-- Raw KEM, to agree a 32-byte key with another program
+SELECT * FROM pq_kem_encapsulate(:public_key, 'ML-KEM-1024'); -- ciphertext, shared_secret
+SELECT pq_kem_decapsulate(:private_key, :ciphertext, 'ML-KEM-1024');
+```
+
+| Function | Algorithms (default first) |
+|---|---|
+| `pq_kem_keypair(alg)`, `pq_kem_encapsulate(public_key, alg)`, `pq_kem_decapsulate(private_key, ciphertext, alg)` | `X25519-ML-KEM-768`, `ML-KEM-768`, `ML-KEM-1024`, `ML-KEM-512` |
+| `pq_sign_keypair(alg)`, `pq_sign(message, private_key, alg)`, `pq_verify(message, signature, public_key, alg)` | `ML-DSA-65`, `ML-DSA-44`, `ML-DSA-87` |
+| `pq_encrypt(data, public_key)`, `pq_decrypt(data, private_key)`, `pq_decrypt_text(...)` | the key's: `X25519-ML-KEM-768`, `ML-KEM-768`, `ML-KEM-1024` |
+| `pq_public_key(private_key, alg)` | any of the above |
+
+`X25519-ML-KEM-768` combines ML-KEM-768 with X25519 using the X-Wing combiner (SHA3-256 over both shared secrets, the X25519 ciphertext and public key), so data stays protected as long as either algorithm holds. Keys are the raw FIPS encodings (hybrid: ML-KEM key followed by the 32-byte X25519 key). `pq_encrypt` encrypts with AES-256-GCM under a fresh key per message; the envelope is `PQE1`, a scheme byte, the KEM ciphertext, a 12-byte nonce, the ciphertext and a 16-byte tag, with everything before the nonce authenticated. Choose `ML-KEM-1024` / `ML-DSA-87` for CNSA 2.0. Private keys are as sensitive as passwords: keep them out of the database where possible (decrypt in the application), or store them with `pg_vault`. Tests: `contrib/pg_postquantum/sql`.
+
+**Use case:** Encrypt personal or regulated data so that recordings of the database, its backups or its replication stream can't be decrypted years from now, and sign records with signatures that will stay unforgeable.
+
 ### `pg_query_store` — Query store & index advisor
 
 Query Store with per-statement timing history plus an index advisor and unused-index detector.
@@ -1516,6 +1662,30 @@ SELECT python_exec('normalize', '{"value":"  Hello "}');
 **Use case:** Register and version reusable Python transforms and call them from SQL.
 
 **Tip:** The `xue` modules are available to PL/Python and `pg_python` code, e.g. `from xue.units import meters` or `from xue.secret import Secret`. Xue's opt-in startup features follow the server's environment: setting `XUE_STRICT=1` for the server process (for example in its systemd unit) turns on runtime type checking of annotated Python functions.
+
+### `pg_js` — JavaScript functions and edge functions
+
+A trusted procedural language, `js`, on an embedded ES2023+ JavaScript engine built from vendored source (MIT licence, see `NOTICE`), with the web-platform APIs edge functions use: `Request`, `Response`, `Headers`, `URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `Blob`, `FormData` (URL-encoded), `AbortController`, `crypto.getRandomValues`/`randomUUID`/`subtle.digest`/HMAC `subtle.sign`/`verify`, `atob`/`btoa`, `structuredClone`, `setTimeout`/`setInterval`, `queueMicrotask`, `console.*` (to the server log at `pg_js.console_level`, default `log`) and `fetch()`. A function body is either the statements of an async function whose parameters are the SQL arguments (named, or `$1`, `$2`, ...), or an ES module whose default export is a function or an object with a `fetch(request, env, ctx)` method; a module function declared `(request jsonb)` is an edge function (see *JavaScript edge functions* under `pg_restapi`). Promises, timers and microtasks run to completion before the call returns.
+
+```sql
+CREATE EXTENSION pg_js;
+CREATE FUNCTION add(a int, b int) RETURNS int LANGUAGE js AS $$ return a + b $$;
+CREATE FUNCTION active_titles(min_votes int) RETURNS SETOF text LANGUAGE js AS $$
+  const rows = await sql`select title from posts where votes >= ${min_votes}`;
+  return rows.map((r) => r.title.toUpperCase());
+$$;
+CREATE FUNCTION stamp() RETURNS trigger LANGUAGE js AS $$ NEW.updated_by = TG.op + ' by ' + (await sql`select current_user u`)[0].u $$;
+DO $$ console.log(new URL('/a?b=1', 'https://example.com').href) $$ LANGUAGE js;
+```
+
+- **Values.** `boolean`, numbers (`bigint` beyond 2^53 as `BigInt`), `numeric` (as a number; return a string for exact values), text types, `json`/`jsonb` (parsed), `bytea` (`Uint8Array`), `date`/`timestamp`/`timestamptz` (`Date`; `timestamp` is read as UTC), arrays (nested), composite types (objects) and `NULL` (`null`) convert both ways; other types arrive as their text form and can be returned as strings. Set-returning functions return an array or any iterable; triggers get `NEW`, `OLD` and `TG` (`op`, `when`, `level`, `name`, `table`, `schema`, `args`) and return a row object, `null` (skip) or nothing (keep `NEW`, changes included). `DO` blocks and polymorphic and `VARIADIC` arguments work.
+- **SQL.** ``sql`select ... ${value}` `` (an array of row objects, with `count` and `command`) and `db.query(text, params)` (`{rows, rowCount, command}`) run parameterised statements with the caller's privileges and row-level security; parameter types are inferred like `PREPARE`. Each statement runs in a subtransaction, so a failed one throws a catchable `SqlError` (`sqlstate`, `detail`, `hint`) and rolls back alone. `STABLE` functions are read-only.
+- **Secrets.** `env.get(name)` (or `env.NAME`) reads `pg_js_env`, filled with `pg_js_env_set(name, value)` or `pg_js_env_set_vault(name, vault_key)` (the value stays encrypted in `pg_vault`). A function reads secrets with its owner's privileges: grant `SELECT` on `pg_js_env` to the roles that deploy functions; callers need no access, and nobody else can read the table.
+- **`fetch()`.** Outbound HTTP/HTTPS through libcurl, off by default: `pg_js.fetch_allowed_hosts` (superuser) lists `host`, `host:port`, `*.domain` or `*`, checked again on every redirect. `pg_js.fetch_timeout` (default 10s, also capped by the time left) and `pg_js.fetch_max_bytes` (default 10MB) bound each request. It is synchronous underneath: concurrent `fetch()` calls run one after another. Bodies are buffered (no streams). Builds without libcurl throw on `fetch()`.
+- **Isolation and limits.** No file system, process, environment or module loading (`import` of anything fails). Each function gets one engine context per calling role, cached in the server process (`pg_js.max_contexts`, default 32 per process; `pg_js_contexts()` lists them, `pg_js_reset()` drops them): module-level state survives between calls of the same role in the same process, never across roles or functions, so do not keep per-user data in globals (many end users share the `authenticated` role); `pg_js.context_reuse = off` gives every call a fresh context. Each context's heap is limited by `pg_js.memory_limit` (default 64MB, superuser) and each call's time by `pg_js.time_limit` (default 10s, capped by the superuser setting `pg_js.max_time_limit`); query cancel and `statement_timeout` also stop a running script, and none of these can be caught by the script. The engine stack gets what the kernel stack limit leaves above `max_stack_depth`. A context is rebuilt after an error escapes a call, and when the function is replaced.
+- **Trusted.** Any role with `USAGE` on the language may create functions: code can only reach SQL as the caller, the hosts a superuser allowed and the secrets its owner may read.
+
+**Use case:** Webhooks, request validation, signature checks (`crypto.subtle`), response shaping and calls to external APIs next to the data, written in the language of the client.
 
 ### `pg_codefs` — Versioned virtual filesystem
 
@@ -1773,6 +1943,17 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### 21.10.0 — December 2026
+
+**JavaScript edge functions, typed Parquet reads with pushdown, and post-quantum cryptography.**
+
+- **JavaScript functions and edge functions (`pg_js`):** a new trusted procedural language, `js`, on an embedded ES2023+ engine built from vendored source, with web-platform APIs (`Request`, `Response`, `Headers`, `URL`, `TextEncoder`, Web Crypto digests and HMAC, timers, `console`, `fetch()` restricted by `pg_js.fetch_allowed_hosts`), SQL access as the caller (``sql`...` `` and `db.query`), secrets (`env.get`), per-function-and-role cached contexts and heap, time and stack limits. `/functions/v1/<name>` passes JavaScript functions the full request (headers, URL, binary bodies) and sends the `Response` they return. `alohadb functions new|deploy|list|invoke|delete` manages `functions/<name>/index.js`. See `pg_js`.
+- **Typed Parquet reads (`pg_parquetio` 1.4):** the new `parquetio` foreign data wrapper and `read_parquet_typed()` query Parquet files (a file, a directory, a glob, hive-style `key=value` partitions, `https://` URLs and `s3://` objects) with real column types instead of `jsonb` rows: decimals, dates, times and timestamps in every unit, UUIDs, JSON, unsigned integers, lists as arrays and other nesting as `jsonb`, every common encoding (dictionary, RLE, DELTA_*, BYTE_STREAM_SPLIT, data page v2) and codec (Snappy, GZIP, ZSTD, LZ4). Only referenced columns are read; conditions skip row groups and pages by statistics and files by partition value, with results unchanged; estimates come from the file metadata; scans run in parallel over row groups; `EXPLAIN` shows files, row groups and pages read and skipped; `IMPORT FOREIGN SCHEMA` creates tables from the files. Remote files are read with HTTP range requests (S3 with AWS Signature V4, S3-compatible endpoints) and need `pg_parquetio.allowed_urls`. `write_parquet()` gains `gzip`, `zstd` and `lz4`, a `page_rows` argument and page indexes. `pg_parquetio.allowed_paths` prefixes now match whole path components (`/data` no longer allows `/data2`). See *Parquet foreign tables* under `pg_parquetio` and `bench/analytics` (Parquet variant of the analytics benchmark). Run `ALTER EXTENSION pg_parquetio UPDATE`.
+- **Post-quantum cryptography (`pg_postquantum`):** a new trusted extension with ML-KEM key encapsulation (FIPS 203), ML-DSA signatures (FIPS 204) and `pq_encrypt`/`pq_decrypt`, public-key encryption of stored data with hybrid X25519 + ML-KEM-768 (X-Wing combiner) and AES-256-GCM, so data recorded today can't be decrypted later with a quantum computer. See `pg_postquantum`.
+- **Post-quantum TLS in the Linux packages:** the Linux release packages bundled Ubuntu 22.04's OpenSSL 3.0, which has no ML-KEM, so the hybrid `X25519MLKEM768` default of 21.9 fell back to X25519 there. They now bundle OpenSSL 3.5 LTS (3.5.10), and every package's smoke test checks that the server negotiates `X25519MLKEM768`. macOS, Windows and the Docker image already had OpenSSL 3.5 or later.
+- **`pgcrypto`:** `pgp_sym_encrypt` and `pgp_pub_encrypt` encrypt with AES-256 by default instead of AES-128 (Grover's algorithm halves the strength of symmetric keys against a quantum computer). Existing data decrypts as before; pass `cipher-algo=aes128` for the old behaviour.
+- **Upgrading:** a binary swap from 21.9. Run `ALTER EXTENSION pg_parquetio UPDATE` in each database that has it; `CREATE EXTENSION pg_js` to use JavaScript functions and `CREATE EXTENSION pg_postquantum` for post-quantum cryptography.
 
 ### 21.9.0 — December 2026
 

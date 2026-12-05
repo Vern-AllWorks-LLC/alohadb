@@ -17,7 +17,7 @@ docker run -d --name alohadb -e ALOHADB_PASSWORD=secret -p 5432:5432 -v alohadb-
 psql postgresql://postgres:secret@localhost:5432/postgres
 ```
 
-Released images: `ghcr.io/vern-allworks-llc/alohadb:<version>` (for example `21.9.0`), `:<major>.<minor>` and `:latest`, for linux/amd64 and linux/arm64.
+Released images: `ghcr.io/vern-allworks-llc/alohadb:<version>` (for example `21.10.0`), `:<major>.<minor>` and `:latest`, for linux/amd64 and linux/arm64.
 
 **Build.** The first stage (Debian `trixie-slim`) installs the build dependencies, fetches the Xue CPython 3.15 runtime used by the release packages (pinned version and SHA-256, per architecture) and builds with meson and ninja using the release options: OpenSSL, libxml2, libcurl, ICU, LZ4, Zstandard, zlib, readline, PL/Python, and the image codecs of the Storage API (libpng, libjpeg-turbo, libwebp). All of `contrib/` is built, so every AlohaDB extension is in the image. Build arguments: `DEBIAN_RELEASE` (default `trixie`), `XUE_VERSION` and its checksums. The build takes a while (the whole server and all extensions); the CI workflow caches layers.
 

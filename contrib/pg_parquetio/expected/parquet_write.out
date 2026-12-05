@@ -7,7 +7,7 @@ ALTER EXTENSION pg_parquetio UPDATE;
 SELECT extversion FROM pg_extension WHERE extname = 'pg_parquetio';
  extversion 
 ------------
- 1.3
+ 1.4
 (1 row)
 
 SELECT proname, pg_get_function_arguments(oid) AS args,
@@ -16,14 +16,14 @@ FROM pg_proc
 WHERE proname IN ('write_parquet', 'write_arrow', 'arrow_ipc_stream',
                   'read_parquet', 'read_csv', 'read_json')
 ORDER BY proname;
-     proname      |                                                 args                                                  |   result    | proisstrict 
-------------------+-------------------------------------------------------------------------------------------------------+-------------+-------------
- arrow_ipc_stream | query text, batch_rows integer DEFAULT 65536                                                          | SETOF bytea | t
- read_csv         | file_path text, delimiter text DEFAULT ','::text, has_header boolean DEFAULT true                     | SETOF jsonb | f
- read_json        | file_path text                                                                                        | SETOF jsonb | f
- read_parquet     | file_path text, options jsonb DEFAULT '{}'::jsonb                                                     | SETOF jsonb | t
- write_arrow      | query text, path text, batch_rows integer DEFAULT 65536                                               | bigint      | t
- write_parquet    | query text, path text, compression text DEFAULT 'snappy'::text, row_group_rows integer DEFAULT 131072 | bigint      | t
+     proname      |                                                                  args                                                                  |   result    | proisstrict 
+------------------+----------------------------------------------------------------------------------------------------------------------------------------+-------------+-------------
+ arrow_ipc_stream | query text, batch_rows integer DEFAULT 65536                                                                                           | SETOF bytea | t
+ read_csv         | file_path text, delimiter text DEFAULT ','::text, has_header boolean DEFAULT true                                                      | SETOF jsonb | f
+ read_json        | file_path text                                                                                                                         | SETOF jsonb | f
+ read_parquet     | file_path text, options jsonb DEFAULT '{}'::jsonb                                                                                      | SETOF jsonb | t
+ write_arrow      | query text, path text, batch_rows integer DEFAULT 65536                                                                                | bigint      | t
+ write_parquet    | query text, path text, compression text DEFAULT 'snappy'::text, row_group_rows integer DEFAULT 131072, page_rows integer DEFAULT 20000 | bigint      | t
 (6 rows)
 
 SET pg_parquetio.allowed_paths = '/tmp';
@@ -237,9 +237,9 @@ ORDER BY ord;
 -- -----------------------------------------------------------------------
 -- Errors
 -- -----------------------------------------------------------------------
-SELECT write_parquet('SELECT 1', :'f_fail', 'zstd');
-ERROR:  unsupported Parquet compression "zstd"
-HINT:  Supported values are "snappy" and "none".
+SELECT write_parquet('SELECT 1', :'f_fail', 'brotli');
+ERROR:  unsupported Parquet compression "brotli"
+HINT:  Supported values are "snappy", "gzip", "zstd", "lz4" and "none" (depending on the libraries the server is built with).
 SELECT write_parquet('SELECT 1', :'f_fail', 'snappy', 0);
 ERROR:  row_group_rows must be at least 1
 SELECT write_arrow('SELECT 1', :'f_fail', 0);

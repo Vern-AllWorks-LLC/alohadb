@@ -211,6 +211,8 @@ extern bool http_parse_request(const char *raw, int raw_len,
 extern char *http_format_response(RestApiResponse *resp, int keepalive_secs, int *out_len);
 extern char *http_header_value(RestApiRequest *req, const char *name);
 extern char *restapi_req_header(RestApiRequest *req, const char *name);
+extern void restapi_req_headers_json(RestApiRequest *req, StringInfo buf,
+									 const char *const *skip);
 
 /* ----------------------------------------------------------------
  * Handler layer (restapi_handler.c)

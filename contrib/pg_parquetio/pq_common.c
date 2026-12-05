@@ -365,6 +365,19 @@ tw_list_i32(ThriftWriter *w, int32 v)
 }
 
 void
+tw_list_i64(ThriftWriter *w, int64 v)
+{
+	tw_zigzag(w->buf, v);
+}
+
+void
+tw_list_bool(ThriftWriter *w, bool v)
+{
+	/* booleans inside containers are one byte: 1 true, 2 false */
+	appendStringInfoChar(w->buf, v ? 1 : 2);
+}
+
+void
 tw_list_binary(ThriftWriter *w, const char *data, int len)
 {
 	tw_varint(w->buf, (uint64) len);

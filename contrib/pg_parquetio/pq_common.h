@@ -58,9 +58,21 @@
 #define PQ_ENC_RLE				3
 #define PQ_ENC_RLE_DICTIONARY	8
 
+#define PQ_ENC_BIT_PACKED		4
+#define PQ_ENC_DELTA_BINARY_PACKED 5
+#define PQ_ENC_DELTA_LENGTH_BYTE_ARRAY 6
+#define PQ_ENC_DELTA_BYTE_ARRAY	7
+#define PQ_ENC_BYTE_STREAM_SPLIT 9
+
 /* Compression codecs */
 #define PQ_CODEC_UNCOMPRESSED	0
 #define PQ_CODEC_SNAPPY			1
+#define PQ_CODEC_GZIP			2
+#define PQ_CODEC_LZO			3
+#define PQ_CODEC_BROTLI			4
+#define PQ_CODEC_LZ4			5	/* deprecated, framed */
+#define PQ_CODEC_ZSTD			6
+#define PQ_CODEC_LZ4_RAW		7
 
 /* Page types */
 #define PQ_PAGE_DATA			0
@@ -124,6 +136,8 @@ extern void tw_field_struct_begin(ThriftWriter *w, int fid);
 extern void tw_field_list_begin(ThriftWriter *w, int fid, int elemtype, int count);
 extern void tw_list_struct_begin(ThriftWriter *w);
 extern void tw_list_i32(ThriftWriter *w, int32 v);
+extern void tw_list_i64(ThriftWriter *w, int64 v);
+extern void tw_list_bool(ThriftWriter *w, bool v);
 extern void tw_list_binary(ThriftWriter *w, const char *data, int len);
 extern void tw_struct_end(ThriftWriter *w);
 
@@ -136,5 +150,17 @@ extern bool snappy_uncompressed_length(const uint8 *src, size_t src_len,
 extern bool snappy_decompress(const uint8 *src, size_t src_len,
 							  uint8 *dst, size_t dst_len);
 extern void snappy_compress(const uint8 *src, size_t src_len, StringInfo dst);
+
+/* ----------------------------------------------------------------
+ * Codec dispatch (pq_codec.c)
+ * ----------------------------------------------------------------
+ */
+extern const char *pq_codec_name(int codec);
+extern bool pq_codec_supported(int codec);
+extern void pq_decompress(int codec, const uint8 *src, size_t src_len,
+						  uint8 *dst, size_t dst_len);
+extern void pq_compress(int codec, const uint8 *src, size_t src_len,
+						StringInfo dst);
+extern int	pq_codec_from_name(const char *name);
 
 #endif							/* PQ_COMMON_H */

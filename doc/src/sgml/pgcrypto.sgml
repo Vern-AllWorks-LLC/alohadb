@@ -814,7 +814,7 @@ pgp_sym_encrypt(data, psw, 'compress-algo=1, cipher-algo=aes256')
    </para>
 <literallayout>
 Values: bf, aes128, aes192, aes256, 3des, cast5
-Default: aes128
+Default: aes256 (aes128 before AlohaDB 21.10)
 Applies to: pgp_sym_encrypt, pgp_pub_encrypt
 </literallayout>
   </sect4>

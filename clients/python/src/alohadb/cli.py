@@ -13,6 +13,13 @@
                                               and the migrations do not
     alohadb db push [--db-url URL] [--dry-run]
                                               apply pending migrations to a database
+    alohadb functions new <name>              create functions/<name>/index.js
+    alohadb functions deploy [<name> ...]     create or replace the JavaScript edge functions
+                                              (all of functions/*/index.js by default)
+    alohadb functions list                    list the functions served at /functions/v1
+    alohadb functions invoke <name> [--data JSON] [--method M] [--path P]
+                                              call a function through SQL, without HTTP
+    alohadb functions delete <name>           drop a function
 
 The database connection comes from --db, ALOHADB_DB_URL or DATABASE_URL
 (a libpq connection string or postgresql:// URL).  Needs the "cli" extra:
@@ -609,6 +616,174 @@ def db_push(args: argparse.Namespace) -> int:
     return _apply_pending(conn, Path(args.dir), args.dry_run, target=f" to {_describe(conn)}")
 
 
+# ---------------------------------------------------------------- edge functions
+
+FUNCTION_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*$")
+
+FUNCTION_TEMPLATE = """\
+// {name}: an edge function, served at /functions/v1/{name}
+// (deploy with: alohadb functions deploy {name})
+//
+// The handler gets a web-platform Request, the env object (env.get(name)
+// reads a secret from pg_js_env) and a context with the caller's JWT
+// claims and role.  sql`...` and db.query() run SQL as the caller.
+export default {{
+  async fetch(req, env, ctx) {{
+    const {{ name = 'world' }} = req.method === 'POST' ? await req.json() : {{}};
+    return Response.json({{ message: `Hello ${{name}}!`, user: ctx.claims.sub ?? null }});
+  }},
+}};
+"""
+
+
+def _qi(name: str) -> str:
+    """A SQL identifier, quoted unless it is a plain lower-case name."""
+    if re.match(r"^[a-z_][a-z0-9_]*$", name):
+        return name
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _function_ident(name: str) -> str:
+    """The SQL name of a function: the URL name with dashes as underscores."""
+    if not FUNCTION_NAME_RE.match(name) or len(name) > 63:
+        raise CliError(f"invalid function name {name!r}: letters, digits, '_' and '-' only, "
+                       "starting with a letter or '_'")
+    return name.replace("-", "_")
+
+
+def _dollar_quote(body: str) -> str:
+    """A dollar-quote tag that does not occur in body."""
+    tag = "$js$"
+    n = 0
+    while tag in body:
+        n += 1
+        tag = f"$js{n}$"
+    return tag
+
+
+def function_sql(name: str, source: str, schema: str = "functions") -> str:
+    """CREATE OR REPLACE FUNCTION for an edge function's source."""
+    q = _dollar_quote(source)
+    return (f"CREATE OR REPLACE FUNCTION {_qi(schema)}.{_qi(_function_ident(name))}(request jsonb)\n"
+            f"RETURNS jsonb LANGUAGE js\nAS {q}\n{source}{'' if source.endswith(chr(10)) else chr(10)}{q}")
+
+
+def functions_new(args: argparse.Namespace) -> int:
+    _function_ident(args.name)
+    path = Path(args.dir) / args.name / "index.js"
+    if path.exists():
+        raise CliError(f"{path} already exists")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(FUNCTION_TEMPLATE.format(name=args.name))
+    print(path)
+    return 0
+
+
+def _function_dirs(directory: Path, names: Sequence[str]) -> List[Tuple[str, Path]]:
+    if names:
+        out = []
+        for n in names:
+            _function_ident(n)
+            p = directory / n / "index.js"
+            if not p.is_file():
+                raise CliError(f"{p} not found")
+            out.append((n, p))
+        return out
+    if not directory.is_dir():
+        raise CliError(f"no {directory} directory (create a function with 'alohadb functions new <name>')")
+    out = [(d.name, d / "index.js") for d in sorted(directory.iterdir())
+           if d.is_dir() and (d / "index.js").is_file() and FUNCTION_NAME_RE.match(d.name)]
+    if not out:
+        raise CliError(f"no functions in {directory} (expected {directory}/<name>/index.js)")
+    return out
+
+
+def functions_deploy(args: argparse.Namespace) -> int:
+    import psycopg  # type: ignore[import-not-found]
+
+    targets = _function_dirs(Path(args.dir), args.names)
+    conn = _connect(args.db)
+    if conn.execute("SELECT 1 FROM pg_language WHERE lanname = 'js'").fetchone() is None:
+        try:
+            conn.execute("CREATE EXTENSION IF NOT EXISTS pg_js")
+        except psycopg.Error as e:
+            raise CliError(f"the JavaScript language is not installed and could not be: {e}".rstrip()
+                           + " (a superuser can run: CREATE EXTENSION pg_js)") from e
+    conn.execute(f"CREATE SCHEMA IF NOT EXISTS {_qi(args.schema)}")
+    failed = 0
+    for name, path in targets:
+        sql = function_sql(name, path.read_text(), args.schema)
+        try:
+            with conn.transaction():
+                conn.execute(sql)
+                for role in args.grant or []:
+                    conn.execute(f"GRANT USAGE ON SCHEMA {_qi(args.schema)} TO {_qi(role)}")
+                    conn.execute(f"GRANT EXECUTE ON FUNCTION {_qi(args.schema)}."
+                                 f"{_qi(_function_ident(name))}(jsonb) TO {_qi(role)}")
+        except psycopg.Error as e:
+            failed += 1
+            diag = e.diag
+            ctx = f"\n{diag.context}" if getattr(diag, "context", None) else ""
+            print(f"{name}: {diag.message_primary or e}{ctx}", file=sys.stderr)
+            continue
+        print(f"deployed {name} -> {args.schema}.{_function_ident(name)}(request jsonb), "
+              f"served at /functions/v1/{name}")
+    try:
+        served = conn.execute("SELECT current_setting('pg_restapi.functions_schema', true)").fetchone()[0]
+    except psycopg.Error:
+        served = None
+    if served is not None and served != args.schema:
+        print(f"note: pg_restapi.functions_schema is {served!r}, not {args.schema!r}; set it to serve these "
+              "functions over HTTP", file=sys.stderr)
+    return 1 if failed else 0
+
+
+def functions_list(args: argparse.Namespace) -> int:
+    conn = _connect(args.db)
+    rows = conn.execute(
+        "SELECT p.proname, l.lanname, pg_catalog.format_type(p.prorettype, NULL), length(p.prosrc) "
+        "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+        "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
+        "WHERE n.nspname = %s AND p.prokind = 'f' AND p.proargtypes = '3802'::pg_catalog.oidvector "
+        "ORDER BY 1", (args.schema,)).fetchall()
+    if not rows:
+        print(f"no functions in schema {args.schema}", file=sys.stderr)
+        return 0
+    for proname, lang, ret, size in rows:
+        print(f"{proname:32s} /functions/v1/{proname:32s} {lang:10s} returns {ret:10s} {size} bytes")
+    return 0
+
+
+def functions_invoke(args: argparse.Namespace) -> int:
+    import json
+
+    conn = _connect(args.db)
+    body: Any = None
+    if args.data is not None:
+        try:
+            body = json.loads(args.data)
+        except ValueError:
+            body = args.data
+    method = args.method or ("POST" if args.data is not None else "GET")
+    path = args.path if args.path.startswith("/") else "/" + args.path
+    request = {"method": method, "path": path, "query": {},
+               "url": f"http://localhost/functions/v1/{args.name}{'' if path == '/' else path}",
+               "headers": {"content-type": "application/json"} if isinstance(body, (dict, list)) else
+                          ({"content-type": "text/plain"} if body is not None else {}),
+               "body": body, "claims": {}, "role": None}
+    row = conn.execute(f"SELECT {_qi(args.schema)}.{_qi(_function_ident(args.name))}(%s::jsonb)::text",
+                       (json.dumps(request),)).fetchone()
+    print(row[0] if row[0] is not None else "null")
+    return 0
+
+
+def functions_delete(args: argparse.Namespace) -> int:
+    conn = _connect(args.db)
+    conn.execute(f"DROP FUNCTION {_qi(args.schema)}.{_qi(_function_ident(args.name))}(jsonb)")
+    print(f"dropped {args.schema}.{_function_ident(args.name)}(jsonb)")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 def build_parser() -> argparse.ArgumentParser:
@@ -668,6 +843,29 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("--dir", default="migrations", help="migrations directory (default: migrations)")
     pu.add_argument("--dry-run", action="store_true", help="list the migrations that would be applied")
     pu.set_defaults(func=db_push)
+
+    fns = sub.add_parser("functions", help="JavaScript edge functions (/functions/v1/<name>)") \
+        .add_subparsers(dest="fcmd", required=True)
+    for name, fn, helptext in (("new", functions_new, "create functions/<name>/index.js from a template"),
+                               ("deploy", functions_deploy, "create or replace functions from functions/<name>/index.js"),
+                               ("list", functions_list, "list the functions in the functions schema"),
+                               ("invoke", functions_invoke, "call a function through SQL (no HTTP server needed)"),
+                               ("delete", functions_delete, "drop a function")):
+        p = fns.add_parser(name, help=helptext)
+        p.add_argument("--dir", default="functions", help="functions directory (default: functions)")
+        p.add_argument("--schema", default="functions",
+                       help="schema of the functions; pg_restapi.functions_schema (default: functions)")
+        p.set_defaults(func=fn)
+        if name in ("new", "invoke", "delete"):
+            p.add_argument("name")
+        if name == "deploy":
+            p.add_argument("names", nargs="*", help="functions to deploy (default: all)")
+            p.add_argument("--grant", action="append", metavar="ROLE",
+                           help="also grant USAGE on the schema and EXECUTE on the function (repeatable)")
+        if name == "invoke":
+            p.add_argument("--data", help="request body (JSON, or text)")
+            p.add_argument("--method", help="HTTP method (default: POST with --data, else GET)")
+            p.add_argument("--path", default="/", help="sub-path after the function name (default: /)")
     return ap
 
 

@@ -1,0 +1,155 @@
+--
+-- pg_js: limits and sandbox
+--
+CREATE FUNCTION js_run(code text) RETURNS text LANGUAGE js AS $$
+  const r = await (0, eval)('(async () => {' + code + '\n})()');
+  return String(r);
+$$;
+-- time limit: uncatchable, also inside try/finally and regular expressions
+SET pg_js.time_limit = '200ms';
+SELECT js_run('for (;;) {}');
+ERROR:  JavaScript function "public.js_run" exceeded the time limit of 200 ms
+HINT:  The limit is set by pg_js.time_limit.
+SELECT js_run('try { for (;;) {} } catch (e) { return "caught"; } finally { for (;;) {} }');
+ERROR:  JavaScript function "public.js_run" exceeded the time limit of 200 ms
+HINT:  The limit is set by pg_js.time_limit.
+SELECT js_run($$ return /^(a+)+$/.test('a'.repeat(40) + 'b') $$);
+ERROR:  JavaScript function "public.js_run" exceeded the time limit of 200 ms
+HINT:  The limit is set by pg_js.time_limit.
+SELECT js_run('await new Promise((r) => setTimeout(r, 5000))');
+ERROR:  JavaScript function "public.js_run" exceeded the time limit of 200 ms
+HINT:  The limit is set by pg_js.time_limit.
+SELECT js_run('return 1');      -- the context still works afterwards
+ js_run 
+--------
+ 1
+(1 row)
+
+RESET pg_js.time_limit;
+-- pg_js.max_time_limit caps what a session or function may set
+SET pg_js.max_time_limit = '150ms';
+SET pg_js.time_limit = 0;
+SELECT js_run('for (;;) {}');
+ERROR:  JavaScript function "public.js_run" exceeded the time limit of 150 ms
+HINT:  The limit is set by pg_js.time_limit.
+RESET pg_js.time_limit;
+RESET pg_js.max_time_limit;
+-- statement_timeout and cancel stop a running script too
+SET statement_timeout = '200ms';
+SELECT js_run('for (;;) {}');
+ERROR:  canceling statement due to statement timeout
+SELECT js_run('let x = 0; while (true) { try { x++; } catch (e) {} }');
+ERROR:  canceling statement due to statement timeout
+RESET statement_timeout;
+-- memory limit (per context)
+SET pg_js.memory_limit = '8MB';
+SELECT pg_js_reset() >= 0 AS reset;
+ reset 
+-------
+ t
+(1 row)
+
+SELECT js_run('const a = []; for (let i = 0; i < 1e8; i++) a.push({ i, s: "x".repeat(100) }); return a.length');
+ERROR:  InternalError: out of memory
+HINT:  The JavaScript heap of each context is limited by pg_js.memory_limit.
+CONTEXT:  JavaScript function "public.js_run"
+SELECT js_run('return "x".repeat(64 * 1024 * 1024).length');
+ERROR:  InternalError: out of memory
+HINT:  The JavaScript heap of each context is limited by pg_js.memory_limit.
+CONTEXT:  JavaScript stack:
+    at <anonymous> (<input>:1:44)
+    at <eval> (<input>:2:1)
+    at eval (native)
+    at <anonymous> (public.js_run:2:55)
+JavaScript function "public.js_run"
+SELECT js_run('return "recovered"');
+  js_run   
+-----------
+ recovered
+(1 row)
+
+RESET pg_js.memory_limit;
+SELECT pg_js_reset() >= 0 AS reset;
+ reset 
+-------
+ t
+(1 row)
+
+-- stack depth
+SELECT js_run('const f = (n) => f(n + 1) + 1; return f(0)');
+ERROR:  RangeError: Maximum call stack size exceeded
+CONTEXT:  JavaScript stack:
+    at f (<input>:1:37)
+    at f (<input>:1:37)
+    at f (<input>:1:37)
+    at f (<input>:1:37)
+    at f (<input>:1:37)
+    at f (<input>:1:37)
+    at f (<input>:1:37)
+    at f (<input>:1:37)
+    at f (<input>:1:37)
+    at f (<input>:1:37)
+JavaScript function "public.js_run"
+SELECT js_run('const f = (n) => n === 0 ? 0 : 1 + f(n - 1); return f(1000)');
+ js_run 
+--------
+ 1000
+(1 row)
+
+-- sandbox: no modules, files, processes or OS objects
+SELECT js_run($$ return [typeof require, typeof process, typeof std, typeof os, typeof Worker,
+                         typeof scriptArgs, typeof print, typeof load].join(',') $$);
+                                     js_run                                      
+---------------------------------------------------------------------------------
+ undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined
+(1 row)
+
+SELECT js_run($$ try { await import('os'); } catch (e) { return e.message; } $$);
+           js_run           
+----------------------------
+ could not load module 'os'
+(1 row)
+
+SELECT js_run($$ try { await import('file:///etc/passwd'); } catch (e) { return e.message; } $$);
+                   js_run                   
+--------------------------------------------
+ could not load module 'file:///etc/passwd'
+(1 row)
+
+CREATE FUNCTION js_import() RETURNS int LANGUAGE js AS $$
+import { readFile } from 'fs';
+export default function () { return 1; }
+$$;
+ERROR:  ReferenceError: could not load module 'fs'
+CONTEXT:  JavaScript function "public.js_import"
+SELECT js_run($$ return Function('return typeof globalThis.process')() $$);
+  js_run   
+-----------
+ undefined
+(1 row)
+
+SELECT js_run($$ try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } catch (e) { return e.name; } $$);
+  js_run   
+-----------
+ TypeError
+(1 row)
+
+-- the native helpers are not reachable from user code
+SELECT js_run($$ return Object.getOwnPropertyNames(globalThis).filter((n) => /native|internals|pg_js/i.test(n)).length $$);
+ js_run 
+--------
+ 0
+(1 row)
+
+-- a function cannot raise its own limits (superuser-only settings)
+CREATE ROLE js_limited;
+SET ROLE js_limited;
+SET pg_js.memory_limit = '1GB';
+ERROR:  permission denied to set parameter "pg_js.memory_limit"
+SET pg_js.fetch_allowed_hosts = '*';
+ERROR:  permission denied to set parameter "pg_js.fetch_allowed_hosts"
+SET pg_js.max_time_limit = 0;
+ERROR:  permission denied to set parameter "pg_js.max_time_limit"
+SET pg_js.time_limit = '1s';     -- allowed (bounded by pg_js.max_time_limit)
+RESET ROLE;
+DROP ROLE js_limited;

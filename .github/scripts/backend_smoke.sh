@@ -5,7 +5,8 @@
 # Run after otlp_smoke.sh (pg_restapi is preloaded and listening on 18089).
 # Checks that pg_storage and pg_auth install, that SAML (libxml2 + OpenSSL)
 # is compiled in, that Storage image transformations decode PNG and encode
-# WebP, JPEG and PNG (libpng, libjpeg-turbo, libwebp), and, when the openssl
+# WebP, JPEG and PNG (libpng, libjpeg-turbo, libwebp), that a JavaScript
+# edge function (pg_js) answers through /functions/v1, and, when the openssl
 # command is available, that pg_restapi serves HTTPS.
 # CURL may name the curl binary (see otlp_smoke.sh).
 set -euo pipefail
@@ -46,6 +47,34 @@ for f in webp jpeg png; do
   [ "$r" = "200 image/$f" ] || { echo "render as $f: $r $(head -c 300 "$T/out.$f")"; exit 1; }
 done
 echo "storage image transformations: ok"
+
+# JavaScript edge function (pg_js): Request in, Response (status, header,
+# bytes) out through /functions/v1
+psql -c "CREATE EXTENSION pg_js" \
+     -c "CREATE SCHEMA functions" \
+     -c "GRANT USAGE ON SCHEMA functions TO service_role" \
+     -c "CREATE FUNCTION functions.smoke_js(request jsonb) RETURNS jsonb LANGUAGE js AS \$js\$
+export default {
+  async fetch(req) {
+    const { n } = await req.json();
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')));
+    const [row] = await sql\`select \${n}::int * 2 as twice\`;
+    return Response.json({ twice: row.twice, sha: digest[0], path: new URL(req.url).pathname },
+                         { status: 201, headers: { 'x-smoke': 'js' } });
+  }
+}
+\$js\$" \
+     -c "ALTER SYSTEM SET pg_restapi.functions_schema = 'functions'" \
+     -c "SELECT pg_reload_conf()" >/dev/null
+sleep 2
+r=$("$CURL" -s -D "$T/hdr" -o "$T/out" -w '%{http_code}' "${auth[@]}" -H 'Content-Type: application/json' \
+    -d '{"n": 21}' "$BASE/functions/v1/smoke-js/x")
+[ "$r" = 201 ] || { echo "JavaScript function: $r $(cat "$T/out")"; exit 1; }
+grep -qi '^x-smoke: js' "$T/hdr" || { echo "JavaScript function: header missing"; cat "$T/hdr"; exit 1; }
+[ "$(tr -d ' ' < "$T/out")" = '{"twice":42,"sha":186,"path":"/functions/v1/smoke-js/x"}' ] \
+  || { echo "JavaScript function: body $(cat "$T/out")"; exit 1; }
+psql -c "ALTER SYSTEM RESET pg_restapi.functions_schema" -c "SELECT pg_reload_conf()" >/dev/null
+echo "JavaScript edge function: ok"
 
 if command -v openssl >/dev/null 2>&1; then
   # MSYS2: keep the -subj argument from being turned into a Windows path

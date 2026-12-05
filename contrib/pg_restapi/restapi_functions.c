@@ -23,6 +23,16 @@
  *	    void                         -> 204
  *	  Errors use the RPC API's JSON error shape and status mapping.
  *
+ *	  JavaScript edge functions (language js, contrib/pg_js) get a fuller
+ *	  request: "headers" holds every request header except the credentials
+ *	  pg_restapi consumed (Authorization, apikey, X-PG-Role,
+ *	  Proxy-Authorization), plus "url" (the full request URL), "rawQuery"
+ *	  and, for a body that is not UTF-8 text, "bodyBase64" (with "body"
+ *	  null).  When such a function returns a Response object, pg_js hands
+ *	  its status, headers and bytes over through pg_js_edge.h, and that is
+ *	  the HTTP response (other headers pass through, except hop-by-hop,
+ *	  Content-Length and CORS headers).
+ *
  * Copyright (c) 2026, AlohaDB
  *
  * IDENTIFICATION
@@ -37,6 +47,7 @@
 #include "catalog/pg_type.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "utils/builtins.h"
@@ -45,6 +56,7 @@
 #include "utils/snapmgr.h"
 
 #include "pg_restapi.h"
+#include "../pg_js/pg_js_edge.h"
 
 #define FUNCTIONS_PREFIX "/functions/v1/"
 
@@ -71,6 +83,24 @@ function_name(const char *path, const char **rest)
 	return n.data;
 }
 
+/* request headers a JavaScript function does not see */
+static const char *const js_hidden_headers[] = {
+	"authorization", "apikey", "x-pg-role", "proxy-authorization", NULL
+};
+
+/* the request URL for a JavaScript function: scheme://host/target */
+static char *
+request_url(RestApiRequest *req)
+{
+	char	   *host = restapi_req_header(req, "Host");
+	const char *target = req->target ? req->target : req->path;
+
+	if (host == NULL || host[0] == '\0' || strlen(host) > 255 ||
+		strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]_") != strlen(host))
+		host = "localhost";
+	return psprintf("%s://%s%s", req->tls ? "https" : "http", host, target[0] == '/' ? target : "/");
+}
+
 /*
  * Call <schema>.<fname>(request) and turn its result into a response.
  * Runs inside the request transaction, after authentication.
@@ -79,9 +109,13 @@ static RestApiResponse *
 call_function(RestApiRequest *req, const char *fname, const char *rest)
 {
 	const char *schema = restapi_functions_schema;
-	Oid			argtypes[6] = {TEXTOID, TEXTOID, TEXTOID, TEXTOID, TEXTOID, TEXTOID};
-	Datum		values[6];
-	char		nulls[6] = {' ', ' ', ' ', ' ', ' ', ' '};
+	Oid			argtypes[9] = {TEXTOID, TEXTOID, TEXTOID, TEXTOID, TEXTOID, TEXTOID,
+	TEXTOID, TEXTOID, TEXTOID};
+	Datum		values[9];
+	char		nulls[9] = {' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '};
+	bool		is_js;
+	PgJsEdgeResponse edge;
+	void	  **edge_rv;
 	char	   *subpath = pstrdup(rest);
 	Oid			fnoid;
 	Oid			rettype;
@@ -95,8 +129,9 @@ call_function(RestApiRequest *req, const char *fname, const char *rest)
 	values[0] = CStringGetTextDatum(schema);
 	values[1] = CStringGetTextDatum(fname);
 	ret = SPI_execute_with_args(
-								"SELECT p.oid, p.prorettype, pg_catalog.format_type(p.prorettype, NULL) "
+								"SELECT p.oid, p.prorettype, pg_catalog.format_type(p.prorettype, NULL), l.lanname "
 								"FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+								"  JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
 								"WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind = 'f' "
 								"  AND p.proargtypes = '3802'::pg_catalog.oidvector AND NOT p.proretset "
 								"  AND pg_catalog.has_function_privilege(p.oid, 'EXECUTE')",
@@ -109,6 +144,8 @@ call_function(RestApiRequest *req, const char *fname, const char *rest)
 	fnoid = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
 	rettype = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
 	rettypename = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 3);
+	is_js = strcmp(SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 4),
+				   PGJS_LANGUAGE_NAME) == 0;
 
 	/* the request object */
 	values[0] = CStringGetTextDatum(req->method);
@@ -123,6 +160,36 @@ call_function(RestApiRequest *req, const char *fname, const char *rest)
 	else
 		nulls[4] = 'n';
 	values[5] = CStringGetTextDatum(req->role);
+	nulls[6] = nulls[7] = nulls[8] = 'n';
+	if (is_js)
+	{
+		StringInfoData hj;
+
+		initStringInfo(&hj);
+		restapi_req_headers_json(req, &hj, js_hidden_headers);
+		values[6] = CStringGetTextDatum(hj.data);
+		nulls[6] = ' ';
+		values[7] = CStringGetTextDatum(request_url(req));
+		nulls[7] = ' ';
+		/*
+		 * A body that is not UTF-8 text travels as base64 (always outside
+		 * UTF-8 databases, where the text form would not keep the bytes).
+		 */
+		if (req->body && req->body_len > 0 &&
+			(GetDatabaseEncoding() != PG_UTF8 ||
+			 memchr(req->body, '\0', req->body_len) != NULL ||
+			 !pg_verify_mbstr(PG_UTF8, req->body, req->body_len, true)))
+		{
+			bytea	   *b = palloc(VARHDRSZ + req->body_len);
+
+			SET_VARSIZE(b, VARHDRSZ + req->body_len);
+			memcpy(VARDATA(b), req->body, req->body_len);
+			values[8] = PointerGetDatum(b);
+			nulls[8] = ' ';
+			nulls[4] = 'n';
+		}
+		argtypes[8] = BYTEAOID;
+	}
 
 	sql = psprintf(
 				   "WITH r AS (SELECT pg_catalog.jsonb_build_object("
@@ -131,24 +198,52 @@ call_function(RestApiRequest *req, const char *fname, const char *rest)
 				   "                     pg_catalog.replace(pg_catalog.substr(kv, pg_catalog.strpos(kv, '=') + 1), '+', ' '))"
 				   "                    FROM pg_catalog.regexp_split_to_table($3, '&') kv"
 				   "                   WHERE kv <> '' AND pg_catalog.strpos(kv, '=') > 0), '{}'::jsonb),"
-				   "  'headers', pg_catalog.jsonb_build_object('content-type', NULLIF($4, '')),"
+				   "  'headers', %s,"
 				   "  'body', CASE WHEN $5 IS NULL THEN 'null'::jsonb"
 				   "              WHEN pg_catalog.lower($4) LIKE 'application/json%%' AND pg_catalog.pg_input_is_valid($5, 'jsonb')"
 				   "                   THEN $5::jsonb"
 				   "              ELSE pg_catalog.to_jsonb($5) END,"
 				   "  'claims', COALESCE(NULLIF(pg_catalog.current_setting('request.jwt.claims', true), '')::jsonb, '{}'::jsonb),"
-				   "  'role', $6) AS req) "
+				   "  'role', $6%s) AS req) "
 				   "SELECT %s FROM r, LATERAL %s.%s(r.req) AS f",
+				   is_js ? "$7::pg_catalog.jsonb" : "pg_catalog.jsonb_build_object('content-type', NULLIF($4, ''))",
+				   is_js ? ", 'url', $8, 'rawQuery', $3, 'bodyBase64', "
+				   "pg_catalog.translate(pg_catalog.encode($9, 'base64'), E'\\n', '')" : "",
 				   rettype == JSONBOID || rettype == JSONOID ? "f::text, NULL::int, NULL::jsonb" :
 				   rettype == BYTEAOID ? "NULL::text, NULL::int, NULL::jsonb, f" :
 				   strcmp(rettypename, "pg_restapi_http_response") == 0 ? "f.body, f.status, f.headers" :
 				   "f::text, NULL::int, NULL::jsonb",
 				   quote_identifier(schema), quote_identifier(fname));
-	(void) fnoid;
 
-	ret = SPI_execute_with_args(sql, 6, argtypes, values, nulls, false, 1);
+	/* a JavaScript function may hand back a Response (pg_js_edge.h) */
+	memset(&edge, 0, sizeof(edge));
+	edge.version = PGJS_EDGE_VERSION;
+	edge.fn_oid = fnoid;
+	edge.mcxt = CurrentMemoryContext;
+	edge_rv = find_rendezvous_variable(PGJS_EDGE_RENDEZVOUS);
+	if (is_js)
+		*edge_rv = &edge;
+	PG_TRY();
+	{
+		ret = SPI_execute_with_args(sql, is_js ? 9 : 6, argtypes, values, nulls, false, 1);
+	}
+	PG_FINALLY();
+	{
+		*edge_rv = NULL;
+	}
+	PG_END_TRY();
 	if (ret != SPI_OK_SELECT || SPI_processed != 1)
 		return restapi_error_response(500, "function call failed");
+	if (edge.filled)
+	{
+		resp = palloc0(sizeof(RestApiResponse));
+		resp->status_code = edge.status;
+		resp->content_type = edge.content_type ? edge.content_type : "application/octet-stream";
+		resp->headers = edge.headers;
+		resp->body = edge.body;
+		resp->body_len = edge.body_len;
+		return resp;
+	}
 
 	resp = palloc0(sizeof(RestApiResponse));
 	resp->status_code = 200;
@@ -267,6 +362,7 @@ restapi_handle_functions(RestApiRequest *req, MemoryContext resp_cxt)
 		resp->content_type = r->content_type ? pstrdup(r->content_type) : NULL;
 		resp->body = r->body ? restapi_memdup(r->body, r->body_len) : NULL;
 		resp->body_len = r->body ? r->body_len : 0;
+		resp->headers = r->headers ? pstrdup(r->headers) : NULL;
 
 		PopActiveSnapshot();
 		SPI_finish();
@@ -287,6 +383,12 @@ restapi_handle_functions(RestApiRequest *req, MemoryContext resp_cxt)
 	MemoryContextSwitchTo(resp_cxt);
 	pgstat_report_activity(STATE_IDLE, NULL);
 	if (edata)
+	{
 		resp = restapi_error_from_edata(edata);
+		if (resp->status_code >= 500)
+			ereport(LOG,
+					(errmsg("pg_restapi: function %s failed: %s", fname,
+							edata->message ? edata->message : "error")));
+	}
 	return resp;
 }

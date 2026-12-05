@@ -12,9 +12,13 @@
  *	  File layout produced (Parquet format 2.x, data page v1):
  *	    "PAR1"
  *	    row group*: one column chunk per column; each chunk is a sequence
- *	      of DATA_PAGEs (~1MB / 20000 rows each), PLAIN-encoded values,
- *	      repetition/definition levels in the RLE/bit-packed hybrid
- *	      encoding, page body optionally Snappy-compressed
+ *	      of DATA_PAGEs (~1MB / page_rows rows each, default 20000),
+ *	      PLAIN-encoded values, repetition/definition levels in the
+ *	      RLE/bit-packed hybrid encoding, page body optionally compressed
+ *	      (SNAPPY built in; GZIP, ZSTD, LZ4_RAW with the server's libraries)
+ *	    page indexes: a ColumnIndex (per-page min/max/null counts) for every
+ *	      chunk whose pages all have statistics, and an OffsetIndex (page
+ *	      locations and first rows) for every chunk
  *	    FileMetaData (Thrift compact protocol), with schema, logical type
  *	      annotations, per-chunk statistics and column orders
  *	    footer length (int32 LE), "PAR1"
@@ -89,6 +93,21 @@ typedef struct PqStats
 				smax;
 } PqStats;
 
+/* one data page, for the page index */
+typedef struct PqPageEntry
+{
+	int64		offset;			/* within the column chunk, then absolute */
+	int32		size;			/* header + payload */
+	int64		first_row;
+	int64		null_count;
+	bool		null_page;
+	bool		has_minmax;
+	char	   *min;
+	char	   *max;
+	int			minlen;
+	int			maxlen;
+} PqPageEntry;
+
 typedef struct PqColumn
 {
 	ExportColumn *ec;
@@ -110,7 +129,13 @@ typedef struct PqColumn
 	StringInfoData chunk;
 	int64		chunk_values;
 	int64		chunk_ubytes;
-	PqStats		st;
+	int64		chunk_rows;
+	PqStats		st;				/* column chunk */
+	PqStats		pst;			/* current page */
+	PqPageEntry *pages;
+	int			npages;
+	int			pages_cap;
+	bool		ci_ok;			/* every non-null page has min/max */
 } PqColumn;
 
 typedef struct PqChunkMeta
@@ -126,6 +151,13 @@ typedef struct PqChunkMeta
 	char	   *max;
 	int			minlen;
 	int			maxlen;
+	PqPageEntry *pages;
+	int			npages;
+	bool		ci_ok;
+	int64		ci_offset;
+	int32		ci_len;
+	int64		oi_offset;
+	int32		oi_len;
 } PqChunkMeta;
 
 typedef struct PqRowGroupMeta
@@ -142,6 +174,7 @@ typedef struct PqWriter
 	int			ncols;
 	PqColumn   *cols;
 	int			codec;
+	int			page_rows;
 	ExportFile *file;
 	int64		rg_rows;
 	int64		total_rows;
@@ -297,14 +330,81 @@ leaf_ptype(ExportKind k)
 }
 
 static void
+pq_reset_one(PqColumn *c, PqStats *st)
+{
+	st->null_count = 0;
+	st->has_minmax = false;
+	/* min/max not meaningful for JSON or lists; skip */
+	st->minmax_disabled = (c->is_list || c->ec->kind == EK_JSON);
+	resetStringInfo(&st->smin);
+	resetStringInfo(&st->smax);
+}
+
+static void
 pq_reset_stats(PqColumn *c)
 {
-	c->st.null_count = 0;
-	c->st.has_minmax = false;
-	/* min/max not meaningful for JSON or lists; skip */
-	c->st.minmax_disabled = (c->is_list || c->ec->kind == EK_JSON);
-	resetStringInfo(&c->st.smin);
-	resetStringInfo(&c->st.smax);
+	pq_reset_one(c, &c->st);
+	pq_reset_one(c, &c->pst);
+	c->pages = NULL;
+	c->npages = 0;
+	c->pages_cap = 0;
+	c->chunk_rows = 0;
+	c->ci_ok = !(c->is_list || c->ec->kind == EK_JSON);
+}
+
+static int	bytes_cmp(const char *a, int alen, const char *b, int blen);
+
+/* fold the page statistics into the chunk statistics */
+static void
+pq_merge_stats(PqColumn *c)
+{
+	PqStats    *d = &c->st;
+	PqStats    *p = &c->pst;
+
+	d->null_count += p->null_count;
+	if (d->minmax_disabled)
+		return;
+	if (p->minmax_disabled)
+	{
+		d->minmax_disabled = true;
+		d->has_minmax = false;
+		return;
+	}
+	if (!p->has_minmax)
+		return;
+	switch (c->ptype)
+	{
+		case PQ_TYPE_FLOAT:
+		case PQ_TYPE_DOUBLE:
+			if (!d->has_minmax || p->dmin < d->dmin)
+				d->dmin = p->dmin;
+			if (!d->has_minmax || p->dmax > d->dmax)
+				d->dmax = p->dmax;
+			break;
+		case PQ_TYPE_BOOLEAN:
+		case PQ_TYPE_INT32:
+		case PQ_TYPE_INT64:
+			if (!d->has_minmax || p->imin < d->imin)
+				d->imin = p->imin;
+			if (!d->has_minmax || p->imax > d->imax)
+				d->imax = p->imax;
+			break;
+		default:
+			if (!d->has_minmax ||
+				bytes_cmp(p->smin.data, p->smin.len, d->smin.data, d->smin.len) < 0)
+			{
+				resetStringInfo(&d->smin);
+				appendBinaryStringInfo(&d->smin, p->smin.data, p->smin.len);
+			}
+			if (!d->has_minmax ||
+				bytes_cmp(p->smax.data, p->smax.len, d->smax.data, d->smax.len) > 0)
+			{
+				resetStringInfo(&d->smax);
+				appendBinaryStringInfo(&d->smax, p->smax.data, p->smax.len);
+			}
+			break;
+	}
+	d->has_minmax = true;
 }
 
 static void
@@ -332,6 +432,8 @@ pq_init_columns(PqWriter *w, ExportColumn *ecols, int ncols)
 		initStringInfo(&c->chunk);
 		initStringInfo(&c->st.smin);
 		initStringInfo(&c->st.smax);
+		initStringInfo(&c->pst.smin);
+		initStringInfo(&c->pst.smax);
 		pq_reset_stats(c);
 	}
 }
@@ -356,36 +458,37 @@ push_level(PqColumn *c, int rep, int def)
 	c->nlevels++;
 }
 
+/* statistics are collected per page and merged into the chunk's */
 static void
 stats_int(PqColumn *c, int64 v)
 {
-	if (c->st.minmax_disabled)
+	if (c->pst.minmax_disabled)
 		return;
-	if (!c->st.has_minmax)
+	if (!c->pst.has_minmax)
 	{
-		c->st.imin = c->st.imax = v;
-		c->st.has_minmax = true;
+		c->pst.imin = c->pst.imax = v;
+		c->pst.has_minmax = true;
 	}
-	else if (v < c->st.imin)
-		c->st.imin = v;
-	else if (v > c->st.imax)
-		c->st.imax = v;
+	else if (v < c->pst.imin)
+		c->pst.imin = v;
+	else if (v > c->pst.imax)
+		c->pst.imax = v;
 }
 
 static void
 stats_float(PqColumn *c, double v)
 {
-	if (c->st.minmax_disabled || isnan(v))
+	if (c->pst.minmax_disabled || isnan(v))
 		return;
-	if (!c->st.has_minmax)
+	if (!c->pst.has_minmax)
 	{
-		c->st.dmin = c->st.dmax = v;
-		c->st.has_minmax = true;
+		c->pst.dmin = c->pst.dmax = v;
+		c->pst.has_minmax = true;
 	}
-	else if (v < c->st.dmin)
-		c->st.dmin = v;
-	else if (v > c->st.dmax)
-		c->st.dmax = v;
+	else if (v < c->pst.dmin)
+		c->pst.dmin = v;
+	else if (v > c->pst.dmax)
+		c->pst.dmax = v;
 }
 
 static int
@@ -401,31 +504,31 @@ bytes_cmp(const char *a, int alen, const char *b, int blen)
 static void
 stats_bytes(PqColumn *c, const char *s, int len)
 {
-	if (c->st.minmax_disabled)
+	if (c->pst.minmax_disabled)
 		return;
 	if (len > PQ_STATS_MAX_LEN)
 	{
 		/* keep the footer small; drop min/max for this chunk */
-		c->st.minmax_disabled = true;
-		c->st.has_minmax = false;
+		c->pst.minmax_disabled = true;
+		c->pst.has_minmax = false;
 		return;
 	}
-	if (!c->st.has_minmax)
+	if (!c->pst.has_minmax)
 	{
-		appendBinaryStringInfo(&c->st.smin, s, len);
-		appendBinaryStringInfo(&c->st.smax, s, len);
-		c->st.has_minmax = true;
+		appendBinaryStringInfo(&c->pst.smin, s, len);
+		appendBinaryStringInfo(&c->pst.smax, s, len);
+		c->pst.has_minmax = true;
 		return;
 	}
-	if (bytes_cmp(s, len, c->st.smin.data, c->st.smin.len) < 0)
+	if (bytes_cmp(s, len, c->pst.smin.data, c->pst.smin.len) < 0)
 	{
-		resetStringInfo(&c->st.smin);
-		appendBinaryStringInfo(&c->st.smin, s, len);
+		resetStringInfo(&c->pst.smin);
+		appendBinaryStringInfo(&c->pst.smin, s, len);
 	}
-	if (bytes_cmp(s, len, c->st.smax.data, c->st.smax.len) > 0)
+	if (bytes_cmp(s, len, c->pst.smax.data, c->pst.smax.len) > 0)
 	{
-		resetStringInfo(&c->st.smax);
-		appendBinaryStringInfo(&c->st.smax, s, len);
+		resetStringInfo(&c->pst.smax);
+		appendBinaryStringInfo(&c->pst.smax, s, len);
 	}
 }
 
@@ -525,7 +628,7 @@ pq_add_value(PqColumn *c, Datum d, bool isnull)
 		if (isnull)
 		{
 			push_level(c, 0, 0);
-			c->st.null_count++;
+			c->pst.null_count++;
 		}
 		else
 		{
@@ -536,7 +639,7 @@ pq_add_value(PqColumn *c, Datum d, bool isnull)
 	else if (isnull)
 	{
 		push_level(c, 0, 0);
-		c->st.null_count++;
+		c->pst.null_count++;
 	}
 	else if (c->ec->kind == EK_VECTOR)
 	{
@@ -582,6 +685,8 @@ pq_add_value(PqColumn *c, Datum d, bool isnull)
  * Pages, row groups
  * ----------------------------------------------------------------
  */
+static void pq_stat_bytes(PqColumn *c, PqStats *st, bool is_min, char **out, int *outlen);
+
 static void
 pq_flush_page(PqWriter *w, PqColumn *c)
 {
@@ -601,10 +706,10 @@ pq_flush_page(PqWriter *w, PqColumn *c)
 	appendBinaryStringInfo(body, c->values.data, c->values.len);
 	ulen = body->len;
 
-	if (w->codec == PQ_CODEC_SNAPPY)
+	if (w->codec != PQ_CODEC_UNCOMPRESSED)
 	{
 		resetStringInfo(&w->compbuf);
-		snappy_compress((const uint8 *) body->data, body->len, &w->compbuf);
+		pq_compress(w->codec, (const uint8 *) body->data, body->len, &w->compbuf);
 		payload = &w->compbuf;
 	}
 	else
@@ -622,6 +727,38 @@ pq_flush_page(PqWriter *w, PqColumn *c)
 	tw_field_i32(&tw, 4, PQ_ENC_RLE);
 	tw_struct_end(&tw);
 	appendStringInfoChar(&w->hdrbuf, 0);	/* end PageHeader */
+
+	/* page index entry (kept until the footer: writer context) */
+	{
+		PqPageEntry *pe;
+		MemoryContext oldcxt = MemoryContextSwitchTo(GetMemoryChunkContext(c->def));
+
+		if (c->npages >= c->pages_cap)
+		{
+			c->pages_cap = c->pages_cap ? c->pages_cap * 2 : 8;
+			c->pages = c->pages ? repalloc(c->pages, sizeof(PqPageEntry) * c->pages_cap)
+				: palloc(sizeof(PqPageEntry) * c->pages_cap);
+		}
+		pe = &c->pages[c->npages++];
+		memset(pe, 0, sizeof(*pe));
+		pe->offset = c->chunk.len;
+		pe->size = w->hdrbuf.len + payload->len;
+		pe->first_row = c->chunk_rows;
+		pe->null_count = c->pst.null_count;
+		pe->null_page = (!c->is_list && c->pst.null_count == c->nlevels);
+		pe->has_minmax = c->pst.has_minmax && !c->pst.minmax_disabled;
+		if (pe->has_minmax)
+		{
+			pq_stat_bytes(c, &c->pst, true, &pe->min, &pe->minlen);
+			pq_stat_bytes(c, &c->pst, false, &pe->max, &pe->maxlen);
+		}
+		else if (!pe->null_page)
+			c->ci_ok = false;
+		MemoryContextSwitchTo(oldcxt);
+	}
+	pq_merge_stats(c);
+	pq_reset_one(c, &c->pst);
+	c->chunk_rows += c->page_rows;
 
 	appendBinaryStringInfo(&c->chunk, w->hdrbuf.data, w->hdrbuf.len);
 	appendBinaryStringInfo(&c->chunk, payload->data, payload->len);
@@ -646,7 +783,7 @@ pq_buffered_bytes(PqWriter *w)
 }
 
 static void
-pq_stat_bytes(PqColumn *c, bool is_min, char **out, int *outlen)
+pq_stat_bytes(PqColumn *c, PqStats *st, bool is_min, char **out, int *outlen)
 {
 	StringInfoData s;
 
@@ -654,18 +791,18 @@ pq_stat_bytes(PqColumn *c, bool is_min, char **out, int *outlen)
 	switch (c->ptype)
 	{
 		case PQ_TYPE_BOOLEAN:
-			appendStringInfoChar(&s, (char) (is_min ? c->st.imin : c->st.imax));
+			appendStringInfoChar(&s, (char) (is_min ? st->imin : st->imax));
 			break;
 		case PQ_TYPE_INT32:
-			append_le32(&s, (uint32) (int32) (is_min ? c->st.imin : c->st.imax));
+			append_le32(&s, (uint32) (int32) (is_min ? st->imin : st->imax));
 			break;
 		case PQ_TYPE_INT64:
-			append_le64(&s, (uint64) (is_min ? c->st.imin : c->st.imax));
+			append_le64(&s, (uint64) (is_min ? st->imin : st->imax));
 			break;
 		case PQ_TYPE_FLOAT:
 		case PQ_TYPE_DOUBLE:
 			{
-				double		v = is_min ? c->st.dmin : c->st.dmax;
+				double		v = is_min ? st->dmin : st->dmax;
 
 				/* spec: write -0.0 as min and +0.0 as max for zeros */
 				if (v == 0.0)
@@ -678,7 +815,7 @@ pq_stat_bytes(PqColumn *c, bool is_min, char **out, int *outlen)
 			}
 		default:
 			{
-				StringInfo	src = is_min ? &c->st.smin : &c->st.smax;
+				StringInfo	src = is_min ? &st->smin : &st->smax;
 
 				appendBinaryStringInfo(&s, src->data, src->len);
 				break;
@@ -724,10 +861,19 @@ pq_flush_row_group(PqWriter *w)
 		m->has_stats = !c->is_list;
 		m->null_count = c->st.null_count;
 		m->has_minmax = c->st.has_minmax && !c->st.minmax_disabled;
+		m->pages = c->pages;
+		m->npages = c->npages;
+		m->ci_ok = c->ci_ok && c->npages > 0;
+		{
+			int			k;
+
+			for (k = 0; k < m->npages; k++)
+				m->pages[k].offset += m->offset;
+		}
 		if (m->has_minmax)
 		{
-			pq_stat_bytes(c, true, &m->min, &m->minlen);
-			pq_stat_bytes(c, false, &m->max, &m->maxlen);
+			pq_stat_bytes(c, &c->st, true, &m->min, &m->minlen);
+			pq_stat_bytes(c, &c->st, false, &m->max, &m->maxlen);
 		}
 
 		export_file_write(w->file, c->chunk.data, c->chunk.len);
@@ -918,7 +1064,63 @@ pq_write_footer(PqWriter *w)
 	ThriftWriter tw;
 	int			r,
 				i;
-	const char *created_by = "pg_parquetio version 1.2";
+	const char *created_by = "pg_parquetio version 1.4";
+
+	/* page indexes: all column indexes, then all offset indexes */
+	initStringInfo(&buf);
+	for (r = 0; r < w->nrgs; r++)
+		for (i = 0; i < w->ncols; i++)
+		{
+			PqChunkMeta *m = &w->rgs[r].cols[i];
+			int			k;
+
+			if (!m->ci_ok)
+				continue;
+			resetStringInfo(&buf);
+			tw_init(&tw, &buf);
+			tw_field_list_begin(&tw, 1, TC_BOOL_TRUE, m->npages);
+			for (k = 0; k < m->npages; k++)
+				tw_list_bool(&tw, m->pages[k].null_page);
+			tw_field_list_begin(&tw, 2, TC_BINARY, m->npages);
+			for (k = 0; k < m->npages; k++)
+				tw_list_binary(&tw, m->pages[k].min ? m->pages[k].min : "", m->pages[k].minlen);
+			tw_field_list_begin(&tw, 3, TC_BINARY, m->npages);
+			for (k = 0; k < m->npages; k++)
+				tw_list_binary(&tw, m->pages[k].max ? m->pages[k].max : "", m->pages[k].maxlen);
+			tw_field_i32(&tw, 4, 0);	/* boundary order: unordered */
+			tw_field_list_begin(&tw, 5, TC_I64, m->npages);
+			for (k = 0; k < m->npages; k++)
+				tw_list_i64(&tw, m->pages[k].null_count);
+			appendStringInfoChar(&buf, 0);
+			m->ci_offset = (int64) w->file->offset;
+			m->ci_len = buf.len;
+			export_file_write(w->file, buf.data, buf.len);
+		}
+	for (r = 0; r < w->nrgs; r++)
+		for (i = 0; i < w->ncols; i++)
+		{
+			PqChunkMeta *m = &w->rgs[r].cols[i];
+			int			k;
+
+			if (m->npages == 0)
+				continue;
+			resetStringInfo(&buf);
+			tw_init(&tw, &buf);
+			tw_field_list_begin(&tw, 1, TC_STRUCT, m->npages);
+			for (k = 0; k < m->npages; k++)
+			{
+				tw_list_struct_begin(&tw);
+				tw_field_i64(&tw, 1, m->pages[k].offset);
+				tw_field_i32(&tw, 2, m->pages[k].size);
+				tw_field_i64(&tw, 3, m->pages[k].first_row);
+				tw_struct_end(&tw);
+			}
+			appendStringInfoChar(&buf, 0);
+			m->oi_offset = (int64) w->file->offset;
+			m->oi_len = buf.len;
+			export_file_write(w->file, buf.data, buf.len);
+		}
+	pfree(buf.data);
 
 	initStringInfo(&buf);
 	tw_init(&tw, &buf);
@@ -975,6 +1177,16 @@ pq_write_footer(PqWriter *w)
 				tw_struct_end(&tw);
 			}
 			tw_struct_end(&tw); /* ColumnMetaData */
+			if (m->npages > 0)
+			{
+				tw_field_i64(&tw, 4, m->oi_offset);
+				tw_field_i32(&tw, 5, m->oi_len);
+			}
+			if (m->ci_ok)
+			{
+				tw_field_i64(&tw, 6, m->ci_offset);
+				tw_field_i32(&tw, 7, m->ci_len);
+			}
 			tw_struct_end(&tw); /* ColumnChunk */
 		}
 		tw_field_i64(&tw, 2, rg->ubytes);
@@ -1020,6 +1232,7 @@ write_parquet(PG_FUNCTION_ARGS)
 	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	char	   *compression = text_to_cstring(PG_GETARG_TEXT_PP(2));
 	int32		row_group_rows = PG_GETARG_INT32(3);
+	int32		page_rows = (PG_NARGS() > 4) ? PG_GETARG_INT32(4) : PQ_PAGE_MAX_ROWS;
 	char	   *fullpath;
 	int			codec;
 	MemoryContext cxt;
@@ -1030,16 +1243,16 @@ write_parquet(PG_FUNCTION_ARGS)
 
 	fullpath = export_check_output_path(path);
 
-	if (pg_strcasecmp(compression, "snappy") == 0)
-		codec = PQ_CODEC_SNAPPY;
-	else if (pg_strcasecmp(compression, "none") == 0 ||
-			 pg_strcasecmp(compression, "uncompressed") == 0)
-		codec = PQ_CODEC_UNCOMPRESSED;
-	else
+	codec = pq_codec_from_name(compression);
+	if (codec < 0 || !pq_codec_supported(codec))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("unsupported Parquet compression \"%s\"", compression),
-				 errhint("Supported values are \"snappy\" and \"none\".")));
+				 errhint("Supported values are \"snappy\", \"gzip\", \"zstd\", \"lz4\" and \"none\" (depending on the libraries the server is built with).")));
+	if (page_rows < 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("page_rows must be at least 1")));
 
 	if (row_group_rows < 1)
 		ereport(ERROR,
@@ -1069,6 +1282,7 @@ write_parquet(PG_FUNCTION_ARGS)
 
 		w = palloc0(sizeof(PqWriter));
 		w->codec = codec;
+		w->page_rows = page_rows;
 		initStringInfo(&w->pagebuf);
 		initStringInfo(&w->compbuf);
 		initStringInfo(&w->hdrbuf);
@@ -1102,7 +1316,7 @@ write_parquet(PG_FUNCTION_ARGS)
 
 					pq_add_value(col, values[c], nulls[c]);
 					if (col->values.len >= PQ_PAGE_TARGET_BYTES ||
-						col->page_rows >= PQ_PAGE_MAX_ROWS)
+						col->page_rows >= w->page_rows)
 						pq_flush_page(w, col);
 				}
 				MemoryContextSwitchTo(cxt);

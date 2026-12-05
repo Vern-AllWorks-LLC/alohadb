@@ -4,9 +4,10 @@
  *	  Main entry point for the pg_parquetio extension.
  *
  *	  Provides GUC configuration and path validation for the
- *	  Parquet, CSV, and JSON file reader functions and the Parquet /
+ *	  Parquet, CSV, and JSON file reader functions, the Parquet /
  *	  Arrow IPC writer functions (write_parquet, write_arrow,
- *	  arrow_ipc_stream; version 1.2).
+ *	  arrow_ipc_stream; version 1.2), and the typed Parquet reader with
+ *	  the parquetio foreign data wrapper (version 1.4, pq_*.c).
  *
  * Copyright (c) 2025, AlohaDB
  *
@@ -21,6 +22,7 @@
 #include "utils/guc.h"
 
 #include "pg_parquetio.h"
+#include "pq_internal.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -28,11 +30,13 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_parquetio",
-					.version = "1.2"
+					.version = "1.4"
 );
 
-/* GUC variable */
+/* GUC variables */
 char *pg_parquetio_allowed_paths = "/tmp";
+bool		pq_enable_page_index = true;
+bool		pq_enable_pushdown = true;
 
 void
 _PG_init(void)
@@ -45,6 +49,24 @@ _PG_init(void)
 							   PGC_SUSET,
 							   0,
 							   NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_parquetio.enable_pushdown",
+							 "Use Parquet statistics and partition values to skip data",
+							 NULL,
+							 &pq_enable_pushdown,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_parquetio.enable_page_index",
+							 "Use Parquet page indexes to skip pages",
+							 NULL,
+							 &pq_enable_page_index,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+	pq_io_init_gucs();
+	MarkGUCPrefixReserved("pg_parquetio");
 }
 
 /*
@@ -97,7 +119,14 @@ parquet_validate_path(const char *filepath)
 			end--;
 		}
 
-		if (strncmp(resolved, token, strlen(token)) == 0)
+		/* a prefix match must end at a path component boundary */
+		if (strncmp(resolved, token, strlen(token)) == 0 &&
+			(token[0] == '\0' || token[strlen(token) - 1] == '/' ||
+			 resolved[strlen(token)] == '\0' || resolved[strlen(token)] == '/'
+#ifdef WIN32
+			 || resolved[strlen(token)] == '\\' || token[strlen(token) - 1] == '\\'
+#endif
+			 ))
 		{
 			pfree(paths_copy);
 			return true;
