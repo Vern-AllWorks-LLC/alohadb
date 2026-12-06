@@ -1,13 +1,10 @@
 // Unit tests with a fake fetch (no server needed).  Run: npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import {
   AlohaDB, AlohaDBConnectionError, APIError, AuthenticationError, BadRequest, NotFound, PermissionDenied,
-  RetryableError, ServerError, UnsupportedDocument, htmlToText, otelConfig, splitText,
+  RetryableError, ServerError, mergeScope, otelConfig, scopeArgs,
 } from "../dist/index.js";
 
 /** A scripted pg_restapi. */
@@ -56,10 +53,6 @@ function json(v, status = 200, headers = {}) {
 function client(s, extra = {}) {
   return new AlohaDB({ baseUrl: "http://db.test:8432/", apiKey: "ak_test", fetch: s.fetch, backoffMs: 0, retries: 2, ...extra });
 }
-
-const RECALL_ROW = { id: 7, kind: "preference", content: "Ann prefers jasmine tea", metadata: {},
-  valid_from: "2026-11-30T08:00:00+00:00", score: 0.03, semantic: null, keyword: 0.2, graph: 0.5, recency: 0.99,
-  importance: 0.8 };
 
 // ------------------------------------------------------------------ transport
 
@@ -121,8 +114,8 @@ for (const [status, Cls, sqlstate] of [[400, BadRequest, "P0001"], [401, Authent
 test("503 is retried, then succeeds", async () => {
   const s = fakeServer();
   s.queue.push(json({ error: "deadlock detected", sqlstate: "40P01" }, 503), json({ error: "x", sqlstate: "40001" }, 503));
-  s.on("agentmem_remember", 42);
-  assert.equal(await client(s).memory.remember("x"), 42);
+  s.on("f", 42);
+  assert.equal(await client(s).rpc("f"), 42);
   assert.equal(s.requests.length, 3);
 });
 
@@ -159,78 +152,28 @@ test("non-JSON error body", async () => {
   await assert.rejects(client(s).rpc("f"), (e) => e instanceof ServerError && e.message === "proxy exploded");
 });
 
-// ------------------------------------------------------------------ memory
+// ------------------------------------------------------------------ AlohaDB Pro / extensions
 
-test("scope defaults, overrides and scoped()", async () => {
-  const s = fakeServer();
-  s.on("agentmem_remember", 1);
-  const db = client(s, { userId: "u1", agentId: "a1" });
-  await db.memory.remember("fact one");
-  assert.deepEqual(s.last(), { user_id: "u1", agent_id: "a1", content: "fact one" });
-  await db.memory.remember("fact two", { userId: "u2", sessionId: "s9", kind: "event", importance: 0.9 });
-  assert.deepEqual(s.last(), { user_id: "u2", agent_id: "a1", session_id: "s9", content: "fact two", kind: "event", importance: 0.9 });
-  const v = db.memory.scoped({ sessionId: "s1" });
-  await v.scoped({ userId: "u3" }).remember("fact three");
-  assert.deepEqual(s.last(), { user_id: "u3", agent_id: "a1", session_id: "s1", content: "fact three" });
-  assert.equal(db.memory.scope.sessionId, undefined);
+test("db.memory and db.extract need AlohaDB Pro", () => {
+  const db = client(fakeServer());
+  assert.throws(() => db.memory, { message: "db.memory needs AlohaDB Pro: install @alohadb/pro and import AlohaDB from it" });
+  assert.throws(() => db.extract, { message: "db.extract needs AlohaDB Pro: install @alohadb/pro and import AlohaDB from it" });
+  assert.equal(Object.keys(db).includes("memory"), false);
 });
 
-test("tenant-only functions", async () => {
+test("a subclass can define memory and use the extension helpers", async () => {
   const s = fakeServer();
-  s.on("agentmem_link", 5);
-  s.on("agentmem_entity", 6);
-  const db = client(s, { tenantId: "t1", userId: "u1" });
-  assert.equal(await db.memory.link("Ann", "works_at", "Acme", { weight: 0.5, dstKind: "org" }), 5);
-  assert.deepEqual(s.last(), { tenant_id: "t1", src: "Ann", relation: "works_at", dst: "Acme", weight: 0.5, dst_kind: "org" });
-  await db.memory.entity("Ann Lee", { kind: "person", aliases: ["Ann", "A. Lee"] });
-  assert.deepEqual(s.last(), { tenant_id: "t1", name: "Ann Lee", kind: "person", aliases: ["Ann", "A. Lee"] });
-});
-
-test("recall / context / embedding / dates", async () => {
-  const s = fakeServer();
-  s.on("agentmem_recall", [RECALL_ROW]);
-  s.on("agentmem_context", null);
-  const db = client(s);
-  const hits = await db.memory.recall("tea", { k: 3, kinds: ["preference"], filters: { min_importance: 0.2 }, readOnly: true });
-  assert.equal(hits[0].content, "Ann prefers jasmine tea");
-  assert.equal(hits[0].graph, 0.5);
-  assert.deepEqual(s.last(), { query: "tea", k: 3, filters: { min_importance: 0.2, kinds: ["preference"] }, read_only: true });
-  await db.memory.recall(undefined, { queryEmbedding: [0.5, 1, -2.25] });
-  assert.deepEqual(s.last(), { query_embedding: "[0.5,1,-2.25]" });
-  assert.equal(await db.memory.context("tea", { asOf: new Date("2026-01-01T00:00:00Z"), tokenBudget: 100 }), "");
-  assert.deepEqual(s.last(), { query: "tea", token_budget: 100, as_of: "2026-01-01T00:00:00.000Z" });
-});
-
-test("ingest / enqueue / update / forget / history / queue", async () => {
-  const s = fakeServer();
-  s.on("agentmem_ingest", [{ action: "add", memory_id: null, previous_id: null, kind: "fact", content: "c", importance: 0.5, reason: "r" }]);
-  s.on("agentmem_enqueue", 11);
-  s.on("agentmem_update", 12);
-  s.on("agentmem_forget", true);
-  s.on("agentmem_history", [{ version: 1, memory_id: 7 }]);
-  s.on("agentmem_queue_stats", [{ status: "done", items: 3 }, { status: "pending", items: 2 }]);
-  s.on("agentmem_process_queue", [{ queue_id: 1, status: "done", actions: 2, error: null }]);
-  s.on("agentmem_enqueue_from_traces", 2);
-  const db = client(s);
-  const msgs = [{ role: "user", content: "I moved to Rome" }];
-  assert.equal((await db.memory.ingest(undefined, { messages: msgs, dryRun: true }))[0].action, "add");
-  assert.deepEqual(s.last(), { messages: msgs, dry_run: true });
-  assert.equal(await db.memory.enqueue("text", { instructions: "only travel" }), 11);
-  assert.deepEqual(s.last(), { input: "text", instructions: "only travel" });
-  assert.equal(await db.memory.update(7, "new", { importance: 0.9 }), 12);
-  assert.deepEqual(s.last(), { id: 7, content: "new", importance: 0.9 });
-  assert.equal(await db.memory.forget(7), true);
-  assert.deepEqual(s.last(), { id: 7 });
-  await db.memory.forget(7, { hard: true });
-  assert.deepEqual(s.last(), { id: 7, hard: true });
-  assert.equal((await db.memory.history(7))[0].memory_id, 7);
-  const st = await db.memory.queueStats();
-  assert.deepEqual([st.pending, st.done, st.failed, st.total], [2, 3, 0, 5]);
-  assert.equal((await db.memory.processQueue({ maxItems: 5 }))[0].actions, 2);
-  assert.deepEqual(s.last(), { max_items: 5 });
-  assert.equal(await db.memory.enqueueFromTraces({ idle: 300, lookback: "1 day" }), 2);
-  assert.deepEqual(s.last(), { idle: "300 seconds", lookback: "1 day" });
-  await assert.rejects(db.memory.enqueue(), TypeError);
+  s.on("ext_fn", 3);
+  class Extended extends AlohaDB {
+    get memory() {
+      return { scope: this.scope, ping: () => this.call("ext_fn", { ...scopeArgs(this.scope, {}), skip: null }) };
+    }
+  }
+  const db = new Extended({ baseUrl: "http://db.test:8432", fetch: s.fetch, userId: "u1", tenantId: "t1" });
+  assert.equal(await db.memory.ping(), 3);
+  assert.deepEqual(s.last(), { tenant_id: "t1", user_id: "u1" });
+  assert.deepEqual(mergeScope({ userId: "u1", agentId: "a1" }, { userId: "u2", sessionId: null }), { userId: "u2", agentId: "a1" });
+  assert.deepEqual(scopeArgs({ tenantId: "t", userId: "u" }, { agentId: "a" }, ["tenantId", "agentId"]), { tenant_id: "t", agent_id: "a" });
 });
 
 // ------------------------------------------------------------------ graph / traces / otel
@@ -271,93 +214,4 @@ test("otelConfig", () => {
   assert.equal(process.env.OTEL_SERVICE_NAME, "svc-ts");
   assert.equal(applied.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, "http://db.test:8432/v1/traces");
   for (const k of Object.keys(applied)) delete process.env[k];
-});
-
-// ------------------------------------------------------------------ documents
-
-const HTML = `<!DOCTYPE html><html><head><title>Team  Handbook</title><style>p{color:red}</style>
-<script>var x = "<p>not text</p>";</script></head>
-<body><h1>Welcome</h1><p>Ada leads the <b>Apollo</b> project.</p>
-<p>Meetings are on&nbsp;Tuesdays &amp; Thursdays &#8212; ok.</p><ul><li>one</li><li>two</li></ul></body></html>`;
-
-test("htmlToText", () => {
-  const { text, title } = htmlToText(HTML);
-  assert.equal(title, "Team Handbook");
-  assert.ok(!text.includes("var x") && !text.includes("color:red"));
-  assert.ok(text.includes("# Welcome"));
-  assert.ok(text.includes("Ada leads the Apollo project."));
-  assert.ok(text.includes("Meetings are on Tuesdays & Thursdays — ok."), text);
-  assert.ok(text.includes("- one\n- two"), text);
-});
-
-const pars = (n) => Array.from({ length: n }, (_, i) => `Paragraph ${i}. ` + "word ".repeat(30).trim());
-
-test("splitText bounds, coverage and overlap", () => {
-  const ps = pars(40);
-  const chunks = splitText(ps.join("\n\n"), 1000, 200);
-  assert.ok(chunks.length > 1);
-  assert.ok(chunks.every((c) => c.length <= 1000));
-  const joined = chunks.join("\n\n");
-  for (const p of ps) assert.ok(joined.includes(p));
-  for (let i = 1; i < chunks.length; i++) {
-    assert.equal(chunks[i].split("\n\n")[0], chunks[i - 1].split("\n\n").at(-1));
-  }
-  const long = Array.from({ length: 200 }, (_, i) => `Sentence number ${i} is here.`).join(" ");
-  const lc = splitText(long, 300, 0);
-  assert.ok(lc.every((c) => c.length <= 300 && c.endsWith(".")));
-  assert.deepEqual(splitText("just one line"), ["just one line"]);
-  assert.throws(() => splitText("x", 10), RangeError);
-});
-
-test("addDocument(text) enqueues chunks with provenance", async () => {
-  const s = fakeServer();
-  let n = 100;
-  s.on("agentmem_enqueue", () => json(n++));
-  const db = client(s, { userId: "u1" });
-  const res = await db.memory.addDocument({ text: "# Handbook\n\n" + pars(30).join("\n\n"), chunkChars: 1200,
-    instructions: "team facts", metadata: { team: "apollo" } });
-  const calls = s.calls("agentmem_enqueue");
-  assert.equal(res.chunks, calls.length);
-  assert.ok(res.chunks > 1);
-  assert.deepEqual(res.queueIds, calls.map((_, i) => 100 + i));
-  assert.equal(res.title, "Handbook");
-  assert.match(res.document, /^sha1:[0-9a-f]{16}$/);
-  assert.equal(calls[0].user_id, "u1");
-  assert.equal(calls[0].instructions, "team facts");
-  assert.ok(calls[0].input.startsWith("Document: Handbook\n\n"));
-  assert.deepEqual(calls[0].source, { team: "apollo", document: res.document, chunk: 0, chunks: calls.length, title: "Handbook" });
-});
-
-test("addDocument(url) sends no API key and strips HTML; rejects PDF", async () => {
-  const s = fakeServer();
-  s.on("agentmem_enqueue", 1);
-  s.on("__other__", (url) => url.endsWith(".pdf")
-    ? new Response("%PDF-1.7", { headers: { "content-type": "application/pdf" } })
-    : new Response(HTML, { headers: { "content-type": "text/html; charset=utf-8" } }));
-  const db = client(s);
-  const res = await db.memory.addDocument({ url: "https://docs.example/handbook.html" });
-  const fetchReq = s.requests.find((r) => r.url.startsWith("https://docs.example"));
-  assert.equal(fetchReq.headers.authorization, undefined);
-  assert.equal(res.title, "Team Handbook");
-  assert.equal(s.calls("agentmem_enqueue")[0].source.url, "https://docs.example/handbook.html");
-  await assert.rejects(db.memory.addDocument({ url: "https://docs.example/x.pdf" }), UnsupportedDocument);
-});
-
-test("addDocument(path) and enqueue:false", async () => {
-  const s = fakeServer();
-  s.on("agentmem_ingest", [{ action: "add", memory_id: 1, previous_id: null, kind: "fact", content: "c", importance: 0.5, reason: "r" }]);
-  const dir = await mkdtemp(join(tmpdir(), "alohadb-"));
-  const p = join(dir, "notes.md");
-  await writeFile(p, "Para one.\n\nPara two.");
-  const db = client(s);
-  const res = await db.memory.addDocument({ path: p, enqueue: false });
-  assert.equal(res.title, "notes.md");
-  assert.equal(res.document, p);
-  assert.equal(res.actions.length, 1);
-  assert.equal(s.calls("agentmem_ingest")[0].input, "Document: notes.md\n\nPara one.\n\nPara two.");
-  const pdf = join(dir, "x.pdf");
-  await writeFile(pdf, "%PDF-1.4 ...");
-  await assert.rejects(db.memory.addDocument({ path: pdf }), UnsupportedDocument);
-  await assert.rejects(db.memory.addDocument({}), TypeError);
-  await assert.rejects(db.memory.addDocument({ text: "x", url: "http://y" }), TypeError);
 });

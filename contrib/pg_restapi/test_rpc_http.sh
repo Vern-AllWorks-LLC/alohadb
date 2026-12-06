@@ -1,11 +1,10 @@
 #!/bin/bash
-# End-to-end test of the pg_restapi RPC API (POST /rpc/<function>), API keys
-# and tenant-bound pg_agentmem roles over HTTP.
+# End-to-end test of the pg_restapi RPC API (POST /rpc/<function>), API keys,
+# Cypher through RPC, the table API, JWTs and HTTP-triggered functions.
 #
 #   test_rpc_http.sh <http-port>
 #
-# Needs a running server with pg_restapi (1.1+), pg_agentmem (1.2+) and
-# pg_graph available, and:
+# Needs a running server with pg_restapi (1.1+) and pg_graph available, and:
 #   shared_preload_libraries = 'pg_restapi'
 #   pg_restapi.port = <http-port>
 #   pg_restapi.listen_address = '127.0.0.1'
@@ -35,18 +34,38 @@ rpc() {
 }
 js() { python3 -c "import json,sys; d=json.load(open('$tmp/out')); print($1)"; }
 
-# ---- setup
+# ---- setup: test functions in public (rpct_*), notes isolated per role
 q "CREATE EXTENSION IF NOT EXISTS pg_restapi; ALTER EXTENSION pg_restapi UPDATE;
-   CREATE EXTENSION IF NOT EXISTS pg_agentmem; ALTER EXTENSION pg_agentmem UPDATE;
    CREATE EXTENSION IF NOT EXISTS pg_graph" >/dev/null
 q "DO \$\$BEGIN CREATE ROLE rpc_acme; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
    DO \$\$BEGIN CREATE ROLE rpc_globex; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$;
    DO \$\$BEGIN CREATE ROLE rpc_super SUPERUSER; EXCEPTION WHEN duplicate_object THEN NULL; END\$\$" >/dev/null
-q "SELECT agentmem_grant('rpc_acme', 'rpcacme'); SELECT agentmem_grant('rpc_globex', 'rpcglobex')" >/dev/null
 q "DELETE FROM pg_restapi_api_keys WHERE name LIKE 'rpctest%';
-   DELETE FROM agentmem_ingest_queue WHERE tenant_id IN ('rpcacme', 'rpcglobex');
-   DELETE FROM agentmem_memories WHERE tenant_id IN ('rpcacme', 'rpcglobex');
-   DELETE FROM agentmem_entities WHERE tenant_id IN ('rpcacme', 'rpcglobex')" >/dev/null
+   DROP TABLE IF EXISTS public.rpct_notes CASCADE;
+   CREATE TABLE public.rpct_notes (id bigserial PRIMARY KEY, owner name NOT NULL DEFAULT current_user,
+                                   body text NOT NULL, tags text[], meta jsonb);
+   ALTER TABLE public.rpct_notes ENABLE ROW LEVEL SECURITY;
+   CREATE POLICY own ON public.rpct_notes USING (owner = current_user);
+   GRANT SELECT, INSERT, DELETE ON public.rpct_notes TO rpc_acme, rpc_globex;
+   GRANT USAGE ON SEQUENCE public.rpct_notes_id_seq TO rpc_acme, rpc_globex;
+   CREATE OR REPLACE FUNCTION public.rpct_greet(name text DEFAULT 'world') RETURNS text
+     LANGUAGE sql AS \$f\$SELECT 'hello ' || name\$f\$;
+   CREATE OR REPLACE FUNCTION public.rpct_add(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b';
+   CREATE OR REPLACE FUNCTION public.rpct_rows(k int DEFAULT 3) RETURNS TABLE (n int, label text)
+     LANGUAGE sql AS \$f\$SELECT g, 'row ' || g FROM generate_series(1, k) g\$f\$;
+   CREATE OR REPLACE FUNCTION public.rpct_note(body text, tags text[] DEFAULT '{}', meta jsonb DEFAULT '{}')
+     RETURNS bigint LANGUAGE sql AS \$f\$INSERT INTO public.rpct_notes (body, tags, meta)
+                                           VALUES (body, tags, meta) RETURNING id\$f\$;
+   CREATE OR REPLACE FUNCTION public.rpct_my_notes() RETURNS SETOF public.rpct_notes
+     LANGUAGE sql STABLE AS 'SELECT * FROM public.rpct_notes ORDER BY id';
+   CREATE OR REPLACE FUNCTION public.rpct_forget(id bigint) RETURNS boolean LANGUAGE sql
+     AS \$f\$WITH d AS (DELETE FROM public.rpct_notes n WHERE n.id = rpct_forget.id RETURNING 1)
+            SELECT count(*) > 0 FROM d\$f\$;
+   CREATE OR REPLACE FUNCTION public.rpct_whoami() RETURNS name LANGUAGE sql AS 'SELECT current_user';
+   CREATE OR REPLACE FUNCTION public.rpct_fail(msg text) RETURNS void LANGUAGE plpgsql
+     AS \$f\$BEGIN RAISE EXCEPTION '%', msg; END\$f\$;
+   CREATE OR REPLACE FUNCTION public.rpct_none() RETURNS SETOF int LANGUAGE sql AS 'SELECT 1 WHERE false';
+   CREATE OR REPLACE FUNCTION public.rpct__internal() RETURNS int LANGUAGE sql AS 'SELECT 1'" >/dev/null
 KA=$(q "SELECT pg_restapi_create_key('rpctest-acme', 'rpc_acme')")
 KG=$(q "SELECT pg_restapi_create_key('rpctest-globex', 'rpc_globex')")
 KX=$(q "SELECT pg_restapi_create_key('rpctest-expired', 'rpc_acme', '-1 second')")
@@ -57,63 +76,60 @@ check "only the hash is stored" 0 "$(q "SELECT count(*) FROM pg_restapi_api_keys
 check "superuser keys refused" 1 "$(q "SELECT pg_restapi_create_key('rpctest-super', 'rpc_super')" 2>&1 | grep -c 'superuser')"
 
 # ---- authentication
-check "no credentials (default_role empty)" 403 "$(rpc '' agentmem_context '{}')"
-check "unknown key" 401 "$(rpc ak_0000 agentmem_context '{}')"
-check "expired key" 401 "$(rpc "$KX" agentmem_context '{}')"
-check "revoked key" 401 "$(rpc "$KR" agentmem_context '{}')"
-check "valid key" 200 "$(rpc "$KA" agentmem_context '{"query": "x"}')"
+check "no credentials (default_role empty)" 403 "$(rpc '' rpct_greet '{}')"
+check "unknown key" 401 "$(rpc ak_0000 rpct_greet '{}')"
+check "expired key" 401 "$(rpc "$KX" rpct_greet '{}')"
+check "revoked key" 401 "$(rpc "$KR" rpct_greet '{}')"
+check "valid key" 200 "$(rpc "$KA" rpct_greet '{"name": "x"}')"
 check "last_used_at recorded" 1 "$(q "SELECT count(*) FROM pg_restapi_api_keys WHERE name = 'rpctest-acme' AND last_used_at IS NOT NULL")"
+check "the key acts as its role" '"rpc_acme"' "$(rpc "$KA" rpct_whoami '{}' >/dev/null; cat "$tmp/out")"
 
 # ---- discovery
 code=$(curl -s -o "$tmp/out" -w '%{http_code}' -H "Authorization: Bearer $KA" "$BASE/rpc")
 check "GET /rpc" 200 "$code"
-check "lists agentmem_recall" 1 "$(js "sum(1 for f in d if f['name']=='agentmem_recall')")"
+check "lists rpct_rows" 1 "$(js "sum(1 for f in d if f['name']=='rpct_rows')")"
 check "hides internal functions" 0 "$(js "sum(1 for f in d if '__' in f['name'] or f['name'].startswith('_'))")"
-check "required args flagged" "True" "$(js "[a['required'] for f in d if f['name']=='agentmem_history' for a in f['args']][0]")"
+check "required args flagged" "True True" "$(js "' '.join(str(a['required']) for f in d if f['name']=='rpct_add' for a in f['args'])")"
+check "defaulted args not required" "False" "$(js "[a['required'] for f in d if f['name']=='rpct_rows' for a in f['args']][0]")"
 check "POST /rpc refused" 405 "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $KA" "$BASE/rpc")"
 
 # ---- calls
-check "remember" 200 "$(rpc "$KA" agentmem_remember '{"user_id": "ann", "content": "Ann prefers jasmine tea", "kind": "preference", "entities": ["Ann"], "importance": 0.8}')"
-MID=$(cat "$tmp/out")
-check "remember returns an id" 1 "$(echo "$MID" | grep -cE '^[0-9]+$')"
-check "tenant defaulted from the key's role" "rpcacme" "$(q "SELECT tenant_id FROM agentmem_memories WHERE id = $MID")"
-check "recall" 200 "$(rpc "$KA" agentmem_recall '{"user_id": "ann", "query": "jasmine", "k": 3}')"
-check "recall rows are objects" "Ann prefers jasmine tea" "$(js "d[0]['content']")"
-check "recall has scores" "True" "$(js "all(k in d[0] for k in ('score','semantic','keyword','graph','recency','importance'))")"
-check "context (scalar text)" 200 "$(rpc "$KA" agentmem_context '{"user_id": "ann", "query": "tea", "token_budget": 100}')"
-check "context body is a JSON string" "True" "$(js "isinstance(d, str) and 'jasmine' in d")"
-check "history (by id)" 200 "$(rpc "$KA" agentmem_history "{\"id\": $MID}")"
-check "update" 200 "$(rpc "$KA" agentmem_update "{\"id\": $MID, \"content\": \"Ann prefers oolong tea\"}")"
-check "enqueue (messages array)" 200 "$(rpc "$KA" agentmem_enqueue '{"user_id": "ann", "messages": [{"role": "user", "content": "I like hiking"}]}')"
-check "queued under the role's tenant" "rpcacme" "$(q "SELECT tenant_id FROM agentmem_ingest_queue ORDER BY id DESC LIMIT 1")"
-check "array argument (text[])" 200 "$(rpc "$KA" agentmem_entity '{"name": "Ann Lee", "kind": "person", "aliases": ["Ann", "A. Lee"]}')"
-check "aliases stored" '{"A. Lee",Ann}' "$(q "SELECT array_agg(a ORDER BY a) FROM agentmem_entities, unnest(aliases) a WHERE name = 'Ann Lee'")"
-check "void-free set function with no rows" 200 "$(rpc "$KA" agentmem_queue_stats '{}')"
+check "scalar text" 200 "$(rpc "$KA" rpct_greet '{"name": "Ann"}')"
+check "scalar body is a JSON string" "hello Ann" "$(js "d")"
+check "default argument" "hello world" "$(rpc "$KA" rpct_greet '{}' >/dev/null; js "d")"
+check "integers" "5" "$(rpc "$KA" rpct_add '{"a": 2, "b": 3}' >/dev/null; cat "$tmp/out")"
+check "set-returning: rows are objects" "3 row 3" "$(rpc "$KA" rpct_rows '{}' >/dev/null; js "str(len(d)) + ' ' + d[2]['label']")"
+check "array and jsonb arguments" 200 "$(rpc "$KA" rpct_note '{"body": "Ann prefers jasmine tea", "tags": ["tea", "ann"], "meta": {"src": "rpc"}}')"
+NID=$(cat "$tmp/out")
+check "returns the id" 1 "$(echo "$NID" | grep -cE '^[0-9]+$')"
+check "array stored" '{tea,ann}' "$(q "SELECT tags FROM public.rpct_notes WHERE id = $NID")"
+check "jsonb stored" 'rpc' "$(q "SELECT meta->>'src' FROM public.rpct_notes WHERE id = $NID")"
+check "row owned by the key's role" "rpc_acme" "$(q "SELECT owner FROM public.rpct_notes WHERE id = $NID")"
+check "set-returning with no rows" "[]" "$(rpc "$KA" rpct_none '{}' >/dev/null; cat "$tmp/out")"
+check "rows of a table type" 200 "$(rpc "$KA" rpct_my_notes '{}')"
 
-# ---- tenant isolation
-check "other tenant refused" 403 "$(rpc "$KA" agentmem_remember '{"tenant_id": "rpcglobex", "content": "sneaky"}')"
-check "refusal message" "True" "$(js "'bound to tenant' in d['error'] and d['sqlstate']=='42501'")"
-check "globex cannot see acme" 200 "$(rpc "$KG" agentmem_recall '{"query": "oolong"}')"
-check "globex recall is empty" 0 "$(js "len(d)")"
-check "globex cannot read acme history" 0 "$(rpc "$KG" agentmem_history "{\"id\": $MID}" >/dev/null; js "len(d)")"
-check "globex cannot forget acme memory" "false" "$(rpc "$KG" agentmem_forget "{\"id\": $MID}" >/dev/null; cat "$tmp/out")"
+# ---- isolation between keys (row-level security on the key's role)
+check "globex sees none of acme's rows" 0 "$(rpc "$KG" rpct_my_notes '{}' >/dev/null; js "len(d)")"
+check "globex cannot delete acme's row" "false" "$(rpc "$KG" rpct_forget "{\"id\": $NID}" >/dev/null; cat "$tmp/out")"
+check "acme sees its row" 1 "$(rpc "$KA" rpct_my_notes '{}' >/dev/null; js "len(d)")"
 
 # ---- errors
 check "unknown function" 404 "$(rpc "$KA" no_such_function '{}')"
-check "internal function hidden" 404 "$(rpc "$KA" agentmem__remember_impl '{"content": "x"}')"
-check "unknown argument" 400 "$(rpc "$KA" agentmem_recall '{"bogus": 1}')"
-check "missing required argument" 400 "$(rpc "$KA" agentmem_history '{}')"
-check "body must be an object" 400 "$(rpc "$KA" agentmem_recall '[1, 2]')"
-check "invalid JSON" 400 "$(rpc "$KA" agentmem_recall '{nope')"
-check "bad value type" 400 "$(rpc "$KA" agentmem_recall '{"k": "many"}')"
-check "function's own error" 400 "$(rpc "$KA" agentmem_remember '{"content": "  "}')"
+check "internal function hidden" 404 "$(rpc "$KA" rpct__internal '{}')"
+check "unknown argument" 400 "$(rpc "$KA" rpct_rows '{"bogus": 1}')"
+check "missing required argument" 400 "$(rpc "$KA" rpct_add '{"a": 1}')"
+check "body must be an object" 400 "$(rpc "$KA" rpct_rows '[1, 2]')"
+check "invalid JSON" 400 "$(rpc "$KA" rpct_rows '{nope')"
+check "bad value type" 400 "$(rpc "$KA" rpct_rows '{"k": "many"}')"
+check "function's own error" 400 "$(rpc "$KA" rpct_fail '{"msg": "nope"}')"
+check "error message passed through" "nope" "$(js "d['error']")"
 check "error carries SQLSTATE" "P0001" "$(js "d['sqlstate']")"
 check "invalid function name" 400 "$(rpc "$KA" 'x;drop' '{}')"
-check "GET on a function" 405 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KA" "$BASE/rpc/agentmem_recall")"
+check "GET on a function" 405 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KA" "$BASE/rpc/rpct_rows")"
 check "function not in rpc_schemas" 404 "$(rpc "$KA" pg_reload_conf '{}')"
-q "REVOKE EXECUTE ON FUNCTION agentmem_context(text,text,text,text,text,int,int,vector,jsonb,timestamptz,jsonb,boolean) FROM PUBLIC" >/dev/null
-check "no EXECUTE privilege -> not found" 404 "$(rpc "$KA" agentmem_context '{"query": "x"}')"
-q "GRANT EXECUTE ON FUNCTION agentmem_context(text,text,text,text,text,int,int,vector,jsonb,timestamptz,jsonb,boolean) TO PUBLIC" >/dev/null
+q "REVOKE EXECUTE ON FUNCTION public.rpct_greet(text) FROM PUBLIC" >/dev/null
+check "no EXECUTE privilege -> not found" 404 "$(rpc "$KA" rpct_greet '{"name": "x"}')"
+q "GRANT EXECUTE ON FUNCTION public.rpct_greet(text) TO PUBLIC" >/dev/null
 
 # ---- graph through RPC (Cypher)
 q "DROP TABLE IF EXISTS rpc_people, rpc_knows;
@@ -227,7 +243,10 @@ q "DROP SCHEMA functions CASCADE" >/dev/null 2>&1
 # ---- cleanup
 q "DROP TABLE public.rpc_items, rpc_people, rpc_knows CASCADE; SELECT graph_drop('rpcg');
    DELETE FROM pg_restapi_api_keys WHERE name LIKE 'rpctest%';
-   SELECT agentmem_revoke('rpc_acme'); SELECT agentmem_revoke('rpc_globex')" >/dev/null 2>&1
+   DROP TABLE public.rpct_notes CASCADE;
+   DROP FUNCTION public.rpct_greet(text), public.rpct_add(int, int), public.rpct_rows(int),
+                 public.rpct_note(text, text[], jsonb), public.rpct_forget(bigint), public.rpct_whoami(),
+                 public.rpct_fail(text), public.rpct_none(), public.rpct__internal()" >/dev/null 2>&1
 
 [ $fail = 0 ] && echo "# all tests passed" || echo "# SOME TESTS FAILED"
 exit $fail

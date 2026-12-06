@@ -266,8 +266,22 @@ jobs:
               install_name_tool -delete_rpath /usr/local/alohadb/lib "$f" 2>/dev/null || true
               case "$f" in
                 "$P"/bin/*) install_name_tool -add_rpath @executable_path/../lib "$f" 2>/dev/null || true ;;
+                "$P"/lib/*/*)
+                  # deeper (lib/pgxs/src/test/regress/pg_regress ...): rpath back to lib/
+                  rel=$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], os.path.dirname(sys.argv[2])))' "$P/lib" "$f")
+                  install_name_tool -add_rpath "@loader_path/$rel" "$f" 2>/dev/null || true ;;
                 *)          install_name_tool -add_rpath @loader_path "$f" 2>/dev/null || true ;;
               esac
+            done
+            # Everything under lib/ finds the bundled libraries relative to itself
+            # (@loader_path), not to the running program, so programs outside bin/
+            # (pg_regress in lib/pgxs, a client loading libpq) can load them too.
+            find "$P/lib" -type f | while read -r f; do
+              file -b "$f" | grep -q 'Mach-O' || continue
+              rel=$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], os.path.dirname(sys.argv[2])))' "$P/lib/bundled" "$f")
+              { otool -L "$f" | awk 'NR>1 {print $1}' | grep '^@executable_path/../lib/bundled/' || true; } | while read -r dep; do
+                install_name_tool -change "$dep" "@loader_path/$rel/$(basename "$dep")" "$f"
+              done
             done
             find "$P" -path "$P/python" -prune -o -type f -print | while read -r f; do
               if file -b "$f" | grep -q 'Mach-O'; then codesign --force -s - "$f" 2>/dev/null || true; fi
@@ -314,8 +328,6 @@ jobs:
             -c "CREATE EXTENSION pg_graph" \
             -c "CREATE EXTENSION pg_agenttrace" \
             -c "SELECT agenttrace.agenttrace_ingest_span('5b8efff798038103d269b633813fc60c', '0000000000000001', 'smoke', now()) AS span_ingested" \
-            -c "CREATE EXTENSION pg_agentmem" \
-            -c "SELECT agentmem_remember(content => 'smoke test memory') > 0 AS memory_saved" \
             -c "CREATE EXTENSION pg_python CASCADE" \
             -c "SELECT python_eval('import sys, ssl, sqlite3, json; return [sys.version.split()[0], sys.prefix]')" \
             -c "SELECT python_eval('return {\"sum\": args[\"a\"] + args[\"b\"]}', '{\"a\":2,\"b\":3}')" \
@@ -447,8 +459,6 @@ jobs:
             -c "CREATE EXTENSION pg_graph" \
             -c "CREATE EXTENSION pg_agenttrace" \
             -c "SELECT agenttrace.agenttrace_ingest_span('5b8efff798038103d269b633813fc60c', '0000000000000001', 'smoke', now()) AS span_ingested" \
-            -c "CREATE EXTENSION pg_agentmem" \
-            -c "SELECT agentmem_remember(content => 'smoke test memory') > 0 AS memory_saved" \
             -c "CREATE EXTENSION pg_python CASCADE" \
             -c "SELECT python_eval('import sys, ssl, sqlite3, json; return [sys.version.split()[0], sys.prefix]')" \
             -c "SELECT python_eval('return {\"sum\": args[\"a\"] + args[\"b\"]}', '{\"a\":2,\"b\":3}')" \
