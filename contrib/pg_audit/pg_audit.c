@@ -83,8 +83,7 @@ static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
  * AES-256-GCM encryption helpers
  *
  * Line format when encrypted: "ENC:" + base64(nonce_12 + ciphertext + tag_16)
- * Standard NIST SP 800-38D pattern, same as AWS Secrets Manager,
- * Ansible Vault, HashiCorp Vault transit engine.
+ * Standard NIST SP 800-38D (GCM) construction.
  * ---------------------------------------------------------------- */
 
 /* Base64 encode (simple, no line breaks) */
@@ -165,6 +164,25 @@ parse_hex_key(const char *hex, unsigned char *key)
 		if (sscanf(hex + i * 2, "%02x", &byte) != 1)
 			return false;
 		key[i] = (unsigned char) byte;
+	}
+	return true;
+}
+
+/*
+ * pg_audit.encryption_key must be empty or exactly 64 hex digits; anything
+ * else used to be accepted and then every entry was written in plaintext.
+ */
+static bool
+check_audit_encryption_key(char **newval, void **extra, GucSource source)
+{
+	const char *v = *newval;
+
+	if (v == NULL || v[0] == '\0')
+		return true;
+	if (strlen(v) != 64 || strspn(v, "0123456789abcdefABCDEF") != 64)
+	{
+		GUC_check_errdetail("The key must be 64 hexadecimal digits (256 bits), e.g. from \"openssl rand -hex 32\".");
+		return false;
 	}
 	return true;
 }
@@ -1056,8 +1074,8 @@ _PG_init(void)
 							   &audit_encryption_key,
 							   "",
 							   PGC_SIGHUP,
-							   GUC_SUPERUSER_ONLY,
-							   NULL, NULL, NULL);
+							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
+							   check_audit_encryption_key, NULL, NULL);
 
 	MarkGUCPrefixReserved("pg_audit");
 

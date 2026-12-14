@@ -106,7 +106,7 @@ _PG_init(void)
 							   &vault_passphrase,
 							   "",
 							   PGC_SUSET,
-							   0,
+							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
 							   NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved(VAULT_GUC_PREFIX);

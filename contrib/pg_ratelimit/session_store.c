@@ -3,6 +3,7 @@
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
 #include "utils/builtins.h"
+#include "utils/json.h"
 #include "utils/jsonb.h"
 #include "utils/snapmgr.h"
 #include "pg_ratelimit.h"
@@ -140,7 +141,8 @@ session_get_all(PG_FUNCTION_ARGS)
             char *v = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2);
 
             if (i > 0) appendStringInfoString(&json_buf, ", ");
-            appendStringInfo(&json_buf, "\"%s\": %s", k, v ? v : "null");
+            escape_json(&json_buf, k);
+            appendStringInfo(&json_buf, ": %s", v ? v : "null");
         }
     }
 
@@ -190,7 +192,9 @@ Datum
 session_touch(PG_FUNCTION_ARGS)
 {
     char *session_id = text_to_cstring(PG_GETARG_TEXT_PP(0));
-    char *ttl_str = PG_ARGISNULL(1) ? "24 hours" : text_to_cstring(PG_GETARG_TEXT_PP(1));
+    /* ttl is declared interval in SQL */
+    char *ttl_str = PG_ARGISNULL(1) ? "24 hours" :
+        DatumGetCString(DirectFunctionCall1(interval_out, PG_GETARG_DATUM(1)));
     StringInfoData sql;
 
     SPI_connect();
