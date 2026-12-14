@@ -40,6 +40,7 @@ PI() { "$B/pg_install" "$@"; }
 
 SHARE=$("$B/pg_config" --sharedir)
 LIB=$("$B/pg_config" --pkglibdir)
+MAJOR=$("$B/pg_config" --version | sed 's/^[^0-9]*\([0-9]*\).*/\1/')
 DLSUFFIX=.so
 case "$(uname -s)" in
   Darwin) DLSUFFIX=.dylib ;;
@@ -185,7 +186,7 @@ fi
 PY3=$(command -v python3 || command -v python || true)
 if [ -n "$PY3" ]; then
 PLATFORM=$(PI --help | sed -n 's/.*platform of a flat lib\/ (default \(.*\))/\1/p')
-ABI="alohadb-$("$B/pg_config" --version | sed 's/^[^0-9]*\([0-9]*\).*/\1/')"
+ABI="alohadb-$MAJOR"
 "$PY3" - "$W/pkgs" "$PLATFORM" "$DLSUFFIX" "$ABI" <<'PY' && ok "made malicious packages" || bad "made malicious packages"
 import sys, zipfile, hashlib, json
 d = sys.argv[1]
@@ -220,7 +221,7 @@ if [ "${SKIP_BUILD:-}" != 1 ]; then
   expect_ok "install it" PI "$W/pkgs/pi_hello.zip"
   expect_eq "the C extension works" \
     "$(sql "CREATE EXTENSION pi_hello; SELECT pi_hello('world'), (pi_pair(7)).b, pi_first(pi_pair(5)), pi_first(ROW(9, 'x'))")" \
-    "hello, world (built for 21)|pair|5|9"
+    "hello, world (built for $MAJOR)|pair|5|9"
   expect_fail "a library in use keeps its extension" "is in use" PI --remove pi_hello
   # a conflicting library in shared_preload_libraries must not stop the server
   if [ $HAVE_PG_HTTP = 1 ]; then

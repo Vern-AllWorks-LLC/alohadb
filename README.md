@@ -1843,9 +1843,12 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
-### Unreleased — rebased on PostgreSQL 19
+### 22.0.0 — unreleased
 
-- Based on PostgreSQL **19.0** (from 18.7). This is a new PostgreSQL major version: the on-disk catalog format changed, so existing clusters need `al_upgrade` (pg_upgrade) or dump/restore, and extension libraries must be rebuilt.
+**Rebased on PostgreSQL 19.**
+
+- Based on PostgreSQL **19.0** (from 18.7). This is a new PostgreSQL major version, hence AlohaDB 22: the catalog format changed, so existing clusters need `pg_upgrade` or dump/restore, and extension libraries (and `pg_install` packages, ABI `alohadb-22`) must be rebuilt. Existing `hnsw` / `ivfflat` indexes carry over unchanged.
+- `pg_upgrade`, `pg_dump` and `psql` know that AlohaDB 20 and 21 are based on PostgreSQL 18, so they upgrade, dump and describe those servers correctly.
 - `pg_compat19` is now empty: everything it backported is built in. It is kept so that dumps of databases that used it restore. Before a `pg_upgrade`, `DROP EXTENSION pg_compat19` (its objects would collide with the built-in ones) and re-create it afterwards if wanted.
 - `extension_abi_compat = 'pg19'` replaces `'pg18'`: it allows libraries built for stock PostgreSQL 19. `pg_install` packages use the `postgresql-19` ABI. `'pg18'` is still accepted but allows nothing.
 - The `lirs` buffer eviction strategy and the lock-free buffer mapping table were ported to PostgreSQL 19's buffer manager (64-bit buffer state, no freelist, victim buffers pinned by the strategy).
