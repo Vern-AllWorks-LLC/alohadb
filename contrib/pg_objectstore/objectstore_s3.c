@@ -270,6 +270,7 @@ s3_do_request(const char *method,
 			  size_t		body_len)
 {
 	CURL		   *curl;
+	ObjectstoreUpload upload;
 	CURLcode		res;
 	CurlBuffer		buf;
 	struct curl_slist *headers = NULL;
@@ -328,8 +329,16 @@ s3_do_request(const char *method,
 		curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
 	else if (strcmp(method, "PUT") == 0)
 	{
+		/*
+		 * Without a read function libcurl treats READDATA as a FILE * and
+		 * crashed the backend.
+		 */
+		upload.data = body;
+		upload.len = body_len;
+		upload.pos = 0;
 		curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
-		curl_easy_setopt(curl, CURLOPT_READDATA, body);
+		curl_easy_setopt(curl, CURLOPT_READFUNCTION, objectstore_upload_read);
+		curl_easy_setopt(curl, CURLOPT_READDATA, &upload);
 		curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE,
 						 (curl_off_t) body_len);
 	}

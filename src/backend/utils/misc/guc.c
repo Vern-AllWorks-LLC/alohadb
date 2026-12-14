@@ -1076,6 +1076,17 @@ add_placeholder_variable(const char *name, int elevel)
 	var->group = CUSTOM_OPTIONS;
 	var->short_desc = "GUC placeholder variable";
 	var->flags = GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_CUSTOM_PLACEHOLDER;
+
+	/*
+	 * AlohaDB: secret settings of extensions (vault passphrase, licence key)
+	 * must not be readable by every role while the defining library is not
+	 * yet loaded in this process.  The library's own definition replaces the
+	 * placeholder and its flags when it loads.
+	 */
+	if (strcmp(name, "pg_vault.passphrase") == 0 ||
+		strcmp(name, "pg_audit.encryption_key") == 0 ||
+		strcmp(name, "alohadb_pro.license_key") == 0)
+		var->flags |= GUC_SUPERUSER_ONLY;
 	var->vartype = PGC_STRING;
 
 	/*

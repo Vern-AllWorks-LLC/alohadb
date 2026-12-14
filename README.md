@@ -4,6 +4,8 @@ AlohaDB is an AI-native database built on PostgreSQL 19 (currently based on 19.0
 
 Since 21.0, AlohaDB uses the stock PostgreSQL program and file names (`postgres`, `psql`, `initdb`, `pg_ctl`, `postgresql.conf`, `pg_hba.conf`, ...), and every AlohaDB extension is named `pg_*`, so PostgreSQL tools, drivers, packaging scripts and tutorials work unchanged. Coming from AlohaDB 20.x? See [Names in AlohaDB 21 and upgrading from 20.x](#names-in-alohadb-21-and-upgrading-from-20x).
 
+**How-to guides.** Step-by-step setup for the features that need more than a database connection — connecting an LLM, ingesting documents, RAG, agent memory, the key-value cache, connection pooling, the REST API, edge functions, jobs and change streams, object storage, replication, TLS, audit logging and secrets — is in [docs/howto](docs/howto/README.md) and at <https://vernallworks.com/docs-alohadb-howto.php>.
+
 ## AI, Vectors & Inference
 
 ### `pg_vector` — Vector type & ANN search
@@ -390,6 +392,8 @@ SELECT pg_realtime_cleanup('1 hour');
 
 Durable message queue with consumer groups, visibility timeouts, acknowledgements, and retention.
 
+**Known limitations in 22.0:** messages whose visibility timeout expires are not redelivered and `retention_period` is not enforced; the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md) shows SQL that does both.
+
 ```sql
 CREATE EXTENSION pg_queue;
 SELECT queue_create('jobs', '30 seconds', '7 days');
@@ -404,6 +408,8 @@ SELECT queue_ack('jobs', 1);
 
 Inbound streaming consumer for Apache Kafka and Amazon Kinesis that lands messages as queryable rows.
 
+**Preview — not functional in 22.0:** the consumer worker does not run (it queries columns the extension does not create), the packaged library is not linked to a Kafka client library, and the Kinesis consumer is a stub. Do not preload it.
+
 ```sql
 CREATE EXTENSION pg_kafka;
 SELECT kafka_consumer_create('events', 'broker:9092', 'clicks');
@@ -416,6 +422,8 @@ SELECT * FROM kafka_messages_poll('events', 1000);
 ### `pg_cdc_arrow` — Arrow IPC change data capture
 
 Logical decoding output plugin that emits change data capture in Arrow IPC format for efficient downstream consumption.
+
+**Known limitations in 22.0:** the output is an AlohaDB-specific Arrow-style framing that standard Arrow readers cannot open, it carries no table name or operation, and streaming replication clients (`pg_recvlogical`) fail; read it with `pg_logical_slot_get_binary_changes()` as shown in the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md).
 
 ```sql
 CREATE EXTENSION pg_cdc_arrow;
@@ -604,6 +612,8 @@ Server options: `region` (default `us-east-1`), `endpoint` (superuser only), `ur
 
 Cloud object storage reader and writer for S3, GCS, and Azure Blob, with credential management.
 
+**Preview in 22.0:** request signing does not yet follow the standard S3 signature rules, so S3-compatible services reject the requests, and an `endpoint` drops the bucket name. For reading Parquet, CSV and JSON from S3 use `pg_parquetio`, which signs correctly (see the [object storage guide](docs/howto/object-storage-and-tiering.md)).
+
 ```sql
 CREATE EXTENSION pg_objectstore;
 SELECT objectstore_credential_register('s3', 'prod', '{"region":"us-west-2"}');
@@ -616,6 +626,8 @@ SELECT * FROM objectstore_list('s3://bucket/', 'prod');
 ### `pg_tiering` — Automatic storage tiering
 
 Automatic storage tiering for partitioned tables, moving aged partitions to a colder tablespace by time-based rules.
+
+**Known limitations in 22.0:** rules work only for tables in the `public` schema, and `pg_tiering_check_now()` and `pg_tiering_status()` do not work; the background worker moves partitions on its schedule (see the [object storage guide](docs/howto/object-storage-and-tiering.md)).
 
 ```sql
 CREATE EXTENSION pg_tiering;
@@ -1341,9 +1353,9 @@ SELECT * FROM rebalance_shards();
 
 **Use case:** Scale a large table across multiple nodes by sharding on a distribution key.
 
-### `pg_pool` — Built-in connection pooling
+### `pg_pool` — Built-in connection pooling (preview)
 
-Built-in connection pooling with status, settings, and reset controls.
+Connection pool settings, status and reset controls in shared memory. **The connection proxy itself is not implemented yet:** the background worker starts but does not open `pg_pool.port`, so clients cannot connect through it. Until it is, pool connections in the application or the client driver (see the [pooling how-to guide](docs/howto/pooling-and-scale-to-zero.md)).
 
 ```sql
 CREATE EXTENSION pg_pool;
@@ -1351,7 +1363,7 @@ SELECT * FROM pool_status();
 SELECT pool_reset();
 ```
 
-**Use case:** Handle many short-lived client connections efficiently without an external pooler.
+**Use case:** Planned: handle many short-lived client connections without a separate pooler.
 
 ### `pg_scale` — Scale-to-zero management
 
@@ -1395,10 +1407,10 @@ SELECT audit_decrypt_log(:encrypted_line, :key, true);
 
 ### `pg_vault` — Encrypted secrets store
 
-Encrypted secrets store built on pgcrypto, with row-level security, audit trail, and key rotation. Requires `pgcrypto`. Secrets are encrypted with AES-256 (OpenPGP symmetric encryption); secrets stored by releases before 21.9 used AES-128 and are still read, and `pg_vault_rotate_key(old, new)` re-encrypts every secret with AES-256 (pass the same passphrase twice to keep it).
+Encrypted secrets store built on pgcrypto, with row-level security, audit trail, and key rotation. Requires `pgcrypto`. Secrets are encrypted with AES-256 (OpenPGP symmetric encryption); secrets stored by releases before 21.9 used AES-128 and are still read, and `pg_vault_rotate_key(old, new)` re-encrypts every secret with AES-256 (pass the same passphrase twice to keep it). The passphrase is the superuser-only setting `pg_vault.passphrase`; keep it in a file readable only by the server (for example `include_if_exists = 'vault.conf'` with mode 600) and restart rather than reload after changing it (a reload writes changed setting values to the server log). See the [security how-to guide](docs/howto/security-tls-audit-vault.md).
 
 ```sql
-CREATE EXTENSION pg_vault;
+CREATE EXTENSION pg_vault CASCADE;   -- also installs pgcrypto
 SELECT pg_vault_store('api_key', 'sk-123', 'Payments API key');
 SELECT pg_vault_fetch('api_key');
 SELECT * FROM pg_vault_list();
@@ -1536,6 +1548,8 @@ SELECT * FROM cron_job_status();
 ### `pg_pipeline` — DAG-based ETL orchestration
 
 DAG-based ETL pipeline orchestration with task dependency tracking and run history.
+
+**Preview — not functional in 22.0:** pipeline definitions and runs are recorded, but the background worker does not execute tasks.
 
 ```sql
 CREATE EXTENSION pg_pipeline;
@@ -1843,7 +1857,7 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 
 ## Release notes
 
-### 22.0.0 — unreleased
+### 22.0.0 — December 2026
 
 **Rebased on PostgreSQL 19.**
 
@@ -1852,8 +1866,16 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 - `pg_compat19` is now empty: everything it backported is built in. It is kept so that dumps of databases that used it restore. Before a `pg_upgrade`, `DROP EXTENSION pg_compat19` (its objects would collide with the built-in ones) and re-create it afterwards if wanted.
 - `extension_abi_compat = 'pg19'` replaces `'pg18'`: it allows libraries built for stock PostgreSQL 19. `pg_install` packages use the `postgresql-19` ABI. `'pg18'` is still accepted but allows nothing.
 - The `lirs` buffer eviction strategy and the lock-free buffer mapping table were ported to PostgreSQL 19's buffer manager (64-bit buffer state, no freelist, victim buffers pinned by the strategy).
-- Fixed: Raft replication state in shared memory was never allocated; `replication_mode = 'raft'` now has its shared state.
+- `replication_mode = 'raft'` and the `raft_*` settings are accepted but have no effect yet (no leader election, automatic failover or commit quorum); use streaming replication with `synchronous_standby_names` (see the [replication how-to guide](docs/howto/replication.md)). Its shared memory, which was never allocated before, is now set up.
+- Security fixes: `pg_vault.passphrase` could be read by any role (`SHOW`); NULL arguments to `pg_ratelimit` functions crashed the server and `session_touch()` always crashed; `ratelimit_reset_all()`, `scale_suspend()`, `scale_configure()` and `pool_reset()` were executable by every role (`pg_ratelimit`, `pg_scale` and `pg_pool` 1.1; run `ALTER EXTENSION ... UPDATE` in existing databases); `alohadb functions deploy --grant` left functions callable by `PUBLIC`.
+- Fixed: `pg_realtime` failed on every change to a subscribed table (since 21.0). `pg_audit.encryption_key` now must be 64 hex digits; an invalid key used to be accepted and every entry was then written in plaintext. `session_get_all()` escapes keys; `ratelimit_sliding_window()` rejects windows over 60 seconds instead of silently shortening them.
+- `pg_pool`: the connection proxy is not implemented yet, and the documentation and log now say so (the worker never opened its port).
+- Fixed: `pg_cronjobs` day-of-week schedules (1–6 never ran, 0 ran every day; 7 is now accepted for Sunday) and jobs skipped when several were due at once; `objectstore_put()` crashed the server.
+- The documentation now states known limitations of `pg_queue`, `pg_kafka`, `pg_cdc_arrow`, `pg_objectstore`, `pg_tiering` and `pg_pipeline`.
+- Secret settings (`pg_vault.passphrase`, `pg_audit.encryption_key`, `alohadb_pro.license_key`) set in `postgresql.conf` are hidden from ordinary roles even before their library is loaded.
 - Fixed: `pg_rewind` refused targets with xxHash3 data checksums unless `wal_log_hints` was on.
+- Fixed: `pg_install --build` with `--pg-config` of a stock PostgreSQL 19 installation (it still expected 18).
+- New step-by-step how-to guides in `docs/howto` (also on the website).
 
 ### 21.11.0 — December 2026
 

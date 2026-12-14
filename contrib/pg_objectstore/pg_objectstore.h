@@ -59,4 +59,15 @@ extern Datum objectstore_put(PG_FUNCTION_ARGS);
 extern Datum objectstore_list(PG_FUNCTION_ARGS);
 extern Datum objectstore_delete(PG_FUNCTION_ARGS);
 
+/* Request body for PUT uploads (libcurl read callback) */
+typedef struct ObjectstoreUpload
+{
+	const char *data;
+	size_t		len;
+	size_t		pos;
+} ObjectstoreUpload;
+
+extern size_t objectstore_upload_read(char *buf, size_t size, size_t nitems,
+									  void *userdata);
+
 #endif							/* ALOHADB_OBJECTSTORE_H */
