@@ -233,76 +233,14 @@ cron_parse(const char *expr, CronSchedule *sched)
 		return false;
 	if (!parse_field(sched->month, 12, 1, 12, fields[3]))
 		return false;
-	if (!parse_field(sched->dow, 7, 0, 6, fields[4]))
-		return false;
-
-	/*
-	 * Normalize day-of-week: if 7 was specified (some cron implementations
-	 * allow 0 and 7 for Sunday), we need to handle it.  Since our dow array
-	 * is only 7 elements (0-6), value 7 maps to index 7 which is out of
-	 * bounds in parse_field.  We handle this by re-parsing the dow field
-	 * specially if the expression contains '7'.
-	 *
-	 * Actually, parse_field for dow uses max_val=6, so '7' alone would fail.
-	 * We handle the "0 and 7 both mean Sunday" by pre-processing.
-	 */
+	/* day of week: 0-7, where both 0 and 7 mean Sunday */
 	{
-		/*
-		 * Re-check: if the original dow field contained '7', replace with '0'
-		 * and re-parse.  This is a simple approach.
-		 */
-		char		dow_buf[64];
-		bool		has_seven = false;
-		const char *q;
+		bool		dow8[8];
 
-		strlcpy(dow_buf, fields[4], sizeof(dow_buf));
-
-		/* Check if '7' appears as a value (not part of a larger number) */
-		for (q = dow_buf; *q != '\0'; q++)
-		{
-			if (*q == '7')
-			{
-				/* Check it's not part of a multi-digit number */
-				bool	prev_digit = (q > dow_buf && isdigit((unsigned char) *(q - 1)));
-				bool	next_digit = isdigit((unsigned char) *(q + 1));
-
-				if (!prev_digit && !next_digit)
-				{
-					has_seven = true;
-					break;
-				}
-			}
-		}
-
-		if (has_seven)
-		{
-			/* Replace standalone '7' with '0' */
-			char	fixed[64];
-			char   *dst = fixed;
-			const char *src = dow_buf;
-
-			while (*src != '\0')
-			{
-				if (*src == '7')
-				{
-					bool	prev_d = (src > dow_buf && isdigit((unsigned char) *(src - 1)));
-					bool	next_d = isdigit((unsigned char) *(src + 1));
-
-					if (!prev_d && !next_d)
-					{
-						*dst++ = '0';
-						src++;
-						continue;
-					}
-				}
-				*dst++ = *src++;
-			}
-			*dst = '\0';
-
-			/* Re-parse with the fixed string */
-			if (!parse_field(sched->dow, 7, 0, 6, fixed))
-				return false;
-		}
+		if (!parse_field(dow8, 8, 0, 7, fields[4]))
+			return false;
+		memcpy(sched->dow, dow8, sizeof(sched->dow));
+		sched->dow[0] = sched->dow[0] || dow8[7];
 	}
 
 	return true;
@@ -406,10 +344,11 @@ cron_next_run(const CronSchedule *sched, TimestampTz from)
 		if (timestamp2tm(ts, &tz_offset, &tm, &fsec, NULL, session_timezone) != 0)
 			return DT_NOBEGIN;
 
-		/* pg_tm.tm_wday: 0 = Sunday, matching cron convention */
-		wday = tm.tm_wday;
-		if (wday < 0 || wday > 6)
-			wday = 0;
+		/*
+		 * 0 = Sunday, matching cron.  timestamp2tm() does not set tm_wday,
+		 * so compute it from the date.
+		 */
+		wday = j2day(date2j(tm.tm_year, tm.tm_mon, tm.tm_mday));
 
 		if (!sched->dow[wday])
 		{

@@ -1,0 +1,47 @@
+CREATE EXTENSION pg_cronjobs;
+-- day of week: 0 and 7 are Sunday; every day gets a next run on that weekday
+SELECT cron_schedule_named('dow' || d, '0 9 * * ' || d, 'SELECT 1') > 0 AS ok
+  FROM generate_series(0, 7) d;
+ ok 
+----
+ t
+ t
+ t
+ t
+ t
+ t
+ t
+ t
+(8 rows)
+
+SELECT jobname, next_run IS NOT NULL AS has_next,
+       extract(dow FROM next_run) AS dow, extract(hour FROM next_run) AS hour
+  FROM cron_job_status() ORDER BY jobname;
+ jobname | has_next | dow | hour 
+---------+----------+-----+------
+ dow0    | t        |   0 |    9
+ dow1    | t        |   1 |    9
+ dow2    | t        |   2 |    9
+ dow3    | t        |   3 |    9
+ dow4    | t        |   4 |    9
+ dow5    | t        |   5 |    9
+ dow6    | t        |   6 |    9
+ dow7    | t        |   0 |    9
+(8 rows)
+
+SELECT cron_schedule_named('weekdays', '30 8 * * 1-5', 'SELECT 1') > 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SELECT extract(dow FROM next_run) BETWEEN 1 AND 5 AS weekday
+  FROM cron_job_status() WHERE jobname = 'weekdays';
+ weekday 
+---------
+ t
+(1 row)
+
+SELECT cron_schedule_named('bad', '0 9 * * 8', 'SELECT 1');
+ERROR:  invalid cron expression: "0 9 * * 8"
+DROP EXTENSION pg_cronjobs;
