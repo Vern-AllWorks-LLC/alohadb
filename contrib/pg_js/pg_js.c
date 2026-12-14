@@ -67,6 +67,7 @@
 #include "pg_js.h"
 #include "pg_js_edge.h"
 #include "pg_js_prelude.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(.name = "pg_js",.version = "1.0");
 
@@ -281,7 +282,7 @@ clean_stack(char *stack)
 /*
  * Raise the pending JavaScript exception of e as a SQL error.
  */
-static pg_noreturn void
+pg_noreturn static void
 report_exception(PgJsEntry *e)
 {
 	JSContext  *ctx = e->ctx;

@@ -43,6 +43,8 @@
 #include "utils/timestamp.h"
 
 #include "pg_tsmanage.h"
+#include "utils/tuplestore.h"
+#include "utils/wait_event.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_tsmanage",

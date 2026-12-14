@@ -6,9 +6,9 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: pg_rewind (PostgreSQL) 18\n"
+"Project-Id-Version: pg_rewind (PostgreSQL) 19\n"
 "Report-Msgid-Bugs-To: pgsql-bugs@lists.postgresql.org\n"
-"POT-Creation-Date: 2026-11-03 14:53+0000\n"
+"POT-Creation-Date: 2026-11-03 15:53+0000\n"
 "PO-Revision-Date: 2026-11-04 08:45+0800\n"
 "Last-Translator: Ruohang Feng <rh@vonng.com>\n"
 "Language-Team: Chinese (Simplified) <pgsql-translators@postgresql.org>\n"
@@ -18,53 +18,53 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-#: ../../../src/common/logging.c:279
+#: ../../../src/common/logging.c:293 ../../../src/common/logging.c:295
 #, c-format
 msgid "error: "
 msgstr "错误: "
 
-#: ../../../src/common/logging.c:286
+#: ../../../src/common/logging.c:302 ../../../src/common/logging.c:304
 #, c-format
 msgid "warning: "
 msgstr "警告: "
 
-#: ../../../src/common/logging.c:297
+#: ../../../src/common/logging.c:315 ../../../src/common/logging.c:317
 #, c-format
 msgid "detail: "
 msgstr "详情: "
 
-#: ../../../src/common/logging.c:304
+#: ../../../src/common/logging.c:324 ../../../src/common/logging.c:326
 #, c-format
 msgid "hint: "
 msgstr "提示: "
 
-#: ../../common/controldata_utils.c:97 file_ops.c:349
+#: ../../common/controldata_utils.c:98 file_ops.c:349
 #, c-format
 msgid "could not open file \"%s\" for reading: %m"
 msgstr "无法打开文件 \"%s\" 进行读取: %m"
 
-#: ../../common/controldata_utils.c:110 file_ops.c:364 local_source.c:102
+#: ../../common/controldata_utils.c:111 file_ops.c:364 local_source.c:102
 #: local_source.c:161 parsexlog.c:371
 #, c-format
 msgid "could not read file \"%s\": %m"
 msgstr "无法读取文件 \"%s\": %m"
 
-#: ../../common/controldata_utils.c:119 file_ops.c:367 parsexlog.c:373
+#: ../../common/controldata_utils.c:120 file_ops.c:367 parsexlog.c:373
 #, c-format
 msgid "could not read file \"%s\": read %d of %zu"
 msgstr "无法读取文件 \"%1$s\": 应读取 %3$zu，实际读取 %2$d"
 
-#: ../../common/controldata_utils.c:132 ../../common/controldata_utils.c:280
+#: ../../common/controldata_utils.c:133 ../../common/controldata_utils.c:281
 #: local_source.c:119 local_source.c:170
 #, c-format
 msgid "could not close file \"%s\": %m"
 msgstr "无法关闭文件 \"%s\": %m"
 
-#: ../../common/controldata_utils.c:168
+#: ../../common/controldata_utils.c:169
 msgid "byte ordering mismatch"
 msgstr "字节序不匹配"
 
-#: ../../common/controldata_utils.c:170
+#: ../../common/controldata_utils.c:171
 #, c-format
 msgid ""
 "possible byte ordering mismatch\n"
@@ -78,7 +78,7 @@ msgstr ""
 "字节序不一致。若确实如此，下列结果将不正确，且\n"
 "安装的 PostgreSQL 将与此数据目录不兼容。"
 
-#: ../../common/controldata_utils.c:230 ../../common/file_utils.c:69
+#: ../../common/controldata_utils.c:231 ../../common/file_utils.c:69
 #: ../../common/file_utils.c:370 ../../common/file_utils.c:428
 #: ../../common/file_utils.c:502 ../../fe_utils/recovery_gen.c:141
 #: parsexlog.c:333
@@ -86,12 +86,12 @@ msgstr ""
 msgid "could not open file \"%s\": %m"
 msgstr "无法打开文件 \"%s\": %m"
 
-#: ../../common/controldata_utils.c:249 file_ops.c:120
+#: ../../common/controldata_utils.c:250 file_ops.c:120
 #, c-format
 msgid "could not write file \"%s\": %m"
 msgstr "无法写入文件 \"%s\": %m"
 
-#: ../../common/controldata_utils.c:268 ../../common/file_utils.c:440
+#: ../../common/controldata_utils.c:269 ../../common/file_utils.c:440
 #: ../../common/file_utils.c:510
 #, c-format
 msgid "could not fsync file \"%s\": %m"
@@ -230,6 +230,11 @@ msgstr "%s 必须位于 %d..%d 的范围内"
 msgid "unrecognized sync method: %s"
 msgstr "无法识别的同步方法: %s"
 
+#: ../../fe_utils/option_utils.c:139
+#, c-format
+msgid "options %s and %s cannot be used together"
+msgstr "选项 %s 和 %s 不能同时使用"
+
 #: ../../fe_utils/recovery_gen.c:40 ../../fe_utils/recovery_gen.c:51
 #: ../../fe_utils/recovery_gen.c:90 ../../fe_utils/recovery_gen.c:110
 #: ../../fe_utils/recovery_gen.c:169 ../../fe_utils/recovery_gen.c:230
@@ -247,17 +252,17 @@ msgstr "无法写入文件 \"%s\": %m"
 msgid "could not create file \"%s\": %m"
 msgstr "无法创建文件 \"%s\": %m"
 
-#: ../../fe_utils/recovery_gen.c:215 pg_rewind.c:311
+#: ../../fe_utils/recovery_gen.c:215 pg_rewind.c:316
 #, c-format
 msgid "%s"
 msgstr "%s"
 
-#: ../../fe_utils/string_utils.c:587
+#: ../../fe_utils/string_utils.c:585
 #, c-format
 msgid "shell command argument contains a newline or carriage return: \"%s\"\n"
 msgstr "shell 命令参数包含换行符或回车符: \"%s\"\n"
 
-#: ../../fe_utils/string_utils.c:760
+#: ../../fe_utils/string_utils.c:758
 #, c-format
 msgid "database name contains a newline or carriage return: \"%s\"\n"
 msgstr "数据库名包含换行符或回车符: \"%s\"\n"
@@ -387,17 +392,17 @@ msgstr "源文件 \"%s\" 重复"
 msgid "unexpected page modification for non-regular file \"%s\""
 msgstr "非常规文件 \"%s\" 出现意外的页面修改"
 
-#: filemap.c:744 filemap.c:846
+#: filemap.c:793 filemap.c:909
 #, c-format
 msgid "unknown file type for \"%s\""
 msgstr "文件 \"%s\" 的类型未知"
 
-#: filemap.c:779
+#: filemap.c:828
 #, c-format
 msgid "file \"%s\" is of different type in source and target"
 msgstr "文件 \"%s\" 在源和目标中的类型不同"
 
-#: filemap.c:851
+#: filemap.c:914
 #, c-format
 msgid "could not decide what to do with file \"%s\""
 msgstr "无法决定如何处理文件 \"%s\""
@@ -534,8 +539,9 @@ msgstr "无法打开源文件 \"%s\": %m"
 #: local_source.c:115
 #, c-format
 msgid ""
-"size of source file \"%s\" changed concurrently: %d bytes expected, %d copied"
-msgstr "源文件 \"%s\" 的大小被并发修改: 预期为 %d 字节，已复制 %d 字节"
+"size of source file \"%s\" changed concurrently: %zu bytes expected, %zu "
+"copied"
+msgstr "源文件 \"%s\" 的大小被并发修改: 预期为 %zu 字节，已复制 %zu 字节"
 
 #: local_source.c:144
 #, c-format
@@ -554,28 +560,28 @@ msgstr "分配 WAL 读取器时内存不足"
 
 #: parsexlog.c:92 parsexlog.c:146
 #, c-format
-msgid "could not read WAL record at %X/%X: %s"
-msgstr "无法读取 %X/%X 处的 WAL 记录: %s"
+msgid "could not read WAL record at %X/%08X: %s"
+msgstr "无法读取 %X/%08X 处的 WAL 记录: %s"
 
 #: parsexlog.c:96 parsexlog.c:149
 #, c-format
-msgid "could not read WAL record at %X/%X"
-msgstr "无法读取 %X/%X 处的 WAL 记录"
+msgid "could not read WAL record at %X/%08X"
+msgstr "无法读取 %X/%08X 处的 WAL 记录"
 
 #: parsexlog.c:108
 #, c-format
-msgid "end pointer %X/%X is not a valid end point; expected %X/%X"
-msgstr "结束指针 %X/%X 不是有效的结束位置；预期为 %X/%X"
+msgid "end pointer %X/%08X is not a valid end point; expected %X/%08X"
+msgstr "结束指针 %X/%08X 不是有效的结束位置；预期为 %X/%08X"
 
 #: parsexlog.c:214
 #, c-format
-msgid "could not find previous WAL record at %X/%X: %s"
-msgstr "无法在 %X/%X 处找到前一条 WAL 记录: %s"
+msgid "could not find previous WAL record at %X/%08X: %s"
+msgstr "无法在 %X/%08X 处找到前一条 WAL 记录: %s"
 
 #: parsexlog.c:218
 #, c-format
-msgid "could not find previous WAL record at %X/%X"
-msgstr "无法在 %X/%X 处找到前一条 WAL 记录"
+msgid "could not find previous WAL record at %X/%08X"
+msgstr "无法在 %X/%08X 处找到前一条 WAL 记录"
 
 #: parsexlog.c:362
 #, c-format
@@ -585,11 +591,11 @@ msgstr "无法在文件 \"%s\" 中定位: %m"
 #: parsexlog.c:461
 #, c-format
 msgid ""
-"WAL record modifies a relation, but record type is not recognized: lsn: %X/"
-"%X, rmid: %d, rmgr: %s, info: %02X"
+"WAL record modifies a relation, but record type is not recognized:\n"
+"lsn: %X/%08X, rmid: %d, rmgr: %s, info: %02X"
 msgstr ""
-"WAL 记录修改关系，但无法识别记录类型: lsn: %X/%X, rmid: %d, rmgr: %s, info: "
-"%02X"
+"WAL 记录修改关系，但无法识别记录类型:\n"
+"lsn: %X/%08X, rmid: %d, rmgr: %s, info: %02X"
 
 #: pg_rewind.c:94
 #, c-format
@@ -717,225 +723,235 @@ msgstr ""
 msgid "%s home page: <%s>\n"
 msgstr "%s 主页: <%s>\n"
 
-#: pg_rewind.c:232 pg_rewind.c:240 pg_rewind.c:247 pg_rewind.c:254
-#: pg_rewind.c:261 pg_rewind.c:269
+#: pg_rewind.c:233 pg_rewind.c:241 pg_rewind.c:248 pg_rewind.c:255
+#: pg_rewind.c:262 pg_rewind.c:270
 #, c-format
 msgid "Try \"%s --help\" for more information."
 msgstr "运行 \"%s --help\" 获取更多信息。"
 
-#: pg_rewind.c:239
+#: pg_rewind.c:240
 #, c-format
 msgid "no source specified (--source-pgdata or --source-server)"
 msgstr "未指定源（--source-pgdata 或者 --source-server）"
 
-#: pg_rewind.c:246
+#: pg_rewind.c:247
 #, c-format
 msgid "only one of --source-pgdata or --source-server can be specified"
 msgstr "只能指定 --source-pgdata 或 --source-server 中的一个"
 
-#: pg_rewind.c:253
+#: pg_rewind.c:254
 #, c-format
 msgid "no target data directory specified (--target-pgdata)"
 msgstr "未指定目标数据目录（--target-pgdata）"
 
-#: pg_rewind.c:260
+#: pg_rewind.c:261
 #, c-format
 msgid ""
 "no source server information (--source-server) specified for --write-"
 "recovery-conf"
 msgstr "未为 --write-recovery-conf 指定源服务器信息（--source-server）"
 
-#: pg_rewind.c:267
+#: pg_rewind.c:268
 #, c-format
 msgid "too many command-line arguments (first is \"%s\")"
 msgstr "命令行参数过多（第一个多余参数是 \"%s\"）"
 
-#: pg_rewind.c:282
+#: pg_rewind.c:283
 #, c-format
 msgid "cannot be executed by \"root\""
 msgstr "不允许由 \"root\" 执行"
 
-#: pg_rewind.c:283
+#: pg_rewind.c:284
 #, c-format
 msgid "You must run %s as the PostgreSQL superuser."
 msgstr "必须以 PostgreSQL 超级用户身份运行 %s。"
 
-#: pg_rewind.c:293
+#: pg_rewind.c:294
 #, c-format
 msgid "could not read permissions of directory \"%s\": %m"
 msgstr "无法读取目录 \"%s\" 的权限: %m"
 
-#: pg_rewind.c:314
+#: pg_rewind.c:306
+#, c-format
+msgid "executing in dry-run mode"
+msgstr "正在以空跑模式运行"
+
+#: pg_rewind.c:307
+#, c-format
+msgid "The target directory will not be modified."
+msgstr "不会修改目标目录。"
+
+#: pg_rewind.c:319
 #, c-format
 msgid "connected to server"
 msgstr "已连接服务器"
 
-#: pg_rewind.c:375
+#: pg_rewind.c:380
 #, c-format
 msgid "source and target cluster are on the same timeline"
 msgstr "源集簇和目标集簇处于同一时间线"
 
-#: pg_rewind.c:396
+#: pg_rewind.c:401
 #, c-format
-msgid "servers diverged at WAL location %X/%X on timeline %u"
-msgstr "服务器在时间线 %3$u 的 WAL 位置 %1$X/%2$X 处发生分歧"
+msgid "servers diverged at WAL location %X/%08X on timeline %u"
+msgstr "服务器在时间线 %3$u 的 WAL 位置 %1$X/%2$08X 处发生分歧"
 
-#: pg_rewind.c:451
+#: pg_rewind.c:462
 #, c-format
 msgid "no rewind required"
 msgstr "无需回退"
 
-#: pg_rewind.c:464
+#: pg_rewind.c:475
 #, c-format
-msgid "rewinding from last common checkpoint at %X/%X on timeline %u"
-msgstr "正在从时间线 %3$u 上 %1$X/%2$X 处的最后一个共同检查点回退"
+msgid "rewinding from last common checkpoint at %X/%08X on timeline %u"
+msgstr "正在从时间线 %3$u 上 %1$X/%2$08X 处的最后一个共同检查点回退"
 
-#: pg_rewind.c:474
+#: pg_rewind.c:485
 #, c-format
 msgid "reading source file list"
 msgstr "正在读取源文件列表"
 
-#: pg_rewind.c:478
+#: pg_rewind.c:489
 #, c-format
 msgid "reading target file list"
 msgstr "正在读取目标文件列表"
 
-#: pg_rewind.c:487
+#: pg_rewind.c:498
 #, c-format
 msgid "reading WAL in target"
 msgstr "正在读取目标端的 WAL"
 
-#: pg_rewind.c:508
+#: pg_rewind.c:519
 #, c-format
-msgid "need to copy %lu MB (total source directory size is %lu MB)"
-msgstr "需要复制 %lu MB（整个源目录的大小是 %lu MB）"
+msgid "need to copy %<PRIu64> MB (total source directory size is %<PRIu64> MB)"
+msgstr "需要复制 %<PRIu64> MB（源目录总大小为 %<PRIu64> MB）"
 
-#: pg_rewind.c:526
+#: pg_rewind.c:537
 #, c-format
 msgid "syncing target data directory"
 msgstr "正在同步目标数据目录"
 
-#: pg_rewind.c:543
+#: pg_rewind.c:554
 #, c-format
 msgid "Done!"
 msgstr "完成！"
 
-#: pg_rewind.c:623
+#: pg_rewind.c:634
 #, c-format
 msgid "no action decided for file \"%s\""
 msgstr "尚未确定文件 \"%s\" 的处理操作"
 
-#: pg_rewind.c:655
+#: pg_rewind.c:666
 #, c-format
 msgid "source system was modified while pg_rewind was running"
 msgstr "pg_rewind 运行期间，源系统被修改"
 
-#: pg_rewind.c:659
+#: pg_rewind.c:670
 #, c-format
 msgid "creating backup label and updating control file"
 msgstr "正在创建备份标签并且更新控制文件"
 
-#: pg_rewind.c:709
+#: pg_rewind.c:720
 #, c-format
 msgid "source system was in unexpected state at end of rewind"
 msgstr "回退结束时，源系统处于意外状态"
 
-#: pg_rewind.c:741
+#: pg_rewind.c:752
 #, c-format
 msgid "source and target clusters are from different systems"
 msgstr "源集簇和目标集簇来自不同的系统"
 
-#: pg_rewind.c:749
+#: pg_rewind.c:760
 #, c-format
 msgid "clusters are not compatible with this version of pg_rewind"
 msgstr "集簇与此版本的 pg_rewind 不兼容"
 
-#: pg_rewind.c:759
+#: pg_rewind.c:770
 #, c-format
 msgid ""
 "target server needs to use either data checksums or \"wal_log_hints = on\""
 msgstr "目标服务器需要启用数据校验和或设置 \"wal_log_hints = on\""
 
-#: pg_rewind.c:770
+#: pg_rewind.c:781
 #, c-format
 msgid "target server must be shut down cleanly"
 msgstr "目标服务器必须已正常关闭"
 
-#: pg_rewind.c:780
+#: pg_rewind.c:791
 #, c-format
 msgid "source data directory must be shut down cleanly"
 msgstr "源数据目录对应的服务器必须已正常关闭"
 
-#: pg_rewind.c:827
+#: pg_rewind.c:838
 #, c-format
 msgid "%*s/%s kB (%d%%) copied"
 msgstr "已复制 %*s/%s kB（%d%%）"
 
-#: pg_rewind.c:953
+#: pg_rewind.c:964
 #, c-format
 msgid ""
 "could not find common ancestor of the source and target cluster's timelines"
 msgstr "无法找到源集簇和目标集簇时间线的共同祖先"
 
-#: pg_rewind.c:994
+#: pg_rewind.c:1005
 #, c-format
 msgid "backup label buffer too small"
 msgstr "备份标签缓冲区过小"
 
-#: pg_rewind.c:1017
+#: pg_rewind.c:1028
 #, c-format
 msgid "unexpected control file CRC"
 msgstr "意外的控制文件 CRC"
 
-#: pg_rewind.c:1029
+#: pg_rewind.c:1040
 #, c-format
-msgid "unexpected control file size %d, expected %d"
-msgstr "控制文件大小异常: %d，预期为 %d"
+msgid "unexpected control file size %zu, expected %d"
+msgstr "控制文件大小异常: %zu，预期为 %d"
 
-#: pg_rewind.c:1039
+#: pg_rewind.c:1050
 #, c-format
 msgid "invalid WAL segment size in control file (%d byte)"
 msgid_plural "invalid WAL segment size in control file (%d bytes)"
 msgstr[0] "控制文件中的 WAL 段大小无效（%d 字节）"
 
-#: pg_rewind.c:1043
+#: pg_rewind.c:1054
 #, c-format
 msgid "The WAL segment size must be a power of two between 1 MB and 1 GB."
 msgstr "WAL 段大小必须是 1 MB 到 1 GB 之间的二的幂。"
 
-#: pg_rewind.c:1080 pg_rewind.c:1148
+#: pg_rewind.c:1091 pg_rewind.c:1159
 #, c-format
 msgid ""
 "program \"%s\" is needed by %s but was not found in the same directory as "
 "\"%s\""
 msgstr "%2$s 需要程序 \"%1$s\"，但在与 \"%3$s\" 相同的目录中找不到该程序"
 
-#: pg_rewind.c:1083 pg_rewind.c:1151
+#: pg_rewind.c:1094 pg_rewind.c:1162
 #, c-format
 msgid "program \"%s\" was found by \"%s\" but was not the same version as %s"
 msgstr "程序 \"%s\" 已由 \"%s\" 找到，但与 %s 版本不一致"
 
-#: pg_rewind.c:1112
+#: pg_rewind.c:1123
 #, c-format
 msgid "could not read \"restore_command\" from target cluster"
 msgstr "无法从目标集簇读取 \"restore_command\""
 
-#: pg_rewind.c:1117
+#: pg_rewind.c:1128
 #, c-format
 msgid "\"restore_command\" is not set in the target cluster"
 msgstr "目标集簇未设置 \"restore_command\""
 
-#: pg_rewind.c:1155
+#: pg_rewind.c:1166
 #, c-format
 msgid "executing \"%s\" for target server to complete crash recovery"
 msgstr "正在对目标服务器执行 \"%s\" 以完成崩溃恢复"
 
-#: pg_rewind.c:1193
+#: pg_rewind.c:1204
 #, c-format
 msgid "postgres single-user mode in target cluster failed"
 msgstr "目标集簇中的 postgres 单用户模式执行失败"
 
-#: pg_rewind.c:1194
+#: pg_rewind.c:1205
 #, c-format
 msgid "Command was: %s"
 msgstr "命令为: %s"
@@ -975,57 +991,57 @@ msgstr "历史文件中存在无效数据"
 msgid "Timeline IDs must be less than child timeline's ID."
 msgstr "时间线 ID 必须小于子时间线的 ID。"
 
-#: xlogreader.c:620
+#: xlogreader.c:621
 #, c-format
-msgid "invalid record offset at %X/%X: expected at least %u, got %u"
-msgstr "%X/%X 处的记录偏移量无效: 至少应为 %u，实际为 %u"
+msgid "invalid record offset at %X/%08X: expected at least %u, got %u"
+msgstr "%X/%08X 处的记录偏移量无效: 至少应为 %u，实际为 %u"
 
-#: xlogreader.c:629
+#: xlogreader.c:630
 #, c-format
-msgid "contrecord is requested by %X/%X"
-msgstr "请求的 %X/%X 处是续接记录"
+msgid "contrecord is requested by %X/%08X"
+msgstr "请求的 %X/%08X 处是续接记录"
 
-#: xlogreader.c:670 xlogreader.c:1145
+#: xlogreader.c:671 xlogreader.c:1146
 #, c-format
-msgid "invalid record length at %X/%X: expected at least %u, got %u"
-msgstr "%X/%X 处的记录长度无效: 至少应为 %u，实际为 %u"
+msgid "invalid record length at %X/%08X: expected at least %u, got %u"
+msgstr "%X/%08X 处的记录长度无效: 至少应为 %u，实际为 %u"
 
-#: xlogreader.c:760
+#: xlogreader.c:761
 #, c-format
-msgid "there is no contrecord flag at %X/%X"
-msgstr "%X/%X 处没有续接记录标志"
+msgid "there is no contrecord flag at %X/%08X"
+msgstr "%X/%08X 处没有续接记录标志"
 
-#: xlogreader.c:773
+#: xlogreader.c:774
 #, c-format
-msgid "invalid contrecord length %u (expected %lld) at %X/%X"
-msgstr "%3$X/%4$X 处的续接记录长度 %1$u 无效（预期为 %2$lld）"
+msgid "invalid contrecord length %u (expected %lld) at %X/%08X"
+msgstr "%3$X/%4$08X 处的续接记录长度 %1$u 无效（预期为 %2$lld）"
 
-#: xlogreader.c:1153
+#: xlogreader.c:1154
 #, c-format
-msgid "invalid resource manager ID %u at %X/%X"
-msgstr "%2$X/%3$X 处的资源管理器 ID %1$u 无效"
+msgid "invalid resource manager ID %u at %X/%08X"
+msgstr "%2$X/%3$08X 处的资源管理器 ID %1$u 无效"
 
-#: xlogreader.c:1166 xlogreader.c:1182
+#: xlogreader.c:1167 xlogreader.c:1183
 #, c-format
-msgid "record with incorrect prev-link %X/%X at %X/%X"
-msgstr "%3$X/%4$X 处的记录具有不正确的前一记录链接 %1$X/%2$X"
+msgid "record with incorrect prev-link %X/%08X at %X/%08X"
+msgstr "%3$X/%4$08X 处的记录具有不正确的前一记录链接 %1$X/%2$08X"
 
-#: xlogreader.c:1220
+#: xlogreader.c:1221
 #, c-format
-msgid "incorrect resource manager data checksum in record at %X/%X"
-msgstr "%X/%X 处记录的资源管理器数据校验和不正确"
+msgid "incorrect resource manager data checksum in record at %X/%08X"
+msgstr "%X/%08X 处记录的资源管理器数据校验和不正确"
 
-#: xlogreader.c:1254
+#: xlogreader.c:1255
 #, c-format
-msgid "invalid magic number %04X in WAL segment %s, LSN %X/%X, offset %u"
-msgstr "WAL 段 %2$s 中的魔数 %1$04X 无效, LSN %3$X/%4$X, 偏移量 %5$u"
+msgid "invalid magic number %04X in WAL segment %s, LSN %X/%08X, offset %u"
+msgstr "WAL 段 %2$s 中的魔数 %1$04X 无效, LSN %3$X/%4$08X, 偏移量 %5$u"
 
-#: xlogreader.c:1269 xlogreader.c:1311
+#: xlogreader.c:1270 xlogreader.c:1312
 #, c-format
-msgid "invalid info bits %04X in WAL segment %s, LSN %X/%X, offset %u"
-msgstr "WAL 段 %2$s 中的信息位 %1$04X 无效, LSN %3$X/%4$X, 偏移量 %5$u"
+msgid "invalid info bits %04X in WAL segment %s, LSN %X/%08X, offset %u"
+msgstr "WAL 段 %2$s 中的信息位 %1$04X 无效, LSN %3$X/%4$08X, 偏移量 %5$u"
 
-#: xlogreader.c:1285
+#: xlogreader.c:1286
 #, c-format
 msgid ""
 "WAL file is from different database system: WAL file database system "
@@ -1034,126 +1050,127 @@ msgstr ""
 "WAL 文件来自不同的数据库系统: WAL 文件中的数据库系统标识符为 %<PRIu64>，"
 "pg_control 中的数据库系统标识符为 %<PRIu64>"
 
-#: xlogreader.c:1293
+#: xlogreader.c:1294
 #, c-format
 msgid ""
 "WAL file is from different database system: incorrect segment size in page "
 "header"
 msgstr "WAL 文件来自不同的数据库系统: 页头部中有不正确的段大小"
 
-#: xlogreader.c:1299
+#: xlogreader.c:1300
 #, c-format
 msgid ""
 "WAL file is from different database system: incorrect XLOG_BLCKSZ in page "
 "header"
 msgstr "WAL 文件来自不同的数据库系统: 页头部中有不正确的 XLOG_BLCKSZ"
 
-#: xlogreader.c:1331
+#: xlogreader.c:1332
 #, c-format
-msgid "unexpected pageaddr %X/%X in WAL segment %s, LSN %X/%X, offset %u"
+msgid "unexpected pageaddr %X/%08X in WAL segment %s, LSN %X/%08X, offset %u"
 msgstr ""
-"WAL 段 %3$s 中出现意外的 pageaddr %1$X/%2$X, LSN %4$X/%5$X, 偏移量 %6$u"
+"WAL 段 %3$s 中出现意外的 pageaddr %1$X/%2$08X, LSN %4$X/%5$08X, 偏移量 %6$u"
 
-#: xlogreader.c:1357
+#: xlogreader.c:1358
 #, c-format
 msgid ""
-"out-of-sequence timeline ID %u (after %u) in WAL segment %s, LSN %X/%X, "
+"out-of-sequence timeline ID %u (after %u) in WAL segment %s, LSN %X/%08X, "
 "offset %u"
 msgstr ""
-"WAL 段 %3$s 中的时间线 ID %1$u 顺序错误（前一个为 %2$u）, LSN %4$X/%5$X, 偏移"
-"量 %6$u"
+"WAL 段 %3$s 中的时间线 ID %1$u 顺序错误（前一个为 %2$u）, LSN %4$X/%5$08X, 偏"
+"移量 %6$u"
 
-#: xlogreader.c:1771
+#: xlogreader.c:1790
 #, c-format
-msgid "out-of-order block_id %u at %X/%X"
-msgstr "%2$X/%3$X 处的 block_id %1$u 顺序错误"
+msgid "out-of-order block_id %u at %X/%08X"
+msgstr "%2$X/%3$08X 处的 block_id %1$u 顺序错误"
 
-#: xlogreader.c:1795
+#: xlogreader.c:1814
 #, c-format
-msgid "BKPBLOCK_HAS_DATA set, but no data included at %X/%X"
-msgstr "%X/%X 处已设置 BKPBLOCK_HAS_DATA，但未包含数据"
+msgid "BKPBLOCK_HAS_DATA set, but no data included at %X/%08X"
+msgstr "%X/%08X 处已设置 BKPBLOCK_HAS_DATA，但未包含数据"
 
-#: xlogreader.c:1802
+#: xlogreader.c:1821
 #, c-format
-msgid "BKPBLOCK_HAS_DATA not set, but data length is %u at %X/%X"
-msgstr "未设置 BKPBLOCK_HAS_DATA，但 %2$X/%3$X 处的数据长度为 %1$u"
+msgid "BKPBLOCK_HAS_DATA not set, but data length is %d at %X/%08X"
+msgstr "未设置 BKPBLOCK_HAS_DATA，但 %2$X/%3$08X 处的数据长度为 %1$d"
 
-#: xlogreader.c:1838
+#: xlogreader.c:1857
 #, c-format
 msgid ""
-"BKPIMAGE_HAS_HOLE set, but hole offset %u length %u block image length %u at "
-"%X/%X"
+"BKPIMAGE_HAS_HOLE set, but hole offset %d length %d block image length %d at "
+"%X/%08X"
 msgstr ""
-"已设置 BKPIMAGE_HAS_HOLE，但 %4$X/%5$X 处的空洞偏移量为 %1$u，长度为 %2$u，块"
-"镜像长度为 %3$u"
+"已设置 BKPIMAGE_HAS_HOLE，但 %4$X/%5$08X 处的空洞偏移量为 %1$d，长度为 %2$d，"
+"块镜像长度为 %3$d"
 
-#: xlogreader.c:1854
+#: xlogreader.c:1873
 #, c-format
-msgid "BKPIMAGE_HAS_HOLE not set, but hole offset %u length %u at %X/%X"
+msgid "BKPIMAGE_HAS_HOLE not set, but hole offset %d length %d at %X/%08X"
 msgstr ""
-"未设置 BKPIMAGE_HAS_HOLE，但 %3$X/%4$X 处的空洞偏移量为 %1$u，长度为 %2$u"
+"未设置 BKPIMAGE_HAS_HOLE，但 %3$X/%4$08X 处的空洞偏移量为 %1$d，长度为 %2$d"
 
-#: xlogreader.c:1868
+#: xlogreader.c:1887
 #, c-format
-msgid "BKPIMAGE_COMPRESSED set, but block image length %u at %X/%X"
-msgstr "已设置 BKPIMAGE_COMPRESSED，但 %2$X/%3$X 处的块镜像长度为 %1$u"
+msgid "BKPIMAGE_COMPRESSED set, but block image length %d at %X/%08X"
+msgstr "已设置 BKPIMAGE_COMPRESSED，但 %2$X/%3$08X 处的块镜像长度为 %1$d"
 
-#: xlogreader.c:1883
+#: xlogreader.c:1902
 #, c-format
 msgid ""
 "neither BKPIMAGE_HAS_HOLE nor BKPIMAGE_COMPRESSED set, but block image "
-"length is %u at %X/%X"
+"length is %d at %X/%08X"
 msgstr ""
-"既未设置 BKPIMAGE_HAS_HOLE，也未设置 BKPIMAGE_COMPRESSED，但 %2$X/%3$X 处的块"
-"镜像长度为 %1$u"
+"既未设置 BKPIMAGE_HAS_HOLE，也未设置 BKPIMAGE_COMPRESSED，但 %2$X/%3$08X 处的"
+"块镜像长度为 %1$d"
 
-#: xlogreader.c:1899
+#: xlogreader.c:1918
 #, c-format
-msgid "BKPBLOCK_SAME_REL set but no previous rel at %X/%X"
-msgstr "%X/%X 处已设置 BKPBLOCK_SAME_REL，但没有先前的关系"
+msgid "BKPBLOCK_SAME_REL set but no previous rel at %X/%08X"
+msgstr "%X/%08X 处已设置 BKPBLOCK_SAME_REL，但没有先前的关系"
 
-#: xlogreader.c:1911
+#: xlogreader.c:1930
 #, c-format
-msgid "invalid block_id %u at %X/%X"
-msgstr "%2$X/%3$X 处的 block_id %1$u 无效"
+msgid "invalid block_id %u at %X/%08X"
+msgstr "%2$X/%3$08X 处的 block_id %1$u 无效"
 
-#: xlogreader.c:1978
+#: xlogreader.c:1997
 #, c-format
-msgid "record with invalid length at %X/%X"
-msgstr "%X/%X 处的记录长度无效"
+msgid "record with invalid length at %X/%08X"
+msgstr "%X/%08X 处的记录长度无效"
 
-#: xlogreader.c:2004
+#: xlogreader.c:2023
 #, c-format
 msgid "could not locate backup block with ID %d in WAL record"
 msgstr "无法在 WAL 记录中找到 ID 为 %d 的备份块"
 
-#: xlogreader.c:2088
+#: xlogreader.c:2107
 #, c-format
-msgid "could not restore image at %X/%X with invalid block %d specified"
-msgstr "无法恢复 %X/%X 处的镜像，因为指定的块 %d 无效"
+msgid "could not restore image at %X/%08X with invalid block %d specified"
+msgstr "无法恢复 %X/%08X 处的镜像，因为指定的块 %d 无效"
 
-#: xlogreader.c:2095
+#: xlogreader.c:2114
 #, c-format
-msgid "could not restore image at %X/%X with invalid state, block %d"
-msgstr "无法恢复 %X/%X 处的镜像，状态无效, 块 %d"
+msgid "could not restore image at %X/%08X with invalid state, block %d"
+msgstr "无法恢复 %X/%08X 处的镜像，状态无效, 块 %d"
 
-#: xlogreader.c:2122 xlogreader.c:2139
+#: xlogreader.c:2141 xlogreader.c:2158
 #, c-format
 msgid ""
-"could not restore image at %X/%X compressed with %s not supported by build, "
-"block %d"
-msgstr "无法恢复 %X/%X 处使用 %s 压缩的镜像，此构建版本不支持该压缩方式, 块 %d"
+"could not restore image at %X/%08X compressed with %s not supported by "
+"build, block %d"
+msgstr ""
+"无法恢复 %X/%08X 处使用 %s 压缩的镜像，此构建版本不支持该压缩方式, 块 %d"
 
-#: xlogreader.c:2148
+#: xlogreader.c:2167
 #, c-format
 msgid ""
-"could not restore image at %X/%X compressed with unknown method, block %d"
-msgstr "无法恢复 %X/%X 处使用未知方法压缩的镜像, 块 %d"
+"could not restore image at %X/%08X compressed with unknown method, block %d"
+msgstr "无法恢复 %X/%08X 处使用未知方法压缩的镜像, 块 %d"
 
-#: xlogreader.c:2156
+#: xlogreader.c:2175
 #, c-format
-msgid "could not decompress image at %X/%X, block %d"
-msgstr "无法解压缩 %X/%X 处的镜像, 块 %d"
+msgid "could not decompress image at %X/%08X, block %d"
+msgstr "无法解压缩 %X/%08X 处的镜像, 块 %d"
 
 #, c-format
 #~ msgid ""

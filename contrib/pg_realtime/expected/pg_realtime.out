@@ -1,0 +1,31 @@
+CREATE EXTENSION pg_realtime;
+CREATE TABLE orders (id int PRIMARY KEY, status text);
+SELECT pg_realtime_subscribe('orders') AS sub \gset
+INSERT INTO orders VALUES (1, 'new');
+UPDATE orders SET status = 'shipped' WHERE id = 1;
+DELETE FROM orders WHERE id = 1;
+SELECT subscription_id = :sub AS same_sub, table_name, operation,
+       row_data->>'status' AS status, old_row_data->>'status' AS old_status
+  FROM pg_realtime_poll(0) ORDER BY event_id;
+ same_sub | table_name | operation | status  | old_status 
+----------+------------+-----------+---------+------------
+ t        | orders     | I         | new     | 
+ t        | orders     | U         | shipped | new
+ t        | orders     | D         |         | shipped
+(3 rows)
+
+SELECT pg_realtime_unsubscribe(:sub);
+ pg_realtime_unsubscribe 
+-------------------------
+ 
+(1 row)
+
+INSERT INTO orders VALUES (2, 'new');
+SELECT count(*) FROM pg_realtime_poll(0);
+ count 
+-------
+     3
+(1 row)
+
+DROP TABLE orders;
+DROP EXTENSION pg_realtime;

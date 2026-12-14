@@ -28,6 +28,7 @@
 #include "utils/snapmgr.h"
 
 #include "pg_nosql.h"
+#include "utils/tuplestore.h"
 
 PG_FUNCTION_INFO_V1(doc_create_collection);
 PG_FUNCTION_INFO_V1(doc_drop_collection);

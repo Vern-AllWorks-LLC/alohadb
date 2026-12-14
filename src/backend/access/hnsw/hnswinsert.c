@@ -10,7 +10,7 @@
  * type (halfvec/sparsevec/bit opclasses removed), GUCs defined in
  * guc_tables.c, parallel build entry points registered in parallel.c, and a
  * built-in LWLock tranche.  Version-conditional code resolved for the
- * PostgreSQL 18 code base.
+ * PostgreSQL 19 code base.
  */
 #include "postgres.h"
 
@@ -325,18 +325,18 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 	/* Add element and neighbors */
 	if (OffsetNumberIsValid(freeOffno))
 	{
-		if (!PageIndexTupleOverwrite(page, e->offno, (Item) etup, etupSize))
+		if (!PageIndexTupleOverwrite(page, e->offno, (void *) etup, etupSize))
 			elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 
-		if (!PageIndexTupleOverwrite(npage, e->neighborOffno, (Item) ntup, ntupSize))
+		if (!PageIndexTupleOverwrite(npage, e->neighborOffno, (void *) ntup, ntupSize))
 			elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 	}
 	else
 	{
-		if (PageAddItem(page, (Item) etup, etupSize, InvalidOffsetNumber, false, false) != e->offno)
+		if (PageAddItem(page, (void *) etup, etupSize, InvalidOffsetNumber, false, false) != e->offno)
 			elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 
-		if (PageAddItem(npage, (Item) ntup, ntupSize, InvalidOffsetNumber, false, false) != e->neighborOffno)
+		if (PageAddItem(npage, (void *) ntup, ntupSize, InvalidOffsetNumber, false, false) != e->neighborOffno)
 			elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 	}
 

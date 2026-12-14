@@ -58,6 +58,7 @@
 #include "utils/timestamp.h"
 
 #include "pg_graph.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_graph",

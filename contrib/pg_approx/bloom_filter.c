@@ -32,6 +32,7 @@
 #include "varatt.h"
 #include "pg_approx.h"
 #include "utils/builtins.h"
+#include "access/htup_details.h"
 
 PG_FUNCTION_INFO_V1(bloom_in);
 PG_FUNCTION_INFO_V1(bloom_out);

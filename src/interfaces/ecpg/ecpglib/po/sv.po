@@ -5,9 +5,9 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: PostgreSQL 18\n"
+"Project-Id-Version: PostgreSQL 19\n"
 "Report-Msgid-Bugs-To: pgsql-bugs@lists.postgresql.org\n"
-"POT-Creation-Date: 2026-08-12 08:02+0000\n"
+"POT-Creation-Date: 2026-08-12 10:10+0000\n"
 "PO-Revision-Date: 2026-08-12 18:32+0200\n"
 "Last-Translator: Dennis Björklund <db@zigo.dhs.org>\n"
 "Language-Team: Swedish <pgsql-translators@postgresql.org>\n"
@@ -21,11 +21,11 @@ msgstr ""
 msgid "empty message text"
 msgstr "tom meddelandetext"
 
-#: connect.c:391 connect.c:653
+#: connect.c:393 connect.c:665
 msgid "<DEFAULT>"
 msgstr "<DEFAULT>"
 
-#: descriptor.c:483 descriptor.c:874 misc.c:88
+#: descriptor.c:485 descriptor.c:883 misc.c:88
 msgid "NULL"
 msgstr "NULL"
 
@@ -200,6 +200,6 @@ msgstr "anslutningen till servern tappades"
 msgid "SQL error: %s\n"
 msgstr "SQL-fel: %s\n"
 
-#: execute.c:2189 execute.c:2196
+#: execute.c:2209 execute.c:2216
 msgid "<empty>"
 msgstr "<tom>"

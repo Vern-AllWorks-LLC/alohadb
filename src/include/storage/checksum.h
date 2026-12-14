@@ -3,7 +3,7 @@
  * checksum.h
  *	  Checksum implementation for data pages.
  *
- * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  * src/include/storage/checksum.h
@@ -16,7 +16,19 @@
 #include "storage/block.h"
 
 /*
- * Checksum algorithm version constants.
+ * Checksum state 0 is used for when data checksums are disabled (OFF), and
+ * PG_DATA_CHECKSUM_VERSION defines that data checksums are enabled. New
+ * states must be added at the end.
+ */
+typedef enum ChecksumStateType
+{
+	PG_DATA_CHECKSUM_OFF = 0,
+	PG_DATA_CHECKSUM_VERSION = 1,
+	PG_DATA_CHECKSUM_XXHASH3 = 2,	/* AlohaDB: xxHash3-based page checksums */
+} ChecksumStateType;
+
+/*
+ * Checksum algorithm versions as stored in the control file.
  *
  * DATA_CHECKSUM_VERSION_FNVA (1) is the original FNV-1a based algorithm
  * that has been used since PostgreSQL 9.3.
@@ -24,8 +36,8 @@
  * DATA_CHECKSUM_VERSION_XXHASH3 (2) uses the xxHash3 64-bit algorithm,
  * which provides faster computation and better collision resistance.
  */
-#define DATA_CHECKSUM_VERSION_FNVA		1
-#define DATA_CHECKSUM_VERSION_XXHASH3	2
+#define DATA_CHECKSUM_VERSION_FNVA		PG_DATA_CHECKSUM_VERSION
+#define DATA_CHECKSUM_VERSION_XXHASH3	PG_DATA_CHECKSUM_XXHASH3
 
 /*
  * Compute the checksum for a Postgres page.  The page must be aligned on a

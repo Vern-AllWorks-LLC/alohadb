@@ -557,7 +557,7 @@ VectorScanExec(CustomScanState *node)
 		{
 			vss->scan_desc = table_beginscan(vss->scan_rel,
 											 vss->css.ss.ps.state->es_snapshot,
-											 0, NULL);
+											 0, NULL, SO_NONE);
 		}
 
 		/* Fill a new batch */

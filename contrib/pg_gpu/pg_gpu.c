@@ -27,6 +27,8 @@
  */
 #include "postgres.h"
 
+#include <limits.h>
+
 #include <math.h>
 
 #include "catalog/pg_type.h"
@@ -41,6 +43,7 @@
 #include "utils/vector.h"
 
 #include "gpu_vector_ops.h"
+#include "access/htup_details.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_gpu",
@@ -433,6 +436,7 @@ pg_gpu_topk(PG_FUNCTION_ARGS)
 						   INT4OID, -1, 0);
 		TupleDescInitEntry(tupdesc, (AttrNumber) 2, "distance",
 						   FLOAT4OID, -1, 0);
+		TupleDescFinalize(tupdesc);
 
 		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 		funcctx->user_fctx = state;

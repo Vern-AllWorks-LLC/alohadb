@@ -137,7 +137,6 @@ qs_shmem_startup(void)
 
 	qs_hash = ShmemInitHash("pg_query_store_hash",
 							QS_MAX_ENTRIES,
-							QS_MAX_ENTRIES,
 							&info,
 							HASH_ELEM | HASH_BLOBS);
 
@@ -166,10 +165,9 @@ qs_ExecutorEnd(QueryDesc *queryDesc)
 	if (qs_hash && qs_state && queryDesc->sourceText)
 	{
 		/* Get timing info if available */
-		if (queryDesc->totaltime != NULL)
+		if (queryDesc->query_instr != NULL)
 		{
-			InstrEndLoop(queryDesc->totaltime);
-			elapsed_ms = queryDesc->totaltime->total * 1000.0;	/* seconds to ms */
+			elapsed_ms = INSTR_TIME_GET_MILLISEC(queryDesc->query_instr->total);
 		}
 
 		/* Get row count from estate */
@@ -205,10 +203,10 @@ qs_ExecutorEnd(QueryDesc *queryDesc)
 				entry->last_seen = now;
 
 				/* Capture buffer stats if available */
-				if (queryDesc->totaltime != NULL)
+				if (queryDesc->query_instr != NULL)
 				{
-					entry->shared_blks_hit = queryDesc->totaltime->bufusage.shared_blks_hit;
-					entry->shared_blks_read = queryDesc->totaltime->bufusage.shared_blks_read;
+					entry->shared_blks_hit = queryDesc->query_instr->bufusage.shared_blks_hit;
+					entry->shared_blks_read = queryDesc->query_instr->bufusage.shared_blks_read;
 				}
 			}
 			else
@@ -224,10 +222,10 @@ qs_ExecutorEnd(QueryDesc *queryDesc)
 				entry->last_seen = now;
 
 				/* Accumulate buffer stats if available */
-				if (queryDesc->totaltime != NULL)
+				if (queryDesc->query_instr != NULL)
 				{
-					entry->shared_blks_hit += queryDesc->totaltime->bufusage.shared_blks_hit;
-					entry->shared_blks_read += queryDesc->totaltime->bufusage.shared_blks_read;
+					entry->shared_blks_hit += queryDesc->query_instr->bufusage.shared_blks_hit;
+					entry->shared_blks_read += queryDesc->query_instr->bufusage.shared_blks_read;
 				}
 			}
 		}

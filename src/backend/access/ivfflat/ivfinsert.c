@@ -10,7 +10,7 @@
  * type (halfvec/sparsevec/bit opclasses removed), GUCs defined in
  * guc_tables.c, parallel build entry points registered in parallel.c, and a
  * built-in LWLock tranche.  Version-conditional code resolved for the
- * PostgreSQL 18 code base.
+ * PostgreSQL 19 code base.
  */
 #include "postgres.h"
 
@@ -187,7 +187,7 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heap_tid)
 	}
 
 	/* Add to next offset */
-	if (PageAddItem(page, (Item) itup, itemsz, InvalidOffsetNumber, false, false) == InvalidOffsetNumber)
+	if (PageAddItem(page, (void *) itup, itemsz, InvalidOffsetNumber, false, false) == InvalidOffsetNumber)
 		elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 
 	IvfflatCommitBuffer(buf, state);

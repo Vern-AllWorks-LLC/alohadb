@@ -38,6 +38,7 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/timestamp.h"
+#include "access/htup_details.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_remote_config",
@@ -107,8 +108,7 @@ rc_shmem_startup(void)
 	if (!found)
 	{
 		memset(rc_state, 0, sizeof(RemoteConfigState));
-		LWLockInitialize(&rc_state->lock, LWLockNewTrancheId());
-		LWLockRegisterTranche(rc_state->lock.tranche, "pg_remote_config");
+		LWLockInitialize(&rc_state->lock, LWLockNewTrancheId("pg_remote_config"));
 		rc_state->last_fetch = 0;
 		rc_state->fetch_ok = false;
 		snprintf(rc_state->last_status, sizeof(rc_state->last_status),

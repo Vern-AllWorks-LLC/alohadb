@@ -7,9 +7,9 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: pg_upgrade (PostgreSQL) 18\n"
+"Project-Id-Version: pg_upgrade (PostgreSQL) 19\n"
 "Report-Msgid-Bugs-To: pgsql-bugs@lists.postgresql.org\n"
-"POT-Creation-Date: 2026-11-03 14:50+0000\n"
+"POT-Creation-Date: 2026-11-03 15:50+0000\n"
 "PO-Revision-Date: 2026-11-04 08:45+0800\n"
 "Last-Translator: Ruohang Feng <rh@vonng.com>\n"
 "Language-Team: Chinese (Simplified) <pgsql-translators@postgresql.org>\n"
@@ -59,21 +59,46 @@ msgstr "用户不存在"
 msgid "user name lookup failure: error code %lu"
 msgstr "用户名查找失败: 错误码 %lu"
 
-#: ../../fe_utils/string_utils.c:587
+#: ../../fe_utils/option_utils.c:139
+#, c-format
+msgid "options %s and %s cannot be used together"
+msgstr "选项 %s 和 %s 不能同时使用"
+
+#: ../../fe_utils/string_utils.c:585
 #, c-format
 msgid "shell command argument contains a newline or carriage return: \"%s\"\n"
 msgstr "shell 命令参数包含换行符或回车符: \"%s\"\n"
 
-#: ../../fe_utils/string_utils.c:760
+#: ../../fe_utils/string_utils.c:758
 #, c-format
 msgid "database name contains a newline or carriage return: \"%s\"\n"
 msgstr "数据库名包含换行符或回车符: \"%s\"\n"
 
-#: check.c:112
+#: ../../fe_utils/version.c:57
+#, c-format
+msgid "could not open version file \"%s\": %m"
+msgstr "无法打开版本文件 \"%s\": %m"
+
+#: ../../fe_utils/version.c:60 relfilenumber.c:279
+#, c-format
+msgid "could not stat file \"%s\": %m"
+msgstr "无法获取文件 \"%s\" 的状态: %m"
+
+#: ../../fe_utils/version.c:62
+#, c-format
+msgid "file \"%s\" is too large"
+msgstr "文件 \"%s\" 过大"
+
+#: ../../fe_utils/version.c:66
+#, c-format
+msgid "could not parse version file \"%s\""
+msgstr "无法解析版本文件 \"%s\""
+
+#: check.c:120
 msgid "Checking for system-defined composite types in user tables"
 msgstr "正在检查用户表中的系统定义复合类型"
 
-#: check.c:119
+#: check.c:127
 msgid ""
 "Your installation contains system-defined composite types in user tables.\n"
 "These type OIDs are not stable across PostgreSQL versions,\n"
@@ -84,11 +109,11 @@ msgstr ""
 "这些类型的 OID 在不同 PostgreSQL 版本间并不稳定，\n"
 "因此当前不能升级此集簇。可以删除有问题的列，然后重新开始升级。\n"
 
-#: check.c:133
+#: check.c:141
 msgid "Checking for incompatible \"line\" data type"
 msgstr "正在检查不兼容的 \"line\" 数据类型"
 
-#: check.c:138
+#: check.c:146
 msgid ""
 "Your installation contains the \"line\" data type in user tables.\n"
 "This data type changed its internal and input/output format\n"
@@ -100,11 +125,11 @@ msgstr ""
 "该数据类型的内部格式及输入/输出格式在旧版本与新版本之间已发生变化，\n"
 "因此当前不能升级此集簇。可以删除有问题的列，然后重新开始升级。\n"
 
-#: check.c:155
+#: check.c:163
 msgid "Checking for reg* data types in user tables"
 msgstr "正在检查用户表中的 reg* 数据类型"
 
-#: check.c:182
+#: check.c:191
 msgid ""
 "Your installation contains one of the reg* data types in user tables.\n"
 "These data types reference system OIDs that are not preserved by\n"
@@ -115,11 +140,11 @@ msgstr ""
 "这些数据类型引用 pg_upgrade 不会保留的系统 OID，\n"
 "因此当前不能升级此集簇。可以删除有问题的列，然后重新开始升级。\n"
 
-#: check.c:194
+#: check.c:203
 msgid "Checking for incompatible \"aclitem\" data type"
 msgstr "正在检查不兼容的 \"aclitem\" 数据类型"
 
-#: check.c:199
+#: check.c:208
 msgid ""
 "Your installation contains the \"aclitem\" data type in user tables.\n"
 "The internal format of \"aclitem\" changed in PostgreSQL version 16\n"
@@ -130,11 +155,11 @@ msgstr ""
 "\"aclitem\" 的内部格式在 PostgreSQL 16 中已发生变化，\n"
 "因此当前不能升级此集簇。可以删除有问题的列，然后重新开始升级。\n"
 
-#: check.c:218
+#: check.c:227
 msgid "Checking for invalid \"unknown\" user columns"
 msgstr "正在检查无效的 \"unknown\" 用户列"
 
-#: check.c:223
+#: check.c:232
 msgid ""
 "Your installation contains the \"unknown\" data type in user tables.\n"
 "This data type is no longer allowed in tables, so this cluster\n"
@@ -145,11 +170,11 @@ msgstr ""
 "表中已不再允许使用此数据类型，因此当前不能升级此集簇。\n"
 "可以删除有问题的列，然后重新开始升级。\n"
 
-#: check.c:240
+#: check.c:249
 msgid "Checking for invalid \"sql_identifier\" user columns"
 msgstr "正在检查无效的 \"sql_identifier\" 用户列"
 
-#: check.c:245
+#: check.c:254
 msgid ""
 "Your installation contains the \"sql_identifier\" data type in user tables.\n"
 "The on-disk format for this data type has changed, so this\n"
@@ -160,11 +185,11 @@ msgstr ""
 "该数据类型的磁盘格式已更改，因此当前不能升级此集簇。\n"
 "可以删除有问题的列，然后重新开始升级。\n"
 
-#: check.c:256
+#: check.c:265
 msgid "Checking for incompatible \"jsonb\" data type in user tables"
 msgstr "正在检查用户表中不兼容的 \"jsonb\" 数据类型"
 
-#: check.c:261
+#: check.c:270
 msgid ""
 "Your installation contains the \"jsonb\" data type in user tables.\n"
 "The internal format of \"jsonb\" changed during 9.4 beta so this\n"
@@ -175,11 +200,11 @@ msgstr ""
 "\"jsonb\" 的内部格式在 9.4 beta 期间已发生变化，\n"
 "因此当前不能升级此集簇。可以删除有问题的列，然后重新开始升级。\n"
 
-#: check.c:273
+#: check.c:282
 msgid "Checking for removed \"abstime\" data type in user tables"
 msgstr "正在检查用户表中已移除的 \"abstime\" 数据类型"
 
-#: check.c:278
+#: check.c:287
 msgid ""
 "Your installation contains the \"abstime\" data type in user tables.\n"
 "The \"abstime\" type has been removed in PostgreSQL version 12,\n"
@@ -191,11 +216,11 @@ msgstr ""
 "PostgreSQL 12 已移除 \"abstime\" 类型，因此当前不能升级此集簇。\n"
 "可以删除有问题的列，或将其改为其他数据类型，然后重新开始升级。\n"
 
-#: check.c:286
+#: check.c:295
 msgid "Checking for removed \"reltime\" data type in user tables"
 msgstr "正在检查用户表中已移除的 \"reltime\" 数据类型"
 
-#: check.c:291
+#: check.c:300
 msgid ""
 "Your installation contains the \"reltime\" data type in user tables.\n"
 "The \"reltime\" type has been removed in PostgreSQL version 12,\n"
@@ -207,11 +232,11 @@ msgstr ""
 "PostgreSQL 12 已移除 \"reltime\" 类型，因此当前不能升级此集簇。\n"
 "可以删除有问题的列，或将其改为其他数据类型，然后重新开始升级。\n"
 
-#: check.c:299
+#: check.c:308
 msgid "Checking for removed \"tinterval\" data type in user tables"
 msgstr "正在检查用户表中已移除的 \"tinterval\" 数据类型"
 
-#: check.c:304
+#: check.c:313
 msgid ""
 "Your installation contains the \"tinterval\" data type in user tables.\n"
 "The \"tinterval\" type has been removed in PostgreSQL version 12,\n"
@@ -223,34 +248,35 @@ msgstr ""
 "PostgreSQL 12 已移除 \"tinterval\" 类型，因此当前不能升级此集簇。\n"
 "可以删除有问题的列，或将其改为其他数据类型，然后重新开始升级。\n"
 
-#: check.c:422
+#: check.c:429
 #, c-format
 msgid "failed check: %s"
 msgstr "检查失败: %s"
 
-#: check.c:425
+#: check.c:432
 msgid "A list of the problem columns is in the file:"
 msgstr "有问题的列列在以下文件中:"
 
-#: check.c:431 check.c:1038 check.c:1189 check.c:1272 check.c:1361 check.c:1452
-#: check.c:1584 check.c:1656 check.c:1757 check.c:1804 check.c:1884
-#: check.c:2160 check.c:2273 check.c:2292 check.c:2338 check.c:2391 file.c:378
-#: file.c:415 function.c:208 option.c:519 version.c:97 version.c:180
+#: check.c:438 check.c:1074 check.c:1225 check.c:1289 check.c:1363 check.c:1449
+#: check.c:1537 check.c:1667 check.c:1736 check.c:1821 check.c:1910
+#: check.c:1954 check.c:2034 check.c:2343 check.c:2463 check.c:2482
+#: check.c:2498 check.c:2542 check.c:2595 check.c:2708 file.c:378 file.c:415
+#: function.c:214 option.c:519 slru_io.c:113 version.c:97 version.c:178
 #, c-format
 msgid "could not open file \"%s\": %m"
 msgstr "无法打开文件 \"%s\": %m"
 
-#: check.c:473
+#: check.c:480
 #, c-format
 msgid "Checking data type usage"
 msgstr "正在检查数据类型使用情况"
 
-#: check.c:527
+#: check.c:534
 #, c-format
 msgid "Data type checks failed: %s"
 msgstr "数据类型检查失败: %s"
 
-#: check.c:576
+#: check.c:583
 #, c-format
 msgid ""
 "Performing Consistency Checks on Old Live Server\n"
@@ -259,7 +285,7 @@ msgstr ""
 "正在对运行中的旧服务器执行一致性检查\n"
 "------------------------------------------------"
 
-#: check.c:582
+#: check.c:589
 #, c-format
 msgid ""
 "Performing Consistency Checks\n"
@@ -268,13 +294,13 @@ msgstr ""
 "正在执行一致性检查\n"
 "-----------------------------"
 
-#: check.c:754
+#: check.c:790
 #, c-format
 msgid ""
 "Swap mode can only upgrade clusters from PostgreSQL version %s and later."
 msgstr "交换模式只能升级 PostgreSQL %s 及更高版本的集簇。"
 
-#: check.c:777
+#: check.c:813
 #, c-format
 msgid ""
 "\n"
@@ -283,7 +309,7 @@ msgstr ""
 "\n"
 "*集簇兼容*"
 
-#: check.c:785
+#: check.c:821
 #, c-format
 msgid ""
 "\n"
@@ -294,7 +320,7 @@ msgstr ""
 "如果 pg_upgrade 在此之后失败，必须重新对新集簇执行 initdb，\n"
 "然后才能继续。"
 
-#: check.c:826
+#: check.c:862
 #, c-format
 msgid ""
 "Some statistics are not transferred by pg_upgrade.\n"
@@ -307,7 +333,7 @@ msgstr ""
 "    %s/vacuumdb %s--all --analyze-in-stages --missing-stats-only\n"
 "    %s/vacuumdb %s--all --analyze-only"
 
-#: check.c:835
+#: check.c:871
 #, c-format
 msgid ""
 "Running this script will delete the old cluster's data files:\n"
@@ -316,7 +342,7 @@ msgstr ""
 "运行此脚本将删除旧集簇的数据文件:\n"
 "    %s"
 
-#: check.c:840
+#: check.c:876
 #, c-format
 msgid ""
 "Could not create a script to delete the old cluster's data files\n"
@@ -329,66 +355,66 @@ msgstr ""
 "位于旧集簇目录内。必须手动删除\n"
 "旧集簇的内容。"
 
-#: check.c:852
+#: check.c:888
 #, c-format
 msgid "Checking cluster versions"
 msgstr "正在检查集簇版本"
 
-#: check.c:864
+#: check.c:900
 #, c-format
 msgid "This utility can only upgrade from PostgreSQL version %s and later."
 msgstr "此工具只能从 PostgreSQL %s 及更高版本升级。"
 
-#: check.c:869
+#: check.c:905
 #, c-format
 msgid "This utility can only upgrade to PostgreSQL version %s."
 msgstr "此工具只能升级到 PostgreSQL %s。"
 
-#: check.c:878
+#: check.c:914
 #, c-format
 msgid ""
 "This utility cannot be used to downgrade to older major PostgreSQL versions."
 msgstr "此工具不能用于降级到较旧的 PostgreSQL 主版本。"
 
-#: check.c:883
+#: check.c:919
 #, c-format
 msgid ""
 "Old cluster data and binary directories are from different major versions."
 msgstr "旧集簇的数据目录与可执行文件目录来自不同的主版本。"
 
-#: check.c:886
+#: check.c:922
 #, c-format
 msgid ""
 "New cluster data and binary directories are from different major versions."
 msgstr "新集簇的数据目录与可执行文件目录来自不同的主版本。"
 
-#: check.c:897
+#: check.c:933
 #, c-format
 msgid "The option %s cannot be used for upgrades from PostgreSQL %s and later."
 msgstr "从 PostgreSQL %2$s 及更高版本升级时不能使用选项 %1$s。"
 
-#: check.c:913
+#: check.c:949
 #, c-format
 msgid ""
 "When checking a live server, the old and new port numbers must be different."
 msgstr "检查运行中的服务器时，新旧端口号必须不同。"
 
-#: check.c:933
+#: check.c:969
 #, c-format
 msgid "New cluster database \"%s\" is not empty: found relation \"%s.%s\""
 msgstr "新集簇数据库 \"%s\" 不为空: 发现关系 \"%s.%s\""
 
-#: check.c:956
+#: check.c:992
 #, c-format
-msgid "Checking for new cluster tablespace directories"
+msgid "Checking new cluster tablespace directories"
 msgstr "正在检查新集簇的表空间目录"
 
-#: check.c:967
+#: check.c:1003
 #, c-format
 msgid "new cluster tablespace directory already exists: \"%s\""
 msgstr "新集簇的表空间目录已存在: \"%s\""
 
-#: check.c:1001
+#: check.c:1037
 #, c-format
 msgid ""
 "\n"
@@ -398,7 +424,7 @@ msgstr ""
 "\n"
 "警告:  新数据目录不宜位于旧数据目录内，即 %s"
 
-#: check.c:1025
+#: check.c:1061
 #, c-format
 msgid ""
 "\n"
@@ -408,56 +434,56 @@ msgstr ""
 "\n"
 "警告:  用户定义的表空间位置不宜位于数据目录内，即 %s"
 
-#: check.c:1035
+#: check.c:1071
 #, c-format
 msgid "Creating script to delete old cluster"
 msgstr "正在创建删除旧集簇的脚本"
 
-#: check.c:1063
+#: check.c:1099
 #, c-format
 msgid "could not add execute permission to file \"%s\": %m"
 msgstr "无法为文件 \"%s\" 添加执行权限: %m"
 
-#: check.c:1083
+#: check.c:1119
 #, c-format
 msgid "Checking database user is the install user"
 msgstr "正在检查数据库用户是否为安装用户"
 
-#: check.c:1099
+#: check.c:1135
 #, c-format
 msgid "database user \"%s\" is not the install user"
 msgstr "数据库用户 \"%s\" 不是安装用户"
 
-#: check.c:1110
+#: check.c:1146
 #, c-format
 msgid "could not determine the number of users"
 msgstr "无法确定用户数量"
 
-#: check.c:1118
+#: check.c:1154
 #, c-format
 msgid "Only the install user can be defined in the new cluster."
 msgstr "新集簇中只能定义安装用户。"
 
-#: check.c:1148
+#: check.c:1184
 #, c-format
 msgid "Checking database connection settings"
 msgstr "正在检查数据库连接设置"
 
-#: check.c:1176
+#: check.c:1212
 #, c-format
 msgid ""
 "template0 must not allow connections, i.e. its pg_database.datallowconn must "
 "be false"
 msgstr "template0 不得允许连接，即其 pg_database.datallowconn 必须为 false"
 
-#: check.c:1203 check.c:1324 check.c:1420 check.c:1548 check.c:1624
-#: check.c:1710 check.c:1770 check.c:1853 check.c:2172 check.c:2305
-#: check.c:2447 function.c:229
+#: check.c:1239 check.c:1300 check.c:1415 check.c:1508 check.c:1633
+#: check.c:1707 check.c:1790 check.c:1865 check.c:1923 check.c:2003
+#: check.c:2355 check.c:2511 check.c:2651 check.c:2720 function.c:235
 #, c-format
 msgid "fatal"
 msgstr "致命错误"
 
-#: check.c:1204
+#: check.c:1240
 #, c-format
 msgid ""
 "All non-template0 databases must allow connections, i.e. their\n"
@@ -476,27 +502,45 @@ msgstr ""
 "有问题的数据库列在以下文件中:\n"
 "    %s"
 
-#: check.c:1229
+#: check.c:1267
+#, c-format
+msgid "Checking for unsupported encodings"
+msgstr "正在检查不支持的编码"
+
+#: check.c:1301
+#, c-format
+msgid ""
+"Your installation contains databases using encodings that are\n"
+"no longer supported.  Consider dumping and restoring with UTF8.\n"
+"A list of databases with unsupported encodings is in the file:\n"
+"    %s"
+msgstr ""
+"您的安装中有数据库使用已不再支持的编码。\n"
+"可以考虑转储后使用 UTF8 恢复。\n"
+"使用不支持的编码的数据库列在以下文件中:\n"
+"    %s"
+
+#: check.c:1323
 #, c-format
 msgid "Checking for prepared transactions"
 msgstr "正在检查预备事务"
 
-#: check.c:1238
+#: check.c:1332
 #, c-format
 msgid "The source cluster contains prepared transactions"
 msgstr "源集簇包含预备事务"
 
-#: check.c:1240
+#: check.c:1334
 #, c-format
 msgid "The target cluster contains prepared transactions"
 msgstr "目标集簇包含预备事务"
 
-#: check.c:1300
+#: check.c:1391
 #, c-format
 msgid "Checking for contrib/isn with bigint-passing mismatch"
 msgstr "正在检查 contrib/isn 的 bigint 参数传递方式是否不匹配"
 
-#: check.c:1325
+#: check.c:1416
 #, c-format
 msgid ""
 "Your installation contains \"contrib/isn\" functions which rely on the\n"
@@ -514,12 +558,12 @@ msgstr ""
 "有问题的函数列在以下文件中:\n"
 "    %s"
 
-#: check.c:1405
+#: check.c:1493
 #, c-format
 msgid "Checking for user-defined postfix operators"
 msgstr "正在检查用户定义的后缀操作符"
 
-#: check.c:1421
+#: check.c:1509
 #, c-format
 msgid ""
 "Your installation contains user-defined postfix operators, which are not\n"
@@ -534,12 +578,12 @@ msgstr ""
 "用户定义的后缀操作符列在以下文件中:\n"
 "    %s"
 
-#: check.c:1476
+#: check.c:1561
 #, c-format
 msgid "Checking for incompatible polymorphic functions"
 msgstr "正在检查不兼容的多态函数"
 
-#: check.c:1549
+#: check.c:1634
 #, c-format
 msgid ""
 "Your installation contains user-defined objects that refer to internal\n"
@@ -559,12 +603,12 @@ msgstr ""
 "有问题的对象列在以下文件中:\n"
 "    %s"
 
-#: check.c:1609
+#: check.c:1692
 #, c-format
 msgid "Checking for tables WITH OIDS"
 msgstr "正在检查使用 WITH OIDS 的表"
 
-#: check.c:1625
+#: check.c:1708
 #, c-format
 msgid ""
 "Your installation contains tables declared WITH OIDS, which is not\n"
@@ -579,12 +623,12 @@ msgstr ""
 "有问题的表列在以下文件中:\n"
 "    %s"
 
-#: check.c:1684
+#: check.c:1764
 #, c-format
 msgid "Checking for not-null constraint inconsistencies"
 msgstr "正在检查非空约束的不一致"
 
-#: check.c:1711
+#: check.c:1791
 #, c-format
 msgid ""
 "Your installation contains inconsistent NOT NULL constraints.\n"
@@ -602,12 +646,34 @@ msgstr ""
 "对以下文件中列出的每一列都执行此操作:\n"
 "    %s"
 
-#: check.c:1740
+#: check.c:1850
+#, c-format
+msgid "Checking for uses of gist_inet_ops/gist_cidr_ops"
+msgstr "正在检查 gist_inet_ops/gist_cidr_ops 的使用情况"
+
+#: check.c:1866
+#, c-format
+msgid ""
+"Your installation contains indexes that use the btree_gist extension's\n"
+"gist_inet_ops or gist_cidr_ops operator classes, which cannot be\n"
+"binary-upgraded.  Replace them with indexes that use the built-in GiST\n"
+"inet_ops operator class.\n"
+"A list of indexes with the problem is in the file:\n"
+"    %s"
+msgstr ""
+"您的安装包含使用 btree_gist 扩展的\n"
+"gist_inet_ops 或 gist_cidr_ops 操作符类的索引，\n"
+"这些索引不能进行二进制升级。用采用内置 GiST\n"
+"inet_ops 操作符类的索引替换它们。\n"
+"有问题的索引列在以下文件中:\n"
+"    %s"
+
+#: check.c:1893
 #, c-format
 msgid "Checking for roles starting with \"pg_\""
 msgstr "正在检查以 \"pg_\" 开头的角色"
 
-#: check.c:1771
+#: check.c:1924
 #, c-format
 msgid ""
 "Your installation contains roles starting with \"pg_\".\n"
@@ -622,12 +688,12 @@ msgstr ""
 "以 \"pg_\" 开头的角色列在以下文件中:\n"
 "    %s"
 
-#: check.c:1825
+#: check.c:1975
 #, c-format
 msgid "Checking for user-defined encoding conversions"
 msgstr "正在检查用户定义的编码转换"
 
-#: check.c:1854
+#: check.c:2004
 #, c-format
 msgid ""
 "Your installation contains user-defined encoding conversions.\n"
@@ -644,17 +710,17 @@ msgstr ""
 "用户定义的编码转换列在以下文件中:\n"
 "    %s"
 
-#: check.c:1939
+#: check.c:2089
 #, c-format
 msgid "Checking for objects affected by Unicode update"
 msgstr "正在检查受 Unicode 更新影响的对象"
 
-#: check.c:2038 version.c:139
+#: check.c:2188 version.c:139
 #, c-format
 msgid "warning"
 msgstr "警告"
 
-#: check.c:2039
+#: check.c:2189
 #, c-format
 msgid ""
 "Your installation contains relations that might be affected by a new version "
@@ -666,37 +732,42 @@ msgstr ""
 "可能受影响的关系列在以下文件中:\n"
 "    %s"
 
-#: check.c:2076
+#: check.c:2240
 #, c-format
-msgid "Checking for new cluster logical replication slots"
-msgstr "正在检查新集簇的逻辑复制槽"
+msgid "Checking new cluster replication slots"
+msgstr "正在检查新集簇的复制槽"
 
-#: check.c:2084
+#: check.c:2252
 #, c-format
-msgid "could not count the number of logical replication slots"
-msgstr "无法统计逻辑复制槽数量"
+msgid "could not count the number of replication slots"
+msgstr "无法统计复制槽数量"
 
-#: check.c:2089
+#: check.c:2262
 #, c-format
 msgid "expected 0 logical replication slots but found %d"
 msgstr "预期为 0 个逻辑复制槽，实际为 %d 个"
 
-#: check.c:2099 check.c:2228
+#: check.c:2271
+#, c-format
+msgid "replication slot \"%s\" already exists in the new cluster"
+msgstr "新集簇中已存在复制槽 \"%s\""
+
+#: check.c:2281 check.c:2418
 #, c-format
 msgid "could not determine parameter settings on new cluster"
 msgstr "无法确定新集簇的参数设置"
 
-#: check.c:2104
+#: check.c:2287
 #, c-format
-msgid "\"wal_level\" must be \"logical\" but is set to \"%s\""
-msgstr "\"wal_level\" 必须为 \"logical\"，但当前设为 \"%s\""
+msgid "\"wal_level\" must be \"replica\" or \"logical\" but is set to \"%s\""
+msgstr "\"wal_level\" 必须为 \"replica\" 或 \"logical\"，但当前设为 \"%s\""
 
-#: check.c:2126
+#: check.c:2309
 #, c-format
 msgid "could not parse \"output_plugin_libraries\" setting '%s'"
 msgstr "无法解析 \"output_plugin_libraries\" 设置 '%s'"
 
-#: check.c:2173
+#: check.c:2356
 #, c-format
 msgid ""
 "Your installation contains logical replication slots with plugins\n"
@@ -713,33 +784,43 @@ msgstr ""
 "有问题的槽列在以下文件中:\n"
 "    %s"
 
-#: check.c:2188
+#: check.c:2372
 #, c-format
 msgid ""
 "\"max_replication_slots\" (%d) must be greater than or equal to the number "
-"of logical replication slots (%d) on the old cluster"
+"of logical replication slots in the old cluster plus one additional slot "
+"required for retaining conflict detection information (%d)"
+msgstr ""
+"\"max_replication_slots\"（%d）必须大于等于旧集簇的逻辑复制槽数量与保留冲突检"
+"测信息所需的一个额外槽之和（%d）"
+
+#: check.c:2378
+#, c-format
+msgid ""
+"\"max_replication_slots\" (%d) must be greater than or equal to the number "
+"of logical replication slots (%d) in the old cluster"
 msgstr ""
 "\"max_replication_slots\"（%d）必须大于等于旧集簇中的逻辑复制槽数量（%d）"
 
-#: check.c:2220
+#: check.c:2410
 #, c-format
-msgid "Checking for new cluster configuration for subscriptions"
+msgid "Checking new cluster configuration for subscriptions"
 msgstr "正在检查新集簇的订阅配置"
 
-#: check.c:2232
+#: check.c:2422
 #, c-format
 msgid ""
 "\"max_active_replication_origins\" (%d) must be greater than or equal to the "
-"number of subscriptions (%d) on the old cluster"
+"number of subscriptions (%d) in the old cluster"
 msgstr ""
 "\"max_active_replication_origins\"（%d）必须大于等于旧集簇中的订阅数量（%d）"
 
-#: check.c:2254
+#: check.c:2444
 #, c-format
-msgid "Checking for valid logical replication slots"
-msgstr "正在检查逻辑复制槽的有效性"
+msgid "Checking logical replication slots"
+msgstr "正在检查逻辑复制槽"
 
-#: check.c:2306
+#: check.c:2512
 #, c-format
 msgid ""
 "Your installation contains logical replication slots that cannot be "
@@ -756,12 +837,12 @@ msgstr ""
 "有问题的槽列在以下文件中:\n"
 "    %s"
 
-#: check.c:2366
+#: check.c:2570
 #, c-format
-msgid "Checking for subscription state"
+msgid "Checking subscription state"
 msgstr "正在检查订阅状态"
 
-#: check.c:2448
+#: check.c:2652
 #, c-format
 msgid ""
 "Your installation contains subscriptions without origin or having relations "
@@ -776,6 +857,41 @@ msgstr ""
 "可以等待所有关系完成初始同步，然后重新开始升级。\n"
 "有问题的订阅列在以下文件中:\n"
 "    %s"
+
+#: check.c:2678
+#, c-format
+msgid "Checking names of databases, roles, and tablespaces"
+msgstr "正在检查数据库、角色和表空间的名称"
+
+#: check.c:2721
+#, c-format
+msgid ""
+"Your installation contains databases, roles, or tablespaces with names\n"
+"with invalid characters (newline or carriage return).  To fix this,\n"
+"rename these objects.\n"
+"A list of all objects with invalid names is in the file:\n"
+"    %s"
+msgstr ""
+"您的安装包含名称中带有无效字符\n"
+"（换行符或回车符）的数据库、角色或表空间。\n"
+"重命名这些对象以修复此问题。\n"
+"所有名称无效的对象列在以下文件中:\n"
+"    %s"
+
+#: check.c:2770
+#, c-format
+msgid "Checking oldestXID and oldestMultiXid consistency"
+msgstr "正在检查 oldestXID 和 oldestMultiXid 的一致性"
+
+#: check.c:2791
+#, c-format
+msgid "oldestXID (%u) in the control file is newer than the datfrozenxid (%u) of database \"%s\""
+msgstr "控制文件中的 oldestXID（%1$u）晚于数据库 \"%3$s\" 的 datfrozenxid（%2$u）"
+
+#: check.c:2796
+#, c-format
+msgid "oldestMultiXid (%u) in control file is newer than the datminmxid (%u) of database \"%s\""
+msgstr "控制文件中的 oldestMultiXid（%1$u）晚于数据库 \"%3$s\" 的 datminmxid（%2$u）"
 
 #: controldata.c:133 controldata.c:203
 #, c-format
@@ -830,8 +946,8 @@ msgstr "源集簇缺少集簇状态信息:"
 msgid "The target cluster lacks cluster state information:"
 msgstr "目标集簇缺少集簇状态信息:"
 
-#: controldata.c:217 dump.c:54 exec.c:118 pg_upgrade.c:606 pg_upgrade.c:646
-#: pg_upgrade.c:995 relfilenumber.c:610 server.c:34 util.c:337
+#: controldata.c:217 dump.c:54 exec.c:119 pg_upgrade.c:630 pg_upgrade.c:670
+#: pg_upgrade.c:1048 relfilenumber.c:605 server.c:34 util.c:337
 #, c-format
 msgid "%s"
 msgstr "%s"
@@ -1053,7 +1169,7 @@ msgstr "新旧集簇的 pg_controldata 校验和版本不匹配"
 msgid "Adding \".old\" suffix to old \"%s\""
 msgstr "正在为旧 \"%s\" 添加 \".old\" 后缀"
 
-#: controldata.c:767 relfilenumber.c:393 relfilenumber.c:420
+#: controldata.c:767 relfilenumber.c:385 relfilenumber.c:412
 #, c-format
 msgid "could not rename file \"%s\" to \"%s\": %m"
 msgstr "无法把文件 \"%s\" 重命名为 \"%s\": %m"
@@ -1099,32 +1215,32 @@ msgstr "正在创建全局对象的转储"
 msgid "Creating dump of database schemas"
 msgstr "正在创建数据库模式定义的转储"
 
-#: exec.c:47
+#: exec.c:48
 #, c-format
 msgid "could not get pg_ctl version data using %s: %m"
 msgstr "无法使用 %s 获取 pg_ctl 版本数据: %m"
 
-#: exec.c:51
+#: exec.c:52
 #, c-format
 msgid "could not get pg_ctl version data using %s: %s"
 msgstr "无法使用 %s 获取 pg_ctl 版本数据: %s"
 
-#: exec.c:55
+#: exec.c:56
 #, c-format
 msgid "could not get pg_ctl version output from %s"
 msgstr "无法从 %s 获取 pg_ctl 版本输出"
 
-#: exec.c:112 exec.c:116
+#: exec.c:113 exec.c:117
 #, c-format
 msgid "command too long"
 msgstr "命令过长"
 
-#: exec.c:160 pg_upgrade.c:315
+#: exec.c:161 pg_upgrade.c:339
 #, c-format
 msgid "could not open log file \"%s\": %m"
 msgstr "无法打开日志文件 \"%s\": %m"
 
-#: exec.c:192
+#: exec.c:193
 #, c-format
 msgid ""
 "\n"
@@ -1133,12 +1249,12 @@ msgstr ""
 "\n"
 "*失败*"
 
-#: exec.c:195
+#: exec.c:196
 #, c-format
 msgid "There were problems executing \"%s\""
 msgstr "执行 \"%s\" 时出现问题"
 
-#: exec.c:198
+#: exec.c:199
 #, c-format
 msgid ""
 "Consult the last few lines of \"%s\" or \"%s\" for\n"
@@ -1147,7 +1263,7 @@ msgstr ""
 "查阅 \"%s\" 或 \"%s\" 的最后几行，\n"
 "了解失败的可能原因。"
 
-#: exec.c:203
+#: exec.c:204
 #, c-format
 msgid ""
 "Consult the last few lines of \"%s\" for\n"
@@ -1156,37 +1272,37 @@ msgstr ""
 "查阅 \"%s\" 的最后几行，\n"
 "了解失败的可能原因。"
 
-#: exec.c:218 pg_upgrade.c:325
+#: exec.c:219 pg_upgrade.c:349
 #, c-format
 msgid "could not write to log file \"%s\": %m"
 msgstr "无法写入日志文件 \"%s\": %m"
 
-#: exec.c:244
+#: exec.c:245
 #, c-format
 msgid "could not open file \"%s\" for reading: %m"
 msgstr "无法打开文件 \"%s\" 进行读取: %m"
 
-#: exec.c:270
+#: exec.c:271
 #, c-format
 msgid "You must have read and write access in the current directory."
 msgstr "必须对当前目录具有读写权限。"
 
-#: exec.c:323 exec.c:389 exec.c:439
+#: exec.c:324 exec.c:390 exec.c:440
 #, c-format
 msgid "check for \"%s\" failed: %m"
 msgstr "检查 \"%s\" 失败: %m"
 
-#: exec.c:326 exec.c:392
+#: exec.c:327 exec.c:393
 #, c-format
 msgid "\"%s\" is not a directory"
 msgstr "\"%s\" 不是目录"
 
-#: exec.c:444
+#: exec.c:445
 #, c-format
 msgid "check for \"%s\" failed: cannot execute"
 msgstr "检查 \"%s\" 失败: 无法执行"
 
-#: exec.c:454
+#: exec.c:455
 #, c-format
 msgid ""
 "check for \"%s\" failed: incorrect version: found \"%s\", expected \"%s\""
@@ -1267,7 +1383,7 @@ msgstr "复制关系 \"%s.%s\" 时出错: 文件 \"%s\" 中存在不完整的页
 msgid "could not clone file between old and new data directories: %m"
 msgstr "无法在新旧数据目录之间克隆文件: %m"
 
-#: file.c:383 file.c:420
+#: file.c:383 file.c:420 slru_io.c:221
 #, c-format
 msgid "could not create file \"%s\": %m"
 msgstr "无法创建文件 \"%s\": %m"
@@ -1307,22 +1423,22 @@ msgstr ""
 "无法在新旧数据目录之间创建硬链接: %m\n"
 "交换模式要求新旧数据目录位于同一文件系统。"
 
-#: function.c:173
+#: function.c:179
 #, c-format
 msgid "Checking for presence of required libraries"
 msgstr "正在检查是否存在所需的库"
 
-#: function.c:209
+#: function.c:215
 #, c-format
 msgid "could not load library \"%s\": %s"
 msgstr "无法加载库 \"%s\": %s"
 
-#: function.c:220
+#: function.c:226
 #, c-format
 msgid "In database: %s\n"
 msgstr "在数据库: %s\n"
 
-#: function.c:230
+#: function.c:236
 #, c-format
 msgid ""
 "Your installation references loadable libraries that are missing from the\n"
@@ -1337,7 +1453,7 @@ msgstr ""
 "有问题的库列在以下文件中:\n"
 "    %s"
 
-#: info.c:131
+#: info.c:130
 #, c-format
 msgid ""
 "Relation names for OID %u in database \"%s\" do not match: old name \"%s."
@@ -1346,32 +1462,32 @@ msgstr ""
 "数据库 \"%2$s\" 中 OID 为 %1$u 的关系名称不匹配: 旧名称 \"%3$s.%4$s\"，新名"
 "称 \"%5$s.%6$s\""
 
-#: info.c:151
+#: info.c:150
 #, c-format
 msgid "Failed to match up old and new tables in database \"%s\""
 msgstr "匹配数据库 \"%s\" 中的新旧表失败"
 
-#: info.c:232
+#: info.c:231
 #, c-format
 msgid " which is an index on \"%s.%s\""
 msgstr " 这是 \"%s.%s\" 上的索引"
 
-#: info.c:242
+#: info.c:241
 #, c-format
 msgid " which is an index on OID %u"
 msgstr " 这是 OID 为 %u 的关系上的索引"
 
-#: info.c:254
+#: info.c:253
 #, c-format
 msgid " which is the TOAST table for \"%s.%s\""
 msgstr " 该表是 \"%s.%s\" 的 TOAST 表"
 
-#: info.c:262
+#: info.c:261
 #, c-format
 msgid " which is the TOAST table for OID %u"
 msgstr " 该表是 OID 为 %u 的关系的 TOAST 表"
 
-#: info.c:266
+#: info.c:265
 #, c-format
 msgid ""
 "No match found in old cluster for new relation with OID %u in database "
@@ -1379,7 +1495,7 @@ msgid ""
 msgstr ""
 "在旧集簇中找不到与数据库 \"%2$s\" 中 OID 为 %1$u 的新关系相匹配的对象: %3$s"
 
-#: info.c:269
+#: info.c:268
 #, c-format
 msgid ""
 "No match found in new cluster for old relation with OID %u in database "
@@ -1387,7 +1503,7 @@ msgid ""
 msgstr ""
 "在新集簇中找不到与数据库 \"%2$s\" 中 OID 为 %1$u 的旧关系相匹配的对象: %3$s"
 
-#: info.c:325
+#: info.c:318
 #, c-format
 msgid ""
 "\n"
@@ -1396,7 +1512,7 @@ msgstr ""
 "\n"
 "源数据库:"
 
-#: info.c:327
+#: info.c:320
 #, c-format
 msgid ""
 "\n"
@@ -1405,30 +1521,40 @@ msgstr ""
 "\n"
 "目标数据库:"
 
-#: info.c:371
+#: info.c:364
 #, c-format
 msgid "template0 not found"
 msgstr "找不到 template0"
 
-#: info.c:817
+#: info.c:911
 #, c-format
 msgid "Database: \"%s\""
 msgstr "数据库: \"%s\""
 
-#: info.c:830
+#: info.c:924
 #, c-format
 msgid "relname: \"%s.%s\", reloid: %u, reltblspace: \"%s\""
 msgstr "relname: \"%s.%s\", reloid: %u, reltblspace: \"%s\""
 
-#: info.c:844
+#: info.c:938
 #, c-format
 msgid "Logical replication slots in the database:"
 msgstr "数据库中的逻辑复制槽:"
 
-#: info.c:850
+#: info.c:944
 #, c-format
 msgid "slot name: \"%s\", output plugin: \"%s\", two_phase: %s"
 msgstr "槽名: \"%s\", 输出插件: \"%s\", two_phase: %s"
+
+#: multixact_read_v18.c:269
+#, c-format
+msgid "multixact %u has an invalid length (%d)"
+msgstr "多事务 %u 的长度无效（%d）"
+
+#: multixact_read_v18.c:340
+#, c-format
+msgid "multixact %u has more than one updating member"
+msgstr "多事务 %u 有不止一个执行更新的成员"
 
 #: option.c:110
 #, c-format
@@ -1807,37 +1933,37 @@ msgstr "无法从文件 \"%2$s\" 读取第 %1$d 行: %m"
 msgid "user-supplied old port number %hu corrected to %hu"
 msgstr "用户提供的旧端口号 %hu 已更正为 %hu"
 
-#: parallel.c:127 parallel.c:235
+#: parallel.c:128 parallel.c:236
 #, c-format
 msgid "could not create worker process: %m"
 msgstr "无法创建工作进程: %m"
 
-#: parallel.c:143 parallel.c:253
+#: parallel.c:144 parallel.c:255
 #, c-format
 msgid "could not create worker thread: %m"
 msgstr "无法创建工作线程: %m"
 
-#: parallel.c:294 task.c:406
+#: parallel.c:297 task.c:406
 #, c-format
 msgid "%s() failed: %m"
 msgstr "%s() 失败: %m"
 
-#: parallel.c:298
+#: parallel.c:301
 #, c-format
 msgid "child process exited abnormally: status %d"
 msgstr "子进程异常退出: 状态 %d"
 
-#: parallel.c:313
+#: parallel.c:316
 #, c-format
 msgid "child worker exited abnormally: %m"
 msgstr "子工作线程异常退出: %m"
 
-#: pg_upgrade.c:114
+#: pg_upgrade.c:117
 #, c-format
 msgid "could not read permissions of directory \"%s\": %m"
 msgstr "无法读取目录 \"%s\" 的权限: %m"
 
-#: pg_upgrade.c:146
+#: pg_upgrade.c:149
 #, c-format
 msgid ""
 "\n"
@@ -1848,17 +1974,17 @@ msgstr ""
 "正在执行升级\n"
 "------------------"
 
-#: pg_upgrade.c:194
+#: pg_upgrade.c:197
 #, c-format
 msgid "Setting next OID for new cluster"
 msgstr "正在为新集簇设置下一个 OID"
 
-#: pg_upgrade.c:218
+#: pg_upgrade.c:242
 #, c-format
 msgid "Sync data directory to disk"
 msgstr "正在将数据目录同步到磁盘"
 
-#: pg_upgrade.c:234
+#: pg_upgrade.c:258
 #, c-format
 msgid ""
 "\n"
@@ -1869,24 +1995,24 @@ msgstr ""
 "升级完成\n"
 "----------------"
 
-#: pg_upgrade.c:267 pg_upgrade.c:280 pg_upgrade.c:287 pg_upgrade.c:294
-#: pg_upgrade.c:312 pg_upgrade.c:323
+#: pg_upgrade.c:291 pg_upgrade.c:304 pg_upgrade.c:311 pg_upgrade.c:318
+#: pg_upgrade.c:336 pg_upgrade.c:347
 #, c-format
 msgid "directory path for new cluster is too long"
 msgstr "新集簇的目录路径过长"
 
-#: pg_upgrade.c:301 pg_upgrade.c:303 pg_upgrade.c:305 pg_upgrade.c:307
-#: relfilenumber.c:293 relfilenumber.c:297
+#: pg_upgrade.c:325 pg_upgrade.c:327 pg_upgrade.c:329 pg_upgrade.c:331
+#: relfilenumber.c:285 relfilenumber.c:289
 #, c-format
 msgid "could not create directory \"%s\": %m"
 msgstr "无法创建目录 \"%s\": %m"
 
-#: pg_upgrade.c:356
+#: pg_upgrade.c:380
 #, c-format
 msgid "%s: could not find own program executable"
 msgstr "%s: 无法找到程序自身的可执行文件"
 
-#: pg_upgrade.c:382
+#: pg_upgrade.c:406
 #, c-format
 msgid ""
 "There seems to be a postmaster servicing the old cluster.\n"
@@ -1895,7 +2021,7 @@ msgstr ""
 "似乎有 postmaster 正在为旧集簇提供服务。\n"
 "请关闭该 postmaster，然后重试。"
 
-#: pg_upgrade.c:395
+#: pg_upgrade.c:419
 #, c-format
 msgid ""
 "There seems to be a postmaster servicing the new cluster.\n"
@@ -1904,90 +2030,95 @@ msgstr ""
 "似乎有 postmaster 正在为新集簇提供服务。\n"
 "请关闭该 postmaster，然后重试。"
 
-#: pg_upgrade.c:421
+#: pg_upgrade.c:445
 #, c-format
 msgid "Setting the default char signedness for new cluster"
 msgstr "正在为新集簇设置默认 char 符号属性"
 
-#: pg_upgrade.c:449
+#: pg_upgrade.c:473
 #, c-format
 msgid "Setting locale and encoding for new cluster"
 msgstr "正在为新集簇设置区域设置和编码"
 
-#: pg_upgrade.c:527
+#: pg_upgrade.c:551
 #, c-format
 msgid "Analyzing all rows in the new cluster"
 msgstr "正在分析新集簇中的所有行"
 
-#: pg_upgrade.c:540
+#: pg_upgrade.c:564
 #, c-format
 msgid "Freezing all rows in the new cluster"
 msgstr "正在冻结新集簇中的所有行"
 
-#: pg_upgrade.c:560
+#: pg_upgrade.c:584
 #, c-format
 msgid "Restoring global objects in the new cluster"
 msgstr "正在新集簇中恢复全局对象"
 
-#: pg_upgrade.c:577
+#: pg_upgrade.c:601
 #, c-format
 msgid "Restoring database schemas in the new cluster"
 msgstr "正在新集簇中恢复数据库模式定义"
 
-#: pg_upgrade.c:712
+#: pg_upgrade.c:736
 #, c-format
 msgid "Deleting files from new %s"
 msgstr "正在从新 %s 中删除文件"
 
-#: pg_upgrade.c:716
+#: pg_upgrade.c:740
 #, c-format
 msgid "could not delete directory \"%s\""
 msgstr "无法删除目录 \"%s\""
 
-#: pg_upgrade.c:735
+#: pg_upgrade.c:759
 #, c-format
 msgid "Copying old %s to new server"
 msgstr "正在将旧 %s 复制到新服务器"
 
-#: pg_upgrade.c:761
+#: pg_upgrade.c:785
 #, c-format
 msgid "Setting oldest XID for new cluster"
 msgstr "正在为新集簇设置最早的 XID"
 
-#: pg_upgrade.c:769
+#: pg_upgrade.c:793
 #, c-format
 msgid "Setting next transaction ID and epoch for new cluster"
 msgstr "正在为新集簇设置下一个事务 ID 和纪元"
 
-#: pg_upgrade.c:799
+#: pg_upgrade.c:823 pg_upgrade.c:886
 #, c-format
 msgid "Setting next multixact ID and offset for new cluster"
 msgstr "正在为新集簇设置下一个多事务 ID 和偏移量"
 
-#: pg_upgrade.c:823
+#: pg_upgrade.c:882
 #, c-format
-msgid "Setting oldest multixact ID in new cluster"
-msgstr "正在为新集簇设置最早的多事务 ID"
+msgid "Converting pg_multixact files"
+msgstr "正在转换 pg_multixact 文件"
 
-#: pg_upgrade.c:843
+#: pg_upgrade.c:896
 #, c-format
 msgid "Resetting WAL archives"
 msgstr "正在重置 WAL 归档"
 
-#: pg_upgrade.c:886
+#: pg_upgrade.c:939
 #, c-format
 msgid "Setting frozenxid and minmxid counters in new cluster"
 msgstr "正在新集簇中设置 frozenxid 和 minmxid 计数器"
 
-#: pg_upgrade.c:888
+#: pg_upgrade.c:941
 #, c-format
 msgid "Setting minmxid counter in new cluster"
 msgstr "正在新集簇中设置 minmxid 计数器"
 
-#: pg_upgrade.c:979
+#: pg_upgrade.c:1032
 #, c-format
 msgid "Restoring logical replication slots in the new cluster"
 msgstr "正在新集簇中恢复逻辑复制槽"
+
+#: pg_upgrade.c:1094
+#, c-format
+msgid "Creating the replication conflict detection slot"
+msgstr "正在创建复制冲突检测槽"
 
 #: relfilenumber.c:68
 #, c-format
@@ -2019,73 +2150,68 @@ msgstr "正在链接用户关系文件"
 msgid "Swapping data directories"
 msgstr "正在交换数据目录"
 
-#: relfilenumber.c:200
+#: relfilenumber.c:202
 #, c-format
 msgid "old database \"%s\" not found in the new cluster"
 msgstr "在新集簇中找不到旧数据库 \"%s\""
 
-#: relfilenumber.c:287
-#, c-format
-msgid "could not stat file \"%s\": %m"
-msgstr "无法获取文件 \"%s\" 的状态: %m"
-
-#: relfilenumber.c:301 relfilenumber.c:305
+#: relfilenumber.c:293 relfilenumber.c:297
 #, c-format
 msgid "could not rename directory \"%s\" to \"%s\": %m"
 msgstr "无法把目录 \"%s\" 重命名为 \"%s\": %m"
 
-#: relfilenumber.c:375 relfilenumber.c:402
+#: relfilenumber.c:367 relfilenumber.c:394
 #, c-format
 msgid "could not open directory \"%s\": %m"
 msgstr "无法打开目录 \"%s\": %m"
 
-#: relfilenumber.c:396 relfilenumber.c:434
+#: relfilenumber.c:388 relfilenumber.c:426
 #, c-format
 msgid "could not read directory \"%s\": %m"
 msgstr "无法读取目录 \"%s\": %m"
 
-#: relfilenumber.c:439
+#: relfilenumber.c:431
 #, c-format
 msgid "could not synchronize directory \"%s\": %m"
 msgstr "无法同步目录 \"%s\": %m"
 
-#: relfilenumber.c:441
+#: relfilenumber.c:433
 #, c-format
 msgid "could not synchronize parent directory of \"%s\": %m"
 msgstr "无法同步 \"%s\" 的父目录: %m"
 
-#: relfilenumber.c:598
+#: relfilenumber.c:593
 #, c-format
 msgid ""
 "error while checking for file existence \"%s.%s\" (\"%s\" to \"%s\"): %m"
 msgstr "检查关系 \"%s.%s\" 的文件是否存在时出错（从 \"%s\" 到 \"%s\"）: %m"
 
-#: relfilenumber.c:615
+#: relfilenumber.c:610
 #, c-format
 msgid "rewriting \"%s\" to \"%s\""
 msgstr "正在将 \"%s\" 重写为 \"%s\""
 
-#: relfilenumber.c:623
+#: relfilenumber.c:618
 #, c-format
 msgid "cloning \"%s\" to \"%s\""
 msgstr "正在将 \"%s\" 克隆到 \"%s\""
 
-#: relfilenumber.c:628
+#: relfilenumber.c:623
 #, c-format
 msgid "copying \"%s\" to \"%s\""
 msgstr "正在将 \"%s\" 复制到 \"%s\""
 
-#: relfilenumber.c:633
+#: relfilenumber.c:628
 #, c-format
 msgid "copying \"%s\" to \"%s\" with copy_file_range"
 msgstr "正在使用 copy_file_range 将 \"%s\" 复制到 \"%s\""
 
-#: relfilenumber.c:638
+#: relfilenumber.c:633
 #, c-format
 msgid "linking \"%s\" to \"%s\""
 msgstr "正在将 \"%s\" 链接到 \"%s\""
 
-#: relfilenumber.c:644
+#: relfilenumber.c:639
 #, c-format
 msgid "should never happen"
 msgstr "绝不应发生此情况"
@@ -2111,17 +2237,7 @@ msgstr ""
 "%s\n"
 "%s"
 
-#: server.c:171
-#, c-format
-msgid "could not open version file \"%s\": %m"
-msgstr "无法打开版本文件 \"%s\": %m"
-
-#: server.c:175
-#, c-format
-msgid "could not parse version file \"%s\""
-msgstr "无法解析版本文件 \"%s\""
-
-#: server.c:301
+#: server.c:262
 #, c-format
 msgid ""
 "\n"
@@ -2130,7 +2246,7 @@ msgstr ""
 "\n"
 "%s"
 
-#: server.c:305
+#: server.c:266
 #, c-format
 msgid ""
 "could not connect to source postmaster started with the command:\n"
@@ -2139,7 +2255,7 @@ msgstr ""
 "无法连接到使用以下命令启动的源 postmaster:\n"
 "%s"
 
-#: server.c:309
+#: server.c:270
 #, c-format
 msgid ""
 "could not connect to target postmaster started with the command:\n"
@@ -2148,27 +2264,42 @@ msgstr ""
 "无法连接到使用以下命令启动的目标 postmaster:\n"
 "%s"
 
-#: server.c:323
+#: server.c:284
 #, c-format
 msgid "pg_ctl failed to start the source server, or connection failed"
 msgstr "pg_ctl 启动源服务器失败，或连接失败"
 
-#: server.c:325
+#: server.c:286
 #, c-format
 msgid "pg_ctl failed to start the target server, or connection failed"
 msgstr "pg_ctl 启动目标服务器失败，或连接失败"
 
-#: server.c:370 task.c:197
+#: server.c:331 task.c:197
 #, c-format
 msgid "out of memory"
 msgstr "内存不足"
 
-#: server.c:383
+#: server.c:344
 #, c-format
 msgid "libpq environment variable %s has a non-local server value: %s"
 msgstr "libpq 环境变量 %s 的值指向非本地服务器: %s"
 
-#: tablespace.c:28
+#: slru_io.c:131
+#, c-format
+msgid "could not read file \"%s\": %m"
+msgstr "无法读取文件 \"%s\": %m"
+
+#: slru_io.c:136
+#, c-format
+msgid "unexpected EOF reading file \"%s\" at offset %u, reading as zeros"
+msgstr "读取文件 \"%s\" 偏移量 %u 处时意外遇到文件末尾，将按零读取"
+
+#: slru_io.c:229 slru_io.c:253
+#, c-format
+msgid "could not write file \"%s\": %m"
+msgstr "无法写入文件 \"%s\": %m"
+
+#: tablespace.c:36
 #, c-format
 msgid ""
 "Cannot upgrade to/from the same system catalog version when\n"
@@ -2177,17 +2308,17 @@ msgstr ""
 "使用表空间时，不能在系统目录版本相同的\n"
 "源集簇和目标集簇之间升级。"
 
-#: tablespace.c:83
+#: tablespace.c:122
 #, c-format
 msgid "tablespace directory \"%s\" does not exist"
 msgstr "表空间目录 \"%s\" 不存在"
 
-#: tablespace.c:87
+#: tablespace.c:126
 #, c-format
 msgid "could not stat tablespace directory \"%s\": %m"
 msgstr "无法获取表空间目录 \"%s\" 的状态: %m"
 
-#: tablespace.c:92
+#: tablespace.c:131
 #, c-format
 msgid "tablespace path \"%s\" is not a directory"
 msgstr "表空间路径 \"%s\" 不是目录"
@@ -2254,17 +2385,17 @@ msgstr ""
 "    %s\n"
 "即可重建所有无效索引；在此之前，这些索引均不会被使用。"
 
-#: version.c:205
+#: version.c:203
 #, c-format
 msgid "Checking for extension updates"
 msgstr "正在检查扩展更新"
 
-#: version.c:219
+#: version.c:217
 #, c-format
 msgid "notice"
 msgstr "注意"
 
-#: version.c:220
+#: version.c:218
 #, c-format
 msgid ""
 "\n"
@@ -2394,6 +2525,10 @@ msgstr ""
 #, c-format
 #~ msgid "Remove the problem functions from the old cluster to continue.\n"
 #~ msgstr "从旧群集中删除问题函数以继续。\n"
+
+#, c-format
+#~ msgid "Setting oldest multixact ID in new cluster"
+#~ msgstr "在新集群中设置最旧的多事务ID"
 
 #, c-format
 #~ msgid "The source cluster contains roles starting with \"pg_\"\n"

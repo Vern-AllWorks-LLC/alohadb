@@ -77,6 +77,7 @@
 
 #include "pg_parquetio.h"
 #include "pq_internal.h"
+#include "storage/fd.h"
 
 PG_FUNCTION_INFO_V1(parquetio_fdw_handler);
 PG_FUNCTION_INFO_V1(parquetio_fdw_validator);

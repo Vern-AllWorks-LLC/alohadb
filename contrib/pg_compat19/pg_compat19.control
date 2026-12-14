@@ -1,5 +1,5 @@
 # pg_compat19 extension
-comment = 'AlohaDB backports of self-contained PostgreSQL 19 SQL functions and casts'
+comment = 'Empty: the PostgreSQL 19 functions it used to backport are built in'
 default_version = '1.0'
 relocatable = false
 schema = pg_catalog

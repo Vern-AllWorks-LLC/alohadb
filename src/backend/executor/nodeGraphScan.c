@@ -605,6 +605,7 @@ pg_graph_bfs(PG_FUNCTION_ARGS)
 					   INT4OID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "path",
 					   INT4ARRAYOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 
 	/* Initialize the tuplestore for materialized result set */
 	InitMaterializedSRF(fcinfo, 0);
@@ -776,6 +777,7 @@ pg_graph_shortest_path(PG_FUNCTION_ARGS)
 					   FLOAT8OID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "path",
 					   INT4ARRAYOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 
 	/* Initialize the tuplestore */
 	InitMaterializedSRF(fcinfo, 0);
@@ -861,6 +863,7 @@ graphscan_begin(CustomScanState *node, EState *estate, int eflags)
 					   INT4OID, -1, 0);
 	TupleDescInitEntry(gss->result_tupdesc, (AttrNumber) 3, "path",
 					   INT4ARRAYOID, -1, 0);
+	TupleDescFinalize(gss->result_tupdesc);
 	BlessTupleDesc(gss->result_tupdesc);
 
 	/* Create tuplestore for results */

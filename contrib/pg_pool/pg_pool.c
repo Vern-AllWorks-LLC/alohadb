@@ -47,6 +47,7 @@
 #include "utils/wait_classes.h"
 
 #include "pg_pool.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_pool",
@@ -157,7 +158,12 @@ pool_main(Datum main_arg)
 	/* We're now ready to receive signals */
 	BackgroundWorkerUnblockSignals();
 
-	elog(LOG, "pg_pool: connection pooler started on port %d "
+	/*
+	 * The wire-protocol proxy is not implemented yet: say so instead of
+	 * claiming that clients can connect to pg_pool.port.
+	 */
+	elog(LOG, "pg_pool: background worker started; the connection proxy is "
+		 "not implemented in this release, so port %d is not opened "
 		 "(pool_size=%d)",
 		 pool_port_guc, pool_size_guc);
 

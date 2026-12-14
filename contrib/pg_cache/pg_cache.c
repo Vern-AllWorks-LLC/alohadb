@@ -119,7 +119,7 @@ cache_shmem_startup(void)
 		dsa_area   *area;
 
 		CacheCtl->lock = &(GetNamedLWLockTranche("pg_cache"))->lock;
-		CacheCtl->dsa_tranche = LWLockNewTrancheId();
+		CacheCtl->dsa_tranche = LWLockNewTrancheId("pg_cache_dsa");
 		CacheCtl->max_entries = cache_max_entries;
 		CacheCtl->max_memory = cache_memory_bytes();
 		CacheCtl->num_entries = 0;
@@ -132,7 +132,6 @@ cache_shmem_startup(void)
 		pg_atomic_init_u64(&CacheCtl->expired, 0);
 		pg_atomic_init_u64(&CacheCtl->dropped, 0);
 
-		LWLockRegisterTranche(CacheCtl->dsa_tranche, "pg_cache_dsa");
 		area = dsa_create_in_place(CacheCtl->dsa_space, cache_memory_bytes(),
 								   CacheCtl->dsa_tranche, NULL);
 		dsa_pin(area);
@@ -145,7 +144,7 @@ cache_shmem_startup(void)
 	info.keysize = CACHE_MAX_KEY_LEN;
 	info.entrysize = sizeof(CacheItem);
 	CacheHash = ShmemInitHash("pg_cache hash",
-							  cache_max_entries, cache_max_entries,
+							  cache_max_entries,
 							  &info,
 							  HASH_ELEM | HASH_STRINGS | HASH_FIXED_SIZE);
 
@@ -170,7 +169,6 @@ cache_dsa(void)
 
 		cache_check_loaded();
 		old = MemoryContextSwitchTo(TopMemoryContext);
-		LWLockRegisterTranche(CacheCtl->dsa_tranche, "pg_cache_dsa");
 		cache_area = dsa_attach_in_place(CacheCtl->dsa_space, NULL);
 		dsa_pin_mapping(cache_area);
 		MemoryContextSwitchTo(old);

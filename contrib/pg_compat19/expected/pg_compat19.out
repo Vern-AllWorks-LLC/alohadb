@@ -9,7 +9,6 @@ SELECT error_on_null(1), error_on_null('x'::text), error_on_null(ARRAY[1, NULL])
 
 SELECT error_on_null(NULL::int);
 ERROR:  null value not allowed
-CONTEXT:  PL/pgSQL function error_on_null(anyelement) line 4 at RAISE
 -- tid_block / tid_offset
 SELECT tid_block('(42,7)'::tid), tid_offset('(42,7)'::tid);
  tid_block | tid_offset 
@@ -100,13 +99,10 @@ SELECT random('2000-01-01'::date, '2099-12-31'::date) = :'a' AS same_seed_same_v
 
 SELECT random('2026-01-02'::date, '2026-01-01'::date);
 ERROR:  lower bound must be less than or equal to upper bound
-CONTEXT:  PL/pgSQL function random(date,date) line 4 at RAISE
 SELECT random('2026-01-01'::date, 'infinity'::date);
 ERROR:  lower and upper bounds must be finite
-CONTEXT:  PL/pgSQL function random(date,date) line 8 at RAISE
 SELECT random('-infinity'::timestamptz, now());
 ERROR:  lower and upper bounds must be finite
-CONTEXT:  PL/pgSQL function random(timestamp with time zone,timestamp with time zone) line 8 at RAISE
 -- range_minus_multi / multirange_minus_multi
 SELECT * FROM range_minus_multi('[1,10)'::int4range, '[3,5)'::int4range);
  range_minus_multi 
@@ -186,5 +182,4 @@ SELECT :'u'::uuid::bytea::uuid = :'u'::uuid AS round_trip;
 SELECT '\x0102'::bytea::uuid;
 ERROR:  invalid input length for type uuid
 DETAIL:  Expected 16 bytes, got 2.
-CONTEXT:  PL/pgSQL function bytea_uuid(bytea) line 4 at RAISE
 DROP EXTENSION pg_compat19;

@@ -10,7 +10,7 @@
  * type (halfvec/sparsevec/bit opclasses removed), GUCs defined in
  * guc_tables.c, parallel build entry points registered in parallel.c, and a
  * built-in LWLock tranche.  Version-conditional code resolved for the
- * PostgreSQL 18 code base.
+ * PostgreSQL 19 code base.
  */
 #include "postgres.h"
 
@@ -314,6 +314,7 @@ ivfflatbeginscan(Relation index, int nkeys, int norderbys)
 	so->tupdesc = CreateTemplateTupleDesc(2);
 	TupleDescInitEntry(so->tupdesc, (AttrNumber) 1, "distance", FLOAT8OID, -1, 0);
 	TupleDescInitEntry(so->tupdesc, (AttrNumber) 2, "heaptid", TIDOID, -1, 0);
+	TupleDescFinalize(so->tupdesc);
 
 	/* Prep sort */
 	so->sortstate = InitScanSortState(so->tupdesc);

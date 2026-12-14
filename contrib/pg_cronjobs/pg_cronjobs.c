@@ -38,6 +38,8 @@
 #include "utils/timestamp.h"
 
 #include "pg_cronjobs.h"
+#include "utils/tuplestore.h"
+#include "utils/wait_event.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_cronjobs",
@@ -250,7 +252,12 @@ cron_check_jobs(void)
 		JobCopy	   *jobs;
 		MemoryContext oldcxt;
 
-		oldcxt = MemoryContextSwitchTo(CurTransactionContext);
+		/*
+		 * Not CurTransactionContext: that is freed when the first job's
+		 * transaction commits, and the later jobs were then read from freed
+		 * memory.
+		 */
+		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 		jobs = palloc(sizeof(JobCopy) * njobs);
 		MemoryContextSwitchTo(oldcxt);
 
@@ -334,6 +341,7 @@ cron_check_jobs(void)
 				CommitTransactionCommand();
 			}
 		}
+		pfree(jobs);
 	}
 	else
 	{
@@ -701,6 +709,7 @@ cron_job_status(PG_FUNCTION_ARGS)
 					   TEXTOID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 8, "next_run",
 					   TIMESTAMPTZOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 
 	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
 	oldcxt = MemoryContextSwitchTo(per_query_ctx);

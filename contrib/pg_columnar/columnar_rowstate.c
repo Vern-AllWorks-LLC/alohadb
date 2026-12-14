@@ -126,7 +126,7 @@ rowstate_open(void)
 	rsa.rel = table_open(columnar_rowstate_relid(), RowExclusiveLock);
 	rsa.idx = index_open(columnar_rowstate_indexid(), RowExclusiveLock);
 	rsa.ii = BuildIndexInfo(rsa.idx);
-	rsa.scan = index_beginscan(rsa.rel, rsa.idx, SnapshotAny, NULL, 2, 0);
+	rsa.scan = index_beginscan(rsa.rel, rsa.idx, SnapshotAny, NULL, 2, 0, SO_NONE);
 	rsa.open = true;
 	MemoryContextSwitchTo(old);
 	CurrentResourceOwner = save_owner;
@@ -575,7 +575,7 @@ columnar_row_modify(Relation rel, uint64 storage_id, uint64 rownum,
 				TU_UpdateIndexes upd;
 
 				hres = heap_update(a->rel, &lk.anchor_tid, newtup, cid,
-								   InvalidSnapshot,
+								   0, InvalidSnapshot,
 								   wait_policy == LockWaitBlock,
 								   &hfd, &lockmode, &upd);
 				if (hres == TM_Ok)
@@ -824,7 +824,7 @@ columnar_row_dead_to_all(Relation rel, ColumnarStorage *st,
 		if (lk.status != COLUMNAR_XID_COMMITTED)
 			return false;
 		if (TransactionIdIsNormal(lk.xid) &&
-			!GlobalVisTestIsRemovableXid(vistest, lk.xid))
+			!GlobalVisTestIsRemovableXid(vistest, lk.xid, true))
 			return false;
 		*xid = TransactionIdIsNormal(lk.xid) ? lk.xid : InvalidTransactionId;
 		return true;
@@ -835,7 +835,7 @@ columnar_row_dead_to_all(Relation rel, ColumnarStorage *st,
 	if (TransactionIdIsNormal(mxmin))
 	{
 		if (TransactionIdIsCurrentTransactionId(mxmin) ||
-			!GlobalVisTestIsRemovableXid(vistest, mxmin))
+			!GlobalVisTestIsRemovableXid(vistest, mxmin, true))
 			return false;
 		*xid = mxmin;
 	}
@@ -1000,7 +1000,7 @@ columnar_vacuum_rowstate(Relation userrel, ColumnarStorage *st,
 
 			if (t->status == COLUMNAR_XID_COMMITTED &&
 				(!TransactionIdIsNormal(t->xid) ||
-				 GlobalVisTestIsRemovableXid(vistest, t->xid)))
+				 GlobalVisTestIsRemovableXid(vistest, t->xid, true)))
 			{
 				if (bits == NULL)
 					bits = palloc0(columnar_mask_bytes(columnar_chunk_group_rows(s, cg)));
@@ -1082,8 +1082,8 @@ columnar_vacuum_rowstate(Relation userrel, ColumnarStorage *st,
 			}
 
 			/* skip anchors that are locked or being updated */
-			res = heap_delete(srel, &anchors[k], GetCurrentCommandId(true),
-							  InvalidSnapshot, false, &tmfd, false);
+			res = heap_delete(srel, &anchors[k], GetCurrentCommandId(true), 0,
+							  InvalidSnapshot, false, &tmfd);
 			(void) res;
 		}
 		table_close(srel, RowExclusiveLock);

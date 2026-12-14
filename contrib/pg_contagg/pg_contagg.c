@@ -6,6 +6,7 @@
 #include "utils/snapmgr.h"
 #include "funcapi.h"
 #include "pg_contagg.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(.name = "pg_contagg", .version = "1.0");
 

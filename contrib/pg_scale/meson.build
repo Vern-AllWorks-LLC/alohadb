@@ -18,5 +18,6 @@ contrib_targets += pg_scale
 install_data(
   'pg_scale.control',
   'pg_scale--1.0.sql',
+  'pg_scale--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )

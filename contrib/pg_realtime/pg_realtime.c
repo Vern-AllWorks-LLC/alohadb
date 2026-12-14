@@ -32,6 +32,8 @@
 #include "utils/jsonb.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/timestamp.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_realtime",
@@ -213,12 +215,12 @@ pg_realtime_trigger(PG_FUNCTION_ARGS)
 	 * Trigger names follow the pattern: pg_rt_<id>
 	 */
 	trigger_name = trigdata->tg_trigger->tgname;
-	if (strncmp(trigger_name, "pg_rt_", 11) != 0)
+	if (strncmp(trigger_name, "pg_rt_", strlen("pg_rt_")) != 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INTERNAL_ERROR),
 				 errmsg("pg_realtime_trigger: unexpected trigger name \"%s\"",
 						trigger_name)));
-	sub_id = atoi(trigger_name + 11);
+	sub_id = atoi(trigger_name + strlen("pg_rt_"));
 
 	/* Determine operation type and get relevant tuples */
 	if (TRIGGER_FIRED_BY_INSERT(trigdata->tg_event))

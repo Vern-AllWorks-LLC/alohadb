@@ -21,6 +21,7 @@
 #include "access/tupdesc.h"
 #include "catalog/pg_type.h"
 #include "utils/lsyscache.h"
+#include "utils/tuplestore.h"
 
 #include <time.h>
 

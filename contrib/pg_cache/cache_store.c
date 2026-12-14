@@ -28,6 +28,7 @@
 #include "utils/timestamp.h"
 
 #include "pg_cache.h"
+#include "utils/tuplestore.h"
 
 PG_FUNCTION_INFO_V1(cache_set);
 PG_FUNCTION_INFO_V1(cache_set_text);

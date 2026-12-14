@@ -27,13 +27,13 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
-#include "port/pg_crc32c.h"
 #include "storage/bufpage.h"
 #include "storage/checksum.h"
 #include "utils/builtins.h"
 #include "utils/timestamp.h"
 
 #include "test_simulation.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC;
 
@@ -131,6 +131,25 @@ sim_scenario_checksum_detection(SimConfig *config)
 }
 
 /*
+ * Bitwise CRC-32C.  The test only needs a checksum that detects a changed
+ * byte; the server's COMP_CRC32C may call through a function pointer that
+ * extension modules cannot link to on Windows.
+ */
+static uint32
+sim_crc32c(const char *data, int len)
+{
+	uint32		crc = 0xFFFFFFFF;
+
+	for (int i = 0; i < len; i++)
+	{
+		crc ^= (unsigned char) data[i];
+		for (int k = 0; k < 8; k++)
+			crc = (crc >> 1) ^ (0x82F63B78 & (0 - (crc & 1)));
+	}
+	return crc ^ 0xFFFFFFFF;
+}
+
+/*
  * Scenario: WAL corruption detection test.
  *
  * Creates simulated WAL-like data blocks, computes CRC32C checksums,
@@ -150,8 +169,8 @@ sim_scenario_wal_corruption(SimConfig *config)
 	{
 		char	   *record;
 		int			record_len;
-		pg_crc32c	crc_before;
-		pg_crc32c	crc_after;
+		uint32		crc_before;
+		uint32		crc_after;
 		int			corrupt_offset;
 
 		CHECK_FOR_INTERRUPTS();
@@ -165,21 +184,17 @@ sim_scenario_wal_corruption(SimConfig *config)
 			record[j] = (char) (sim_prng_next(&state) & 0xFF);
 
 		/* Compute CRC */
-		INIT_CRC32C(crc_before);
-		COMP_CRC32C(crc_before, record, record_len);
-		FIN_CRC32C(crc_before);
+		crc_before = sim_crc32c(record, record_len);
 
 		/* Corrupt a random byte */
 		corrupt_offset = (int) (sim_prng_next(&state) % record_len);
 		record[corrupt_offset] ^= (char) (1 + (sim_prng_next(&state) % 255));
 
 		/* Recompute CRC */
-		INIT_CRC32C(crc_after);
-		COMP_CRC32C(crc_after, record, record_len);
-		FIN_CRC32C(crc_after);
+		crc_after = sim_crc32c(record, record_len);
 
 		records_tested++;
-		if (!EQ_CRC32C(crc_before, crc_after))
+		if (crc_before != crc_after)
 			corruptions_detected++;
 
 		pfree(record);

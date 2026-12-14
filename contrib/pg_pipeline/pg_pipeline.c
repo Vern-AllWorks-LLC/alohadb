@@ -36,6 +36,7 @@
 #include "tcop/tcopprot.h"
 
 #include "pg_pipeline.h"
+#include "utils/wait_event.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_pipeline",

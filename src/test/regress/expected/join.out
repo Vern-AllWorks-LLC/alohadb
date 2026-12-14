@@ -2264,11 +2264,12 @@ explain (costs off)
 select aa, bb, unique1, unique1
   from tenk1 right join b_star on aa = unique1
   where bb < bb and bb is null;
-        QUERY PLAN        
---------------------------
+            QUERY PLAN             
+-----------------------------------
  Result
+   Replaces: Join on tenk1, b_star
    One-Time Filter: false
-(2 rows)
+(3 rows)
 
 select aa, bb, unique1, unique1
   from tenk1 right join b_star on aa = unique1
@@ -2336,17 +2337,17 @@ select a.f1, b.f1, t.thousand, t.tenthous from
   (select sum(f1)+1 as f1 from int4_tbl i4a) a,
   (select sum(f1) as f1 from int4_tbl i4b) b
 where b.f1 = t.thousand and a.f1 = b.f1 and (a.f1+b.f1+999) = t.tenthous;
-                                                   QUERY PLAN                                                    
------------------------------------------------------------------------------------------------------------------
+                                                      QUERY PLAN                                                       
+-----------------------------------------------------------------------------------------------------------------------
  Nested Loop
+   ->  Aggregate
+         ->  Seq Scan on int4_tbl i4a
    ->  Nested Loop
          Join Filter: ((sum(i4b.f1)) = ((sum(i4a.f1) + 1)))
          ->  Aggregate
-               ->  Seq Scan on int4_tbl i4a
-         ->  Aggregate
                ->  Seq Scan on int4_tbl i4b
-   ->  Index Only Scan using tenk1_thous_tenthous on tenk1 t
-         Index Cond: ((thousand = (sum(i4b.f1))) AND (tenthous = ((((sum(i4a.f1) + 1)) + (sum(i4b.f1))) + 999)))
+         ->  Index Only Scan using tenk1_thous_tenthous on tenk1 t
+               Index Cond: ((thousand = (sum(i4b.f1))) AND (tenthous = ((((sum(i4a.f1) + 1)) + (sum(i4b.f1))) + 999)))
 (9 rows)
 
 select a.f1, b.f1, t.thousand, t.tenthous from
@@ -2374,7 +2375,7 @@ order by t1.unique1;
  Sort
    Sort Key: t1.unique1
    ->  Hash Join
-         Hash Cond: ((t1.two = t2.two) AND (t1.unique1 = (SubPlan 2)))
+         Hash Cond: ((t1.two = t2.two) AND (t1.unique1 = (SubPlan expr_1)))
          ->  Bitmap Heap Scan on tenk1 t1
                Recheck Cond: (unique1 < 10)
                ->  Bitmap Index Scan on tenk1_unique1
@@ -2384,13 +2385,14 @@ order by t1.unique1;
                      Recheck Cond: (unique1 < 10)
                      ->  Bitmap Index Scan on tenk1_unique1
                            Index Cond: (unique1 < 10)
-               SubPlan 2
+               SubPlan expr_1
                  ->  Result
-                       InitPlan 1
+                       Replaces: MinMaxAggregate
+                       InitPlan minmax_1
                          ->  Limit
                                ->  Index Only Scan using tenk1_unique1 on tenk1
                                      Index Cond: ((unique1 IS NOT NULL) AND (unique1 = t2.unique1))
-(19 rows)
+(20 rows)
 
 -- Ensure we get the expected result
 select t1.unique1,t2.unique1 from tenk1 t1
@@ -2655,8 +2657,8 @@ select * from int8_tbl t1 left join
     (int8_tbl t2 left join int8_tbl t3 full join int8_tbl t4 on false on false)
     left join int8_tbl t5 on t2.q1 = t5.q1
 on t2.q2 = 123;
-                    QUERY PLAN                    
---------------------------------------------------
+                     QUERY PLAN                     
+----------------------------------------------------
  Nested Loop Left Join
    ->  Seq Scan on int8_tbl t1
    ->  Materialize
@@ -2667,9 +2669,10 @@ on t2.q2 = 123;
                      ->  Seq Scan on int8_tbl t2
                            Filter: (q2 = 123)
                      ->  Result
+                           Replaces: Join on t3, t4
                            One-Time Filter: false
                ->  Seq Scan on int8_tbl t5
-(12 rows)
+(13 rows)
 
 explain (costs off)
 select * from int8_tbl t1
@@ -2837,20 +2840,22 @@ select x.thousand, x.twothousand, count(*)
 from tenk1 x inner join tenk1 y on x.thousand = y.thousand
 group by x.thousand, x.twothousand
 order by x.thousand desc, x.twothousand;
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
- GroupAggregate
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Finalize GroupAggregate
    Group Key: x.thousand, x.twothousand
    ->  Incremental Sort
          Sort Key: x.thousand DESC, x.twothousand
          Presorted Key: x.thousand
          ->  Merge Join
                Merge Cond: (y.thousand = x.thousand)
-               ->  Index Only Scan Backward using tenk1_thous_tenthous on tenk1 y
+               ->  Partial GroupAggregate
+                     Group Key: y.thousand
+                     ->  Index Only Scan Backward using tenk1_thous_tenthous on tenk1 y
                ->  Sort
                      Sort Key: x.thousand DESC
                      ->  Seq Scan on tenk1 x
-(11 rows)
+(13 rows)
 
 reset enable_hashagg;
 reset enable_nestloop;
@@ -3187,6 +3192,31 @@ ORDER BY 1;
 
 reset enable_nestloop;
 --
+-- test that estimate_hash_bucket_stats estimates correctly with skewed data
+-- (we should choose to hash the filtered table)
+--
+create temp table skewedtable (val int not null, filt int not null);
+insert into skewedtable
+select
+    case when g <= 100 then 0 else (g % 100) + 1 end,
+    g % 10
+from generate_series(1, 1000) g;
+analyze skewedtable;
+explain (costs off)
+select * from skewedtable t1 join skewedtable t2 on t1.val = t2.val
+where t1.filt = 5;
+               QUERY PLAN               
+----------------------------------------
+ Hash Join
+   Hash Cond: (t2.val = t1.val)
+   ->  Seq Scan on skewedtable t2
+   ->  Hash
+         ->  Seq Scan on skewedtable t1
+               Filter: (filt = 5)
+(6 rows)
+
+drop table skewedtable;
+--
 -- basic semijoin and antijoin recognition tests
 --
 explain (costs off)
@@ -3205,11 +3235,11 @@ where unique1 in (select unique2 from tenk1 b);
 explain (costs off)
 select a.* from tenk1 a
 where unique1 not in (select unique2 from tenk1 b);
-                        QUERY PLAN                         
------------------------------------------------------------
+                          QUERY PLAN                           
+---------------------------------------------------------------
  Seq Scan on tenk1 a
-   Filter: (NOT (ANY (unique1 = (hashed SubPlan 1).col1)))
-   SubPlan 1
+   Filter: (NOT (ANY (unique1 = (hashed SubPlan any_1).col1)))
+   SubPlan any_1
      ->  Index Only Scan using tenk1_unique2 on tenk1 b
 (4 rows)
 
@@ -3268,11 +3298,69 @@ where (hundred, thousand) in (select twothousand, twothousand from onek);
 
 reset enable_memoize;
 --
+-- more antijoin recognition tests using NOT NULL constraints
+--
+begin;
+create temp table tbl_anti(a int not null, b int, c int);
+-- this is an antijoin, as t2.a is non-null for any matching row
+explain (costs off)
+select * from tenk1 t1 left join tbl_anti t2 on t1.unique1 = t2.b
+where t2.a is null;
+            QUERY PLAN            
+----------------------------------
+ Hash Right Anti Join
+   Hash Cond: (t2.b = t1.unique1)
+   ->  Seq Scan on tbl_anti t2
+   ->  Hash
+         ->  Seq Scan on tenk1 t1
+(5 rows)
+
+-- this is an antijoin, as t2.a is non-null for any matching row
+explain (costs off)
+select * from tenk1 t1 left join
+  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b
+where t2.a is null;
+                QUERY PLAN                 
+-------------------------------------------
+ Hash Right Anti Join
+   Hash Cond: (t2.b = t1.unique1)
+   ->  Merge Left Join
+         Merge Cond: (t2.c = t3.c)
+         ->  Sort
+               Sort Key: t2.c
+               ->  Seq Scan on tbl_anti t2
+         ->  Sort
+               Sort Key: t3.c
+               ->  Seq Scan on tbl_anti t3
+   ->  Hash
+         ->  Seq Scan on tenk1 t1
+(12 rows)
+
+-- this is not an antijoin, as t3.a can be nulled by t2/t3 join
+explain (costs off)
+select * from tenk1 t1 left join
+  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b
+where t3.a is null;
+                QUERY PLAN                 
+-------------------------------------------
+ Hash Right Join
+   Hash Cond: (t2.b = t1.unique1)
+   Filter: (t3.a IS NULL)
+   ->  Merge Left Join
+         Merge Cond: (t2.c = t3.c)
+         ->  Sort
+               Sort Key: t2.c
+               ->  Seq Scan on tbl_anti t2
+         ->  Sort
+               Sort Key: t3.c
+               ->  Seq Scan on tbl_anti t3
+   ->  Hash
+         ->  Seq Scan on tenk1 t1
+(13 rows)
+
 -- Test that quals made redundant by reducing an outer join to an antijoin are
 -- removed from the jointree
 -- (fallout from the fix for bug #19560)
---
-begin;
 create temp table tbl_anti_pk (a int primary key);
 -- t3.a IS NULL is redundant, and the t2/t3 join can be removed
 explain (costs off)
@@ -3338,10 +3426,13 @@ where not exists (
 );
                        QUERY PLAN                        
 ---------------------------------------------------------
- Hash Anti Join
-   Hash Cond: (t1.c1 = t2.c2)
-   ->  Seq Scan on tt4x t1
-   ->  Hash
+ Merge Anti Join
+   Merge Cond: (t1.c1 = t2.c2)
+   ->  Sort
+         Sort Key: t1.c1
+         ->  Seq Scan on tt4x t1
+   ->  Sort
+         Sort Key: t2.c2
          ->  Merge Right Join
                Merge Cond: (t5.c1 = t3.c2)
                ->  Merge Join
@@ -3362,7 +3453,7 @@ where not exists (
                            ->  Sort
                                  Sort Key: t3.c1
                                  ->  Seq Scan on tt4x t3
-(24 rows)
+(27 rows)
 
 --
 -- regression test for problems of the sort depicted in bug #3494
@@ -3663,10 +3754,10 @@ order by 1, 2;
                            QUERY PLAN                           
 ----------------------------------------------------------------
  Sort
-   Output: t1.q1, t1.q2, ((SubPlan 1))
+   Output: t1.q1, t1.q2, ((SubPlan expr_1))
    Sort Key: t1.q1, t1.q2
    ->  Nested Loop Left Join
-         Output: t1.q1, t1.q2, (SubPlan 1)
+         Output: t1.q1, t1.q2, (SubPlan expr_1)
          Join Filter: (t1.q1 = 123)
          ->  Seq Scan on public.int8_tbl t1
                Output: t1.q1, t1.q2
@@ -3680,7 +3771,7 @@ order by 1, 2;
                      ->  Seq Scan on public.int4_tbl int4_tbl_1
                            Output: int4_tbl_1.f1
                            Filter: (int4_tbl_1.f1 = 0)
-         SubPlan 1
+         SubPlan expr_1
            ->  Result
                  Output: (('()'::record))::text
 (21 rows)
@@ -3758,11 +3849,11 @@ select 1 from (unnest(array[1, (select sum(f1) from int4_tbl)]) as u(b)
                right join (values (1)) as v(b) using (b)
                full join int8_tbl i8 on true) as j,
   length(j::text) f;
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
  Nested Loop
    Output: 1
-   InitPlan 1
+   InitPlan expr_1
      ->  Aggregate
            Output: sum(int4_tbl.f1)
            ->  Seq Scan on public.int4_tbl
@@ -3774,7 +3865,7 @@ select 1 from (unnest(array[1, (select sum(f1) from int4_tbl)]) as u(b)
                ->  Result
                ->  Function Scan on pg_catalog.unnest u
                      Output: u.b
-                     Function Call: unnest(ARRAY['1'::bigint, (InitPlan 1).col1])
+                     Function Call: unnest(ARRAY['1'::bigint, (InitPlan expr_1).col1])
                      Filter: (u.b = 1)
          ->  Materialize
                Output: i8.q1, i8.q2
@@ -3803,17 +3894,18 @@ explain (verbose, costs off)
 select (j is null) from int4_tbl i4
   left join (int8_tbl i8 join lateral (select i4.f1 from (values (3)) v) ss(x) on true) as j
   on false;
-                QUERY PLAN                
-------------------------------------------
+                   QUERY PLAN                   
+------------------------------------------------
  Nested Loop Left Join
-   Output: ((ROW(q1, q2, i4.f1)) IS NULL)
+   Output: ((ROW(i8.q1, i8.q2, i4.f1)) IS NULL)
    Join Filter: false
    ->  Seq Scan on public.int4_tbl i4
          Output: i4.f1
    ->  Result
-         Output: ROW(q1, q2, i4.f1)
+         Output: ROW(i8.q1, i8.q2, i4.f1)
+         Replaces: Scan on i8
          One-Time Filter: false
-(8 rows)
+(9 rows)
 
 select (j is null) from int4_tbl i4
   left join (int8_tbl i8 join lateral (select i4.f1 from (values (3)) v) ss(x) on true) as j
@@ -3879,16 +3971,16 @@ order by 1;
                    QUERY PLAN                    
 -------------------------------------------------
  Sort
-   Output: i4.f1, ((SubPlan 1))
+   Output: i4.f1, ((SubPlan expr_1))
    Sort Key: i4.f1
    ->  Nested Loop Left Join
-         Output: i4.f1, (SubPlan 1)
+         Output: i4.f1, (SubPlan expr_1)
          Join Filter: (i4.f1 = 0)
          ->  Seq Scan on public.int4_tbl i4
                Output: i4.f1
          ->  Result
                Output: ROW(i4.f1, 1)
-         SubPlan 1
+         SubPlan expr_1
            ->  Result
                  Output: ((ROW(i4.f1, 1)))::text
 (13 rows)
@@ -4073,8 +4165,8 @@ from nt3 as nt3
     ) as ss2
     on ss2.id = nt3.nt2_id
 where nt3.id = 1 and ss2.b3;
-                  QUERY PLAN                   
------------------------------------------------
+                  QUERY PLAN                  
+----------------------------------------------
  Nested Loop
    ->  Nested Loop
          ->  Index Scan using nt3_pkey on nt3
@@ -4083,7 +4175,7 @@ where nt3.id = 1 and ss2.b3;
                Index Cond: (id = nt3.nt2_id)
    ->  Index Only Scan using nt1_pkey on nt1
          Index Cond: (id = nt2.nt1_id)
-         Filter: (nt2.b1 AND (id IS NOT NULL))
+         Filter: (nt2.b1 AND true)
 (9 rows)
 
 select nt3.id
@@ -4119,11 +4211,11 @@ order by 1,2;
    Sort Key: t1.q1, t1.q2
    ->  Hash Left Join
          Hash Cond: (t1.q2 = t2.q1)
-         Filter: (1 = (SubPlan 1))
+         Filter: (1 = (SubPlan expr_1))
          ->  Seq Scan on int8_tbl t1
          ->  Hash
                ->  Seq Scan on int8_tbl t2
-         SubPlan 1
+         SubPlan expr_1
            ->  Limit
                  ->  Result
                        One-Time Filter: ((42) IS NOT NULL)
@@ -4345,17 +4437,17 @@ select t1.unique2, t1.stringu1, t2.unique1, t2.stringu2 from
   left join tenk1 t2
   on (subq1.y1 = t2.unique1)
 where t1.unique2 < 42 and t1.stringu1 > t2.stringu2;
-                              QUERY PLAN                               
------------------------------------------------------------------------
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
  Nested Loop
    ->  Nested Loop
          Join Filter: (t1.stringu1 > t2.stringu2)
          ->  Nested Loop
+               ->  Seq Scan on onerow onerow_1
                ->  Nested Loop
                      ->  Seq Scan on onerow
-                     ->  Seq Scan on onerow onerow_1
-               ->  Index Scan using tenk1_unique2 on tenk1 t1
-                     Index Cond: ((unique2 = (11)) AND (unique2 < 42))
+                     ->  Index Scan using tenk1_unique2 on tenk1 t1
+                           Index Cond: ((unique2 = (11)) AND (unique2 < 42))
          ->  Index Scan using tenk1_unique1 on tenk1 t2
                Index Cond: (unique1 = (3))
    ->  Seq Scan on int4_tbl i1
@@ -4400,7 +4492,6 @@ where t1.unique1 < i4.f1;
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Nested Loop
    Output: (64)::information_schema.cardinal_number
-   Join Filter: (t1.tenthous = ((64)::information_schema.cardinal_number)::integer)
    ->  Seq Scan on public.tenk1 t3
          Output: t3.unique1, t3.unique2, t3.two, t3.four, t3.ten, t3.twenty, t3.hundred, t3.thousand, t3.twothousand, t3.fivethous, t3.tenthous, t3.odd, t3.even, t3.stringu1, t3.stringu2, t3.string4
          Filter: (t3.fivethous < 0)
@@ -4431,7 +4522,7 @@ where t1.unique1 < i4.f1;
          ->  Seq Scan on public.int8_tbl i8
                Output: i8.q1, i8.q2
                Filter: (i8.q1 = ((64)::information_schema.cardinal_number)::integer)
-(33 rows)
+(32 rows)
 
 select ss1.d1 from
   tenk1 as t1
@@ -4674,9 +4765,9 @@ select * from t t1
                         QUERY PLAN                        
 ----------------------------------------------------------
  Nested Loop Left Join
-   Output: t1.i, (1), t2.i2, i3, t4.i4
+   Output: t1.i, (1), t2.i2, t3.i3, t4.i4
    ->  Nested Loop Left Join
-         Output: t1.i, t2.i2, (1), i3
+         Output: t1.i, t2.i2, (1), t3.i3
          Join Filter: false
          ->  Hash Left Join
                Output: t1.i, t2.i2, (1)
@@ -4689,7 +4780,8 @@ select * from t t1
                      ->  Seq Scan on pg_temp.t t2
                            Output: t2.i2, 1
          ->  Result
-               Output: i3
+               Output: t3.i3
+               Replaces: Scan on t3
                One-Time Filter: false
    ->  Memoize
          Output: t4.i4
@@ -4698,7 +4790,7 @@ select * from t t1
          ->  Index Only Scan using t_pkey on pg_temp.t t4
                Output: t4.i4
                Index Cond: (t4.i4 > (1))
-(25 rows)
+(26 rows)
 
 explain (verbose, costs off)
 select * from
@@ -4800,14 +4892,14 @@ from int8_tbl i8
   right join (select false as z) ss3 on true,
   lateral (select i8.q2 as q2l where x limit 1) ss4
 where i8.q2 = 123;
-                           QUERY PLAN                           
-----------------------------------------------------------------
+                             QUERY PLAN                              
+---------------------------------------------------------------------
  Nested Loop
-   Output: i8.q1, i8.q2, (InitPlan 1).col1, false, (i8.q2)
-   InitPlan 1
+   Output: i8.q1, i8.q2, (InitPlan expr_1).col1, false, (i8.q2)
+   InitPlan expr_1
      ->  Result
            Output: true
-   InitPlan 2
+   InitPlan expr_2
      ->  Result
            Output: true
    ->  Seq Scan on public.int4_tbl i4
@@ -4816,7 +4908,7 @@ where i8.q2 = 123;
    ->  Nested Loop
          Output: i8.q1, i8.q2, (i8.q2)
          ->  Subquery Scan on ss1
-               Output: ss1.y, (InitPlan 1).col1
+               Output: ss1.y, (InitPlan expr_1).col1
                ->  Limit
                      Output: NULL::integer
                      ->  Result
@@ -4830,7 +4922,7 @@ where i8.q2 = 123;
                      Output: (i8.q2)
                      ->  Result
                            Output: i8.q2
-                           One-Time Filter: ((InitPlan 1).col1)
+                           One-Time Filter: ((InitPlan expr_1).col1)
 (29 rows)
 
 explain (verbose, costs off)
@@ -4843,14 +4935,14 @@ from int8_tbl i8
   right join (select false as z) ss3 on true,
   lateral (select i8.q2 as q2l where x limit 1) ss4
 where i8.q2 = 123;
-                           QUERY PLAN                           
-----------------------------------------------------------------
+                             QUERY PLAN                              
+---------------------------------------------------------------------
  Nested Loop
-   Output: i8.q1, i8.q2, (InitPlan 1).col1, false, (i8.q2)
-   InitPlan 1
+   Output: i8.q1, i8.q2, (InitPlan expr_1).col1, false, (i8.q2)
+   InitPlan expr_1
      ->  Result
            Output: true
-   InitPlan 2
+   InitPlan expr_2
      ->  Result
            Output: true
    ->  Limit
@@ -4860,7 +4952,7 @@ where i8.q2 = 123;
    ->  Nested Loop
          Output: i8.q1, i8.q2, (i8.q2)
          ->  Seq Scan on public.int4_tbl i4
-               Output: i4.f1, (InitPlan 1).col1
+               Output: i4.f1, (InitPlan expr_1).col1
                Filter: (i4.f1 = 0)
          ->  Nested Loop
                Output: i8.q1, i8.q2, (i8.q2)
@@ -4871,7 +4963,7 @@ where i8.q2 = 123;
                      Output: (i8.q2)
                      ->  Result
                            Output: i8.q2
-                           One-Time Filter: ((InitPlan 1).col1)
+                           One-Time Filter: ((InitPlan expr_1).col1)
 (27 rows)
 
 -- Test proper handling of appendrel PHVs during useless-RTE removal
@@ -4941,8 +5033,9 @@ from int4_tbl t1
 -------------------------------------------------------------------------------------------------------------------
  Result
    Output: (current_database())::information_schema.sql_identifier, (c.relname)::information_schema.sql_identifier
+   Replaces: Join on t1, t2, a, c, nc, t, nt, bt, nbt
    One-Time Filter: false
-(3 rows)
+(4 rows)
 
 -- Test handling of qual pushdown to appendrel members with non-Var outputs
 explain (verbose, costs off)
@@ -5143,11 +5236,12 @@ select unique1 from tenk1, lateral f_immutable_int4(1) x where x = unique1;
 
 explain (costs off)
 select unique1 from tenk1, lateral f_immutable_int4(1) x where x in (select 17);
-        QUERY PLAN        
---------------------------
+        QUERY PLAN         
+---------------------------
  Result
+   Replaces: Scan on tenk1
    One-Time Filter: false
-(2 rows)
+(3 rows)
 
 explain (costs off)
 select unique1, x from tenk1 join f_immutable_int4(1) x on unique1 = x;
@@ -5193,11 +5287,12 @@ select unique1, x from tenk1 full join f_immutable_int4(1) x on unique1 = x;
 -- check that pullup of a const function allows further const-folding
 explain (costs off)
 select unique1 from tenk1, f_immutable_int4(1) x where x = 42;
-        QUERY PLAN        
---------------------------
+        QUERY PLAN         
+---------------------------
  Result
+   Replaces: Scan on tenk1
    One-Time Filter: false
-(2 rows)
+(3 rows)
 
 -- test inlining of immutable functions with PlaceHolderVars
 explain (costs off)
@@ -5558,7 +5653,7 @@ order by fault;
 explain (costs off)
 select * from
 (values (1, array[10,20]), (2, array[20,30])) as v1(v1x,v1ys)
-left join (values (1, 10), (2, 20)) as v2(v2x,v2y) on v2x = v1x
+left join (values (1, 10), (2, 20), (2, null)) as v2(v2x,v2y) on v2x = v1x
 left join unnest(v1ys) as u1(u1y) on u1y = v2y;
                          QUERY PLAN                          
 -------------------------------------------------------------
@@ -5574,13 +5669,14 @@ left join unnest(v1ys) as u1(u1y) on u1y = v2y;
 
 select * from
 (values (1, array[10,20]), (2, array[20,30])) as v1(v1x,v1ys)
-left join (values (1, 10), (2, 20)) as v2(v2x,v2y) on v2x = v1x
+left join (values (1, 10), (2, 20), (2, null)) as v2(v2x,v2y) on v2x = v1x
 left join unnest(v1ys) as u1(u1y) on u1y = v2y;
  v1x |  v1ys   | v2x | v2y | u1y 
 -----+---------+-----+-----+-----
    1 | {10,20} |   1 |  10 |  10
    2 | {20,30} |   2 |  20 |  20
-(2 rows)
+   2 | {20,30} |   2 |     |    
+(3 rows)
 
 --
 -- test handling of potential equivalence clauses above outer joins
@@ -5687,6 +5783,217 @@ select * from int8_tbl t1 left join int8_tbl t2 on t1.q2 = t2.q1,
  4567890123456789 | 4567890123456789 | 4567890123456789 | 4567890123456789 | 4567890123456789 | -4567890123456789
 (10 rows)
 
+--
+-- check deductions from FULL JOIN clauses and COALESCE() = constant: the
+-- join clause's operands may appear in either order, but must come from
+-- different inputs of the join
+--
+-- operands in reverse order: constants are still deduced for both inputs
+explain (costs off)
+select * from int4_tbl a full join int4_tbl c on c.f1 = a.f1
+  where coalesce(c.f1, a.f1) = 0;
+             QUERY PLAN             
+------------------------------------
+ Merge Full Join
+   ->  Seq Scan on int4_tbl a
+         Filter: (f1 = 0)
+   ->  Materialize
+         ->  Seq Scan on int4_tbl c
+               Filter: (f1 = 0)
+(6 rows)
+
+select * from int4_tbl a full join int4_tbl c on c.f1 = a.f1
+  where coalesce(c.f1, a.f1) = 0;
+ f1 | f1 
+----+----
+  0 |  0
+(1 row)
+
+-- ... also when the left input is a join
+explain (costs off)
+select * from (int4_tbl a join int4_tbl b on a.f1 = b.f1)
+  full join int4_tbl c on c.f1 = a.f1
+  where coalesce(c.f1, a.f1) = 0;
+             QUERY PLAN             
+------------------------------------
+ Merge Full Join
+   ->  Nested Loop
+         ->  Seq Scan on int4_tbl a
+               Filter: (f1 = 0)
+         ->  Seq Scan on int4_tbl b
+               Filter: (f1 = 0)
+   ->  Materialize
+         ->  Seq Scan on int4_tbl c
+               Filter: (f1 = 0)
+(9 rows)
+
+select * from (int4_tbl a join int4_tbl b on a.f1 = b.f1)
+  full join int4_tbl c on c.f1 = a.f1
+  where coalesce(c.f1, a.f1) = 0;
+ f1 | f1 | f1 
+----+----+----
+  0 |  0 |  0
+(1 row)
+
+-- the gating qual must be applied to the join's left input
+explain (costs off)
+select * from (int4_tbl a join int4_tbl b on a.f1 = b.f1 and a.f1 = (select 1))
+  full join int4_tbl c on c.f1 = a.f1
+  where coalesce(c.f1, a.f1) = 0;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Merge Full Join
+   InitPlan expr_1
+     ->  Result
+   ->  Result
+         One-Time Filter: ((InitPlan expr_1).col1 = 0)
+         ->  Nested Loop
+               ->  Seq Scan on int4_tbl a
+                     Filter: (f1 = 0)
+               ->  Seq Scan on int4_tbl b
+                     Filter: (f1 = 0)
+   ->  Materialize
+         ->  Seq Scan on int4_tbl c
+               Filter: (f1 = 0)
+(13 rows)
+
+select * from (int4_tbl a join int4_tbl b on a.f1 = b.f1 and a.f1 = (select 1))
+  full join int4_tbl c on c.f1 = a.f1
+  where coalesce(c.f1, a.f1) = 0;
+ f1 | f1 | f1 
+----+----+----
+    |    |  0
+(1 row)
+
+-- an operand may be nulled by a lower outer join, in either order
+explain (costs off)
+select * from (int4_tbl a left join int4_tbl b on a.f1 = b.f1)
+  full join int4_tbl c on b.f1 = c.f1
+  where coalesce(b.f1, c.f1) = 0;
+                QUERY PLAN                
+------------------------------------------
+ Merge Full Join
+   ->  Hash Left Join
+         Hash Cond: (a.f1 = b.f1)
+         Filter: (b.f1 = 0)
+         ->  Seq Scan on int4_tbl a
+         ->  Hash
+               ->  Seq Scan on int4_tbl b
+   ->  Materialize
+         ->  Seq Scan on int4_tbl c
+               Filter: (f1 = 0)
+(10 rows)
+
+select * from (int4_tbl a left join int4_tbl b on a.f1 = b.f1)
+  full join int4_tbl c on b.f1 = c.f1
+  where coalesce(b.f1, c.f1) = 0;
+ f1 | f1 | f1 
+----+----+----
+  0 |  0 |  0
+(1 row)
+
+explain (costs off)
+select * from (int4_tbl a left join int4_tbl b on a.f1 = b.f1)
+  full join int4_tbl c on c.f1 = b.f1
+  where coalesce(c.f1, b.f1) = 0;
+                QUERY PLAN                
+------------------------------------------
+ Merge Full Join
+   ->  Hash Left Join
+         Hash Cond: (a.f1 = b.f1)
+         Filter: (b.f1 = 0)
+         ->  Seq Scan on int4_tbl a
+         ->  Hash
+               ->  Seq Scan on int4_tbl b
+   ->  Materialize
+         ->  Seq Scan on int4_tbl c
+               Filter: (f1 = 0)
+(10 rows)
+
+select * from (int4_tbl a left join int4_tbl b on a.f1 = b.f1)
+  full join int4_tbl c on c.f1 = b.f1
+  where coalesce(c.f1, b.f1) = 0;
+ f1 | f1 | f1 
+----+----+----
+  0 |  0 |  0
+(1 row)
+
+-- nothing can be deduced from a clause relating two vars of the same input
+explain (costs off)
+select * from (int4_tbl a cross join int4_tbl b)
+  full join int4_tbl c on a.f1 = b.f1 and a.f1 = c.f1
+  where coalesce(a.f1, b.f1) = 0
+  order by b.f1;
+                   QUERY PLAN                   
+------------------------------------------------
+ Sort
+   Sort Key: b.f1
+   ->  Hash Full Join
+         Hash Cond: (a.f1 = c.f1)
+         Join Filter: (a.f1 = b.f1)
+         Filter: (COALESCE(a.f1, b.f1) = 0)
+         ->  Nested Loop
+               ->  Seq Scan on int4_tbl a
+               ->  Materialize
+                     ->  Seq Scan on int4_tbl b
+         ->  Hash
+               ->  Seq Scan on int4_tbl c
+(12 rows)
+
+select * from (int4_tbl a cross join int4_tbl b)
+  full join int4_tbl c on a.f1 = b.f1 and a.f1 = c.f1
+  where coalesce(a.f1, b.f1) = 0
+  order by b.f1;
+ f1 |     f1      | f1 
+----+-------------+----
+  0 | -2147483647 |   
+  0 |     -123456 |   
+  0 |           0 |  0
+  0 |      123456 |   
+  0 |  2147483647 |   
+(5 rows)
+
+-- ... nor from a clause with an operand that references both inputs
+explain (costs off)
+select * from (int4_tbl a cross join int4_tbl b)
+  full join int4_tbl c on a.f1 - c.f1 = b.f1 and a.f1 = c.f1
+  where coalesce(a.f1 - c.f1, b.f1) = 123456
+  order by a.f1;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Sort
+   Sort Key: a.f1
+   ->  Hash Full Join
+         Hash Cond: (a.f1 = c.f1)
+         Join Filter: ((a.f1 - c.f1) = b.f1)
+         Filter: (COALESCE((a.f1 - c.f1), b.f1) = 123456)
+         ->  Nested Loop
+               ->  Seq Scan on int4_tbl a
+               ->  Materialize
+                     ->  Seq Scan on int4_tbl b
+         ->  Hash
+               ->  Seq Scan on int4_tbl c
+(12 rows)
+
+select * from (int4_tbl a cross join int4_tbl b)
+  full join int4_tbl c on a.f1 - c.f1 = b.f1 and a.f1 = c.f1
+  where coalesce(a.f1 - c.f1, b.f1) = 123456
+  order by a.f1;
+     f1      |   f1   | f1 
+-------------+--------+----
+ -2147483647 | 123456 |   
+     -123456 | 123456 |   
+           0 | 123456 |   
+      123456 | 123456 |   
+  2147483647 | 123456 |   
+(5 rows)
+
+-- if the only join condition relates two vars of the same input, the FULL
+-- JOIN can't be planned, just as without the WHERE condition
+select * from (int4_tbl a cross join int4_tbl b)
+  full join int4_tbl c on a.f1 = b.f1
+  where coalesce(a.f1, b.f1) = 0;
+ERROR:  FULL JOIN is only supported with merge-joinable or hash-joinable join conditions
 --
 -- check handling of join aliases when flattening multiple levels of subquery
 --
@@ -6053,8 +6360,9 @@ left join
    Join Filter: false
    ->  Result
    ->  Result
+         Replaces: Join on c, n
          One-Time Filter: false
-(5 rows)
+(6 rows)
 
 -- check handling of apparently-commutable outer joins with non-commutable
 -- joins between them
@@ -6249,12 +6557,13 @@ select 1 from
      right join (select 1 as z) as ss2 on true)
   on false,
   lateral (select i4.f1, ss1.n from int8_tbl as i8 limit 1) as ss3;
-        QUERY PLAN        
---------------------------
+                  QUERY PLAN                   
+-----------------------------------------------
  Result
    Output: 1
+   Replaces: Join on i4, ss3, x1, x2, *RESULT*
    One-Time Filter: false
-(3 rows)
+(4 rows)
 
 select 1 from
   int4_tbl as i4
@@ -6283,13 +6592,49 @@ select 1 from t t1
        on false
      where t3.a = coalesce(t5.a,1)) as s2
   on true;
-        QUERY PLAN        
---------------------------
+                 QUERY PLAN                 
+--------------------------------------------
  Result
+   Replaces: Join on t1, s1, t2, t3, t4, t5
    One-Time Filter: false
-(2 rows)
+(3 rows)
 
 rollback;
+--
+-- check a similar case where the parameterization refers to an outer join
+-- that was pushed down per outer-join identity 3
+--
+explain (costs off)
+select 1 from tenk1 t1
+where t1.thousand in
+  (select t2.thousand
+   from tenk1 t2
+     left join tenk1 t3 on t2.thousand = t3.thousand
+     left join (tenk1 t4 left join tenk1 t5 on t4.thousand = t5.thousand)
+       on t3.thousand = t4.thousand
+   where coalesce(t5.tenthous, 0) = t2.tenthous);
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Hash Right Semi Join
+   Hash Cond: (t2.thousand = t1.thousand)
+   ->  Hash Left Join
+         Hash Cond: (t3.thousand = t4.thousand)
+         Filter: (COALESCE(t5.tenthous, 0) = t2.tenthous)
+         ->  Merge Left Join
+               Merge Cond: (t2.thousand = t3.thousand)
+               ->  Index Only Scan using tenk1_thous_tenthous on tenk1 t2
+               ->  Materialize
+                     ->  Index Only Scan using tenk1_thous_tenthous on tenk1 t3
+         ->  Hash
+               ->  Hash Left Join
+                     Hash Cond: (t4.thousand = t5.thousand)
+                     ->  Index Only Scan using tenk1_thous_tenthous on tenk1 t4
+                     ->  Hash
+                           ->  Index Only Scan using tenk1_thous_tenthous on tenk1 t5
+   ->  Hash
+         ->  Index Only Scan using tenk1_thous_tenthous on tenk1 t1
+(18 rows)
+
 --
 -- check a case in which a PlaceHolderVar forces join order
 --
@@ -6356,8 +6701,8 @@ select count(*) from int4_tbl t1 left join
   left join lateral
     (select c.f1 as cnt from int4_tbl c where c.f1 = t2.one offset 0) t3
     on t2.bx = t3.cnt;
-                               QUERY PLAN                                
--------------------------------------------------------------------------
+                         QUERY PLAN                         
+------------------------------------------------------------
  Aggregate
    ->  Nested Loop Left Join
          ->  Seq Scan on int4_tbl t1
@@ -6369,7 +6714,7 @@ select count(*) from int4_tbl t1 left join
                            ->  Hash
                                  ->  Seq Scan on int8_tbl b
                      ->  Subquery Scan on t3
-                           Filter: ((b.q1 = t3.cnt) AND (b.q1 = t3.cnt))
+                           Filter: (b.q1 = t3.cnt)
                            ->  Seq Scan on int4_tbl c
                                  Filter: (f1 = (1))
 (14 rows)
@@ -6521,6 +6866,144 @@ where s.y is not null;
 (17 rows)
 
 --
+-- check that a cloned outer-join qual is not enforced multiple times when
+-- it is moved into a parameterized join
+--
+explain (costs off)
+select count(*) from int4_tbl t1 left join
+  (select b.q1 as bx, 1 as one from int4_tbl a left join int8_tbl b on a.f1 = b.q2) t2
+    on true
+  left join
+    (lateral (select c.f1 as cnt from int4_tbl c where c.f1 = t2.one offset 0) t3
+     join int4_tbl t4 on t3.cnt = t4.f1)
+    on t2.bx = t3.cnt + t4.f1;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Aggregate
+   ->  Nested Loop Left Join
+         ->  Seq Scan on int4_tbl t1
+         ->  Materialize
+               ->  Nested Loop Left Join
+                     ->  Hash Left Join
+                           Hash Cond: (a.f1 = b.q2)
+                           ->  Seq Scan on int4_tbl a
+                           ->  Hash
+                                 ->  Seq Scan on int8_tbl b
+                     ->  Hash Join
+                           Hash Cond: (t4.f1 = c.f1)
+                           Join Filter: (b.q1 = (c.f1 + t4.f1))
+                           ->  Seq Scan on int4_tbl t4
+                           ->  Hash
+                                 ->  Seq Scan on int4_tbl c
+                                       Filter: (f1 = (1))
+(17 rows)
+
+select count(*) from int4_tbl t1 left join
+  (select b.q1 as bx, 1 as one from int4_tbl a left join int8_tbl b on a.f1 = b.q2) t2
+    on true
+  left join
+    (lateral (select c.f1 as cnt from int4_tbl c where c.f1 = t2.one offset 0) t3
+     join int4_tbl t4 on t3.cnt = t4.f1)
+    on t2.bx = t3.cnt + t4.f1;
+ count 
+-------
+    25
+(1 row)
+
+--
+-- check that identical clone variants of an outer-join qual are not
+-- enforced multiple times in a parameterized path
+--
+explain (costs off)
+select * from onek t1
+    left join onek t2 on t1.unique1 = t2.unique1
+    left join onek t3 on t2.unique1 = t3.unique1
+    left join onek t4 on t3.unique1 = t4.unique1 and t3.ten = t4.ten + 0
+                     and t2.unique2 = t4.unique2 + 0
+where t1.unique1 < 1;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Nested Loop Left Join
+   Join Filter: (t2.unique2 = (t4.unique2 + 0))
+   ->  Nested Loop Left Join
+         ->  Nested Loop Left Join
+               ->  Index Scan using onek_unique1 on onek t1
+                     Index Cond: (unique1 < 1)
+               ->  Index Scan using onek_unique1 on onek t2
+                     Index Cond: (unique1 = t1.unique1)
+         ->  Index Scan using onek_unique1 on onek t3
+               Index Cond: (unique1 = t2.unique1)
+   ->  Index Scan using onek_unique1 on onek t4
+         Index Cond: (unique1 = t3.unique1)
+         Filter: (t3.ten = (ten + 0))
+(13 rows)
+
+explain (costs off)
+select * from onek t1
+    left join onek t2 on t1.unique1 = t2.unique1
+    left join onek t3 on t2.unique1 = t3.unique1
+    left join (onek t4 join onek t5 on t4.ten = t5.ten)
+      on t3.unique1 = t5.unique1 and t3.hundred = t4.unique1 + t5.two
+         and t2.unique2 = t4.unique2
+where t1.unique1 < 1;
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Nested Loop Left Join
+   ->  Nested Loop Left Join
+         ->  Nested Loop Left Join
+               ->  Index Scan using onek_unique1 on onek t1
+                     Index Cond: (unique1 < 1)
+               ->  Index Scan using onek_unique1 on onek t2
+                     Index Cond: (unique1 = t1.unique1)
+         ->  Index Scan using onek_unique1 on onek t3
+               Index Cond: (unique1 = t2.unique1)
+   ->  Nested Loop
+         Join Filter: ((t4.ten = t5.ten) AND (t3.hundred = (t4.unique1 + t5.two)))
+         ->  Index Scan using onek_unique2 on onek t4
+               Index Cond: (unique2 = t2.unique2)
+         ->  Index Scan using onek_unique1 on onek t5
+               Index Cond: (unique1 = t3.unique1)
+(15 rows)
+
+--
+-- check that an EC-derived condition is not enforced twice, both within a
+-- parameterized path and at the join above it
+--
+begin;
+set local from_collapse_limit to 1;
+explain (costs off)
+select count(*) from int4_tbl t1,
+  lateral (select * from tenk1 t2,
+           lateral (select t2.ten as x offset 0) s0
+           join tenk1 t3 on t3.unique2 = t1.f1
+           where t3.unique1 = t2.hundred + s0.x) ss1;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Aggregate
+   ->  Nested Loop
+         Join Filter: (t3.unique2 = t1.f1)
+         ->  Nested Loop
+               ->  Seq Scan on tenk1 t2
+               ->  Nested Loop
+                     ->  Result
+                     ->  Index Scan using tenk1_unique1 on tenk1 t3
+                           Index Cond: (unique1 = (t2.hundred + (t2.ten)))
+         ->  Materialize
+               ->  Seq Scan on int4_tbl t1
+(11 rows)
+
+select count(*) from int4_tbl t1,
+  lateral (select * from tenk1 t2,
+           lateral (select t2.ten as x offset 0) s0
+           join tenk1 t3 on t3.unique2 = t1.f1
+           where t3.unique1 = t2.hundred + s0.x) ss1;
+ count 
+-------
+     0
+(1 row)
+
+rollback;
+--
 -- test successful handling of full join underneath left join (bug #14105)
 --
 explain (costs off)
@@ -6528,14 +7011,14 @@ select * from
   (select 1 as id) as xx
   left join
     (tenk1 as a1 full join (select 1 as id) as yy on (a1.unique1 = yy.id))
-  on (xx.id = coalesce(yy.id));
-              QUERY PLAN               
----------------------------------------
+  on (xx.id = coalesce(yy.id, yy.id));
+                QUERY PLAN                
+------------------------------------------
  Nested Loop Left Join
    ->  Result
    ->  Hash Full Join
          Hash Cond: (a1.unique1 = (1))
-         Filter: (1 = COALESCE((1)))
+         Filter: (1 = COALESCE((1), (1)))
          ->  Seq Scan on tenk1 a1
          ->  Hash
                ->  Result
@@ -6545,7 +7028,7 @@ select * from
   (select 1 as id) as xx
   left join
     (tenk1 as a1 full join (select 1 as id) as yy on (a1.unique1 = yy.id))
-  on (xx.id = coalesce(yy.id));
+  on (xx.id = coalesce(yy.id, yy.id));
  id | unique1 | unique2 | two | four | ten | twenty | hundred | thousand | twothousand | fivethous | tenthous | odd | even | stringu1 | stringu2 | string4 | id 
 ----+---------+---------+-----+------+-----+--------+---------+----------+-------------+-----------+----------+-----+------+----------+----------+---------+----
   1 |       1 |    2838 |   1 |    1 |   1 |      1 |       1 |        1 |           1 |         1 |        1 |   2 |    3 | BAAAAA   | EFEAAA   | OOOOxx  |  1
@@ -6631,13 +7114,13 @@ explain (costs off)
 select a.unique1, b.unique2
   from onek a left join onek b on a.unique1 = b.unique2
   where (b.unique2, random() > 0) = any (select q1, random() > 0 from int8_tbl c where c.q1 < b.unique1);
-                                                    QUERY PLAN                                                    
-------------------------------------------------------------------------------------------------------------------
+                                                        QUERY PLAN                                                        
+--------------------------------------------------------------------------------------------------------------------------
  Hash Join
    Hash Cond: (b.unique2 = a.unique1)
    ->  Seq Scan on onek b
-         Filter: (ANY ((unique2 = (SubPlan 1).col1) AND ((random() > '0'::double precision) = (SubPlan 1).col2)))
-         SubPlan 1
+         Filter: (ANY ((unique2 = (SubPlan any_1).col1) AND ((random() > '0'::double precision) = (SubPlan any_1).col2)))
+         SubPlan any_1
            ->  Seq Scan on int8_tbl c
                  Filter: (q1 < b.unique1)
    ->  Hash
@@ -6859,14 +7342,15 @@ from int4_tbl as t1
                         inner join int8_tbl as t7 on null)
                on t5.q1 = t7.q2)
     on false;
-           QUERY PLAN           
---------------------------------
+                    QUERY PLAN                    
+--------------------------------------------------
  Nested Loop Left Join
    Join Filter: false
    ->  Seq Scan on int4_tbl t1
    ->  Result
+         Replaces: Join on t2, t3, t4, t5, t7, t6
          One-Time Filter: false
-(5 rows)
+(6 rows)
 
 -- variant with Var rather than PHV coming from t6
 explain (costs off)
@@ -6881,14 +7365,15 @@ from int4_tbl as t1
                         inner join int8_tbl as t7 on null)
                on t5.q1 = t7.q2)
     on false;
-           QUERY PLAN           
---------------------------------
+                    QUERY PLAN                    
+--------------------------------------------------
  Nested Loop Left Join
    Join Filter: false
    ->  Seq Scan on int4_tbl t1
    ->  Result
+         Replaces: Join on t2, t3, t4, t5, t7, t6
          One-Time Filter: false
-(5 rows)
+(6 rows)
 
 -- per further discussion of bug #17781
 explain (costs off)
@@ -6989,6 +7474,7 @@ from (select case when false then remov.id end as c1
                Output: i42.f1
          ->  Result
                Output: NULL::integer
+               Replaces: Scan on i41
                One-Time Filter: false
    ->  Memoize
          Output: ((NULL::integer))
@@ -6996,7 +7482,7 @@ from (select case when false then remov.id end as c1
          Cache Mode: binary
          ->  Seq Scan on public.int4_tbl i43
                Output: (NULL::integer)
-(16 rows)
+(17 rows)
 
 -- likewise, where the subquery is a UNION ALL whose arms are appendrel
 -- children that are not simple enough to be pulled up
@@ -7019,6 +7505,7 @@ from (select case when false then remov.id end as c1
                Output: i42.f1
          ->  Result
                Output: NULL::integer
+               Replaces: Scan on i41
                One-Time Filter: false
    ->  Memoize
          Output: ((NULL::integer))
@@ -7029,7 +7516,7 @@ from (select case when false then remov.id end as c1
                      Output: (NULL::integer)
                ->  Seq Scan on public.int4_tbl i44
                      Output: (NULL::integer)
-(19 rows)
+(20 rows)
 
 -- likewise, where the PHV contains a SubPlan and the subquery has a join, so
 -- that its planner runs flatten_join_alias_vars over the outer-level PHV
@@ -7043,29 +7530,30 @@ from (select case when false then remov.id else (select i41.f1) end as c1
                        QUERY PLAN                        
 ---------------------------------------------------------
  Nested Loop
-   Output: ((SubPlan 1)), (((SubPlan 1)))
+   Output: ((SubPlan expr_1)), (((SubPlan expr_1)))
    ->  Nested Loop Left Join
-         Output: ((SubPlan 1))
+         Output: ((SubPlan expr_1))
          Join Filter: false
          ->  Seq Scan on public.int4_tbl i42
                Output: i42.f1
          ->  Result
-               Output: (SubPlan 1)
+               Output: (SubPlan expr_1)
+               Replaces: Scan on i41
                One-Time Filter: false
-               SubPlan 1
+               SubPlan expr_1
                  ->  Result
-                       Output: f1
+                       Output: i41.f1
    ->  Memoize
-         Output: (((SubPlan 1)))
-         Cache Key: ((SubPlan 1))
+         Output: (((SubPlan expr_1)))
+         Cache Key: ((SubPlan expr_1))
          Cache Mode: binary
          ->  Nested Loop
-               Output: ((SubPlan 1))
+               Output: ((SubPlan expr_1))
                ->  Seq Scan on public.int4_tbl i43
                      Output: i43.f1
                ->  Materialize
                      ->  Seq Scan on public.int4_tbl i44
-(23 rows)
+(24 rows)
 
 -- likewise, where the PHV copy is pushed into a SubLink's subselect rather
 -- than a LATERAL subquery
@@ -7077,14 +7565,14 @@ from (select case when false then remov.id end as c1
                  QUERY PLAN                  
 ---------------------------------------------
  Nested Loop Left Join
-   Output: (SubPlan 1)
+   Output: (SubPlan expr_1)
    ->  Seq Scan on public.int4_tbl i42
          Output: i42.f1
    ->  Materialize
          Output: (NULL::integer)
          ->  Seq Scan on public.int4_tbl i41
                Output: NULL::integer
-   SubPlan 1
+   SubPlan expr_1
      ->  Seq Scan on public.int4_tbl i43
            Output: (NULL::integer)
 (11 rows)
@@ -7100,19 +7588,19 @@ from (select case when false then remov.id else (select i41.f1) end as c1
                  QUERY PLAN                  
 ---------------------------------------------
  Nested Loop Left Join
-   Output: (SubPlan 2)
+   Output: (SubPlan expr_2)
    ->  Seq Scan on public.int4_tbl i42
          Output: i42.f1
    ->  Materialize
-         Output: ((SubPlan 1))
+         Output: ((SubPlan expr_1))
          ->  Seq Scan on public.int4_tbl i41
-               Output: (SubPlan 1)
-               SubPlan 1
+               Output: (SubPlan expr_1)
+               SubPlan expr_1
                  ->  Result
                        Output: i41.f1
-   SubPlan 2
+   SubPlan expr_2
      ->  Seq Scan on public.int4_tbl i43
-           Output: ((SubPlan 1))
+           Output: ((SubPlan expr_1))
 (14 rows)
 
 -- likewise, where the pushed-down PHV sits within an outer-level aggregate
@@ -7123,21 +7611,21 @@ from (select (select i41.f1) as c1 from int4_tbl i41) ss1
                     QUERY PLAN                     
 ---------------------------------------------------
  Aggregate
-   Output: (SubPlan 2)
+   Output: (SubPlan expr_2)
    ->  Nested Loop Left Join
-         Output: ((SubPlan 1))
+         Output: ((SubPlan expr_1))
          ->  Seq Scan on public.int4_tbl i42
                Output: i42.f1
          ->  Materialize
-               Output: ((SubPlan 1))
+               Output: ((SubPlan expr_1))
                ->  Seq Scan on public.int4_tbl i41
-                     Output: (SubPlan 1)
-                     SubPlan 1
+                     Output: (SubPlan expr_1)
+                     SubPlan expr_1
                        ->  Result
                              Output: i41.f1
-   SubPlan 2
+   SubPlan expr_2
      ->  Seq Scan on public.int4_tbl i43
-           Output: sum(((SubPlan 1)))
+           Output: sum(((SubPlan expr_1)))
 (16 rows)
 
 -- likewise, where the pushed-down PHV's expression contains another PHV of
@@ -7154,30 +7642,30 @@ from int4_tbl i41
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Nested Loop
-   Output: ((COALESCE(((SubPlan 1)), 0)))
+   Output: ((COALESCE(((SubPlan expr_1)), 0)))
    ->  Nested Loop Left Join
-         Output: (COALESCE(((SubPlan 1)), 0))
+         Output: (COALESCE(((SubPlan expr_1)), 0))
          ->  Seq Scan on public.int4_tbl i41
                Output: i41.f1
          ->  Materialize
-               Output: (COALESCE(((SubPlan 1)), 0))
+               Output: (COALESCE(((SubPlan expr_1)), 0))
                ->  Nested Loop Left Join
-                     Output: COALESCE(((SubPlan 1)), 0)
+                     Output: COALESCE(((SubPlan expr_1)), 0)
                      ->  Seq Scan on public.int4_tbl i42
                            Output: i42.f1
                      ->  Materialize
-                           Output: ((SubPlan 1))
+                           Output: ((SubPlan expr_1))
                            ->  Seq Scan on public.int4_tbl i43
-                                 Output: (SubPlan 1)
-                                 SubPlan 1
+                                 Output: (SubPlan expr_1)
+                                 SubPlan expr_1
                                    ->  Result
                                          Output: i43.f1
    ->  Memoize
-         Output: ((COALESCE(((SubPlan 1)), 0)))
-         Cache Key: (COALESCE(((SubPlan 1)), 0))
+         Output: ((COALESCE(((SubPlan expr_1)), 0)))
+         Cache Key: (COALESCE(((SubPlan expr_1)), 0))
          Cache Mode: binary
          ->  Seq Scan on public.int4_tbl i44
-               Output: (COALESCE(((SubPlan 1)), 0))
+               Output: (COALESCE(((SubPlan expr_1)), 0))
 (25 rows)
 
 -- likewise, where the PHV copy is only inserted into the LATERAL subquery by
@@ -7187,16 +7675,16 @@ select ss2.c2
 from ((select (select i41.f1) as c1 from int4_tbl i41) ss1
       full join int4_tbl i42(c1) using (c1)) j,
      lateral (select j.c1 as c2 from int4_tbl i43 offset 0) ss2;
-                    QUERY PLAN                     
----------------------------------------------------
+                      QUERY PLAN                      
+------------------------------------------------------
  Nested Loop
-   Output: (COALESCE(((SubPlan 1)), i42.c1))
+   Output: (COALESCE(((SubPlan expr_1)), i42.c1))
    ->  Hash Full Join
-         Output: ((SubPlan 1)), i42.c1
-         Hash Cond: (((SubPlan 1)) = i42.c1)
+         Output: ((SubPlan expr_1)), i42.c1
+         Hash Cond: (((SubPlan expr_1)) = i42.c1)
          ->  Seq Scan on public.int4_tbl i41
-               Output: (SubPlan 1)
-               SubPlan 1
+               Output: (SubPlan expr_1)
+               SubPlan expr_1
                  ->  Result
                        Output: i41.f1
          ->  Hash
@@ -7204,7 +7692,7 @@ from ((select (select i41.f1) as c1 from int4_tbl i41) ss1
                ->  Seq Scan on public.int4_tbl i42
                      Output: i42.c1
    ->  Seq Scan on public.int4_tbl i43
-         Output: COALESCE(((SubPlan 1)), i42.c1)
+         Output: COALESCE(((SubPlan expr_1)), i42.c1)
 (16 rows)
 
 -- likewise, where the join alias is expanded within a SubLink's subselect
@@ -7212,23 +7700,23 @@ explain (verbose, costs off)
 select (select j.c1 from int4_tbl i43 offset 0) as c2
 from ((select (select i41.f1) as c1 from int4_tbl i41) ss1
       full join int4_tbl i42(c1) using (c1)) j;
-                    QUERY PLAN                     
----------------------------------------------------
+                       QUERY PLAN                       
+--------------------------------------------------------
  Hash Full Join
-   Output: (SubPlan 2)
-   Hash Cond: (((SubPlan 1)) = i42.c1)
+   Output: (SubPlan expr_2)
+   Hash Cond: (((SubPlan expr_1)) = i42.c1)
    ->  Seq Scan on public.int4_tbl i41
-         Output: (SubPlan 1)
-         SubPlan 1
+         Output: (SubPlan expr_1)
+         SubPlan expr_1
            ->  Result
                  Output: i41.f1
    ->  Hash
          Output: i42.c1
          ->  Seq Scan on public.int4_tbl i42
                Output: i42.c1
-   SubPlan 2
+   SubPlan expr_2
      ->  Seq Scan on public.int4_tbl i43
-           Output: COALESCE(((SubPlan 1)), i42.c1)
+           Output: COALESCE(((SubPlan expr_1)), i42.c1)
 (15 rows)
 
 -- likewise, where the SubLink holding the copy ends up in the translated
@@ -7242,7 +7730,7 @@ from (select case when false then remov.id end as c1
                      QUERY PLAN                      
 -----------------------------------------------------
  Nested Loop
-   Output: ((SubPlan 1))
+   Output: ((SubPlan expr_1))
    ->  Nested Loop Left Join
          Output: (NULL::integer)
          ->  Seq Scan on public.int4_tbl i42
@@ -7252,18 +7740,18 @@ from (select case when false then remov.id end as c1
                ->  Seq Scan on public.int4_tbl i41
                      Output: NULL::integer
    ->  Memoize
-         Output: ((SubPlan 1))
+         Output: ((SubPlan expr_1))
          Cache Key: (NULL::integer)
          Cache Mode: binary
          ->  Append
                ->  Result
-                     Output: (SubPlan 1)
-                     SubPlan 1
+                     Output: (SubPlan expr_1)
+                     SubPlan expr_1
                        ->  Result
                              Output: (NULL::integer)
                ->  Result
-                     Output: (SubPlan 2)
-                     SubPlan 2
+                     Output: (SubPlan expr_2)
+                     SubPlan expr_2
                        ->  Result
                              Output: (NULL::integer)
 (25 rows)
@@ -7275,15 +7763,16 @@ select * from int8_tbl t1 left join
   (int8_tbl t2 inner join int8_tbl t3 on false
    left join int8_tbl t4 on t2.q2 = t4.q2)
 on t1.q1 = t2.q1;
-              QUERY PLAN              
---------------------------------------
+                 QUERY PLAN                 
+--------------------------------------------
  Hash Left Join
-   Hash Cond: (t1.q1 = q1)
+   Hash Cond: (t1.q1 = t2.q1)
    ->  Seq Scan on int8_tbl t1
    ->  Hash
          ->  Result
+               Replaces: Join on t2, t3, t4
                One-Time Filter: false
-(6 rows)
+(7 rows)
 
 -- deduce constant-false from an EquivalenceClass
 explain (costs off)
@@ -7291,15 +7780,16 @@ select * from int8_tbl t1 left join
   (int8_tbl t2 inner join int8_tbl t3 on (t2.q1-t3.q2) = 0 and (t2.q1-t3.q2) = 1
    left join int8_tbl t4 on t2.q2 = t4.q2)
 on t1.q1 = t2.q1;
-              QUERY PLAN              
---------------------------------------
+                 QUERY PLAN                 
+--------------------------------------------
  Hash Left Join
-   Hash Cond: (t1.q1 = q1)
+   Hash Cond: (t1.q1 = t2.q1)
    ->  Seq Scan on int8_tbl t1
    ->  Hash
          ->  Result
+               Replaces: Join on t2, t3, t4
                One-Time Filter: false
-(6 rows)
+(7 rows)
 
 -- pseudoconstant based on an outer-level Param
 explain (costs off)
@@ -7312,7 +7802,7 @@ select exists(
                              QUERY PLAN                              
 ---------------------------------------------------------------------
  Seq Scan on int4_tbl x0
-   SubPlan 1
+   SubPlan exists_1
      ->  Nested Loop Left Join
            Join Filter: (t2.q2 = t4.q2)
            ->  Nested Loop Left Join
@@ -7334,6 +7824,40 @@ select exists(
 explain (costs off)
 select d.* from d left join (select * from b group by b.id, b.c_id) s
   on d.a = s.id and d.b = s.c_id;
+  QUERY PLAN   
+---------------
+ Seq Scan on d
+(1 row)
+
+-- check that join removal works for a left join when joining a subquery
+-- that is guaranteed to be unique by GROUPING SETS
+explain (costs off)
+select d.* from d left join (select 1 as x from b group by ()) s
+  on d.a = s.x;
+  QUERY PLAN   
+---------------
+ Seq Scan on d
+(1 row)
+
+explain (costs off)
+select d.* from d left join (select 1 as x from b group by grouping sets(())) s
+  on d.a = s.x;
+  QUERY PLAN   
+---------------
+ Seq Scan on d
+(1 row)
+
+explain (costs off)
+select d.* from d left join (select 1 as x from b group by grouping sets(()), grouping sets(())) s
+  on d.a = s.x;
+  QUERY PLAN   
+---------------
+ Seq Scan on d
+(1 row)
+
+explain (costs off)
+select d.* from d left join (select 1 as x from b group by distinct grouping sets((), ())) s
+  on d.a = s.x;
   QUERY PLAN   
 ---------------
  Seq Scan on d
@@ -7366,6 +7890,55 @@ select d.* from d left join (select * from b group by b.id, b.c_id) s
          Sort Key: d.a
          ->  Seq Scan on d
 (8 rows)
+
+-- join removal is not possible when the GROUP BY contains non-empty grouping
+-- sets or multiple empty grouping sets
+explain (costs off)
+select d.* from d left join (select 1 as x from b group by rollup(x)) s
+  on d.a = s.x;
+           QUERY PLAN            
+---------------------------------
+ Hash Left Join
+   Hash Cond: (d.a = (1))
+   ->  Seq Scan on d
+   ->  Hash
+         ->  MixedAggregate
+               Hash Key: 1
+               Group Key: ()
+               ->  Seq Scan on b
+(8 rows)
+
+explain (costs off)
+select d.* from d left join (select 1 as x from b group by grouping sets((), ())) s
+  on d.a = s.x;
+               QUERY PLAN                
+-----------------------------------------
+ Hash Left Join
+   Hash Cond: (d.a = (1))
+   ->  Seq Scan on d
+   ->  Hash
+         ->  Append
+               ->  Result
+                     Replaces: Aggregate
+               ->  Result
+                     Replaces: Aggregate
+(9 rows)
+
+explain (costs off)
+select d.* from d left join (select 1 as x from b group by grouping sets((), grouping sets(()))) s
+  on d.a = s.x;
+               QUERY PLAN                
+-----------------------------------------
+ Hash Left Join
+   Hash Cond: (d.a = (1))
+   ->  Seq Scan on d
+   ->  Hash
+         ->  Append
+               ->  Result
+                     Replaces: Aggregate
+               ->  Result
+                     Replaces: Aggregate
+(9 rows)
 
 -- similarly, but keying off a DISTINCT clause
 explain (costs off)
@@ -7483,11 +8056,11 @@ select c.id, ss.a from c
 -- check join removal when Vars reference the removed join via its alias
 explain (verbose, costs off)
 select j.b_id, (select j.b_id) from (a left join b on a.b_id = b.id) j;
-          QUERY PLAN           
--------------------------------
+             QUERY PLAN             
+------------------------------------
  Seq Scan on pg_temp.a
-   Output: a.b_id, (SubPlan 1)
-   SubPlan 1
+   Output: a.b_id, (SubPlan expr_1)
+   SubPlan expr_1
      ->  Result
            Output: a.b_id
 (5 rows)
@@ -7528,20 +8101,22 @@ select a.* from a left join parted_b pb on a.b_id = pb.id;
 explain (costs off)
 select 1 from (select t1.id from parted_b t1 left join parted_b t2 on t1.id = t2.id) s
 where s.id = 1 group by ();
- QUERY PLAN 
-------------
+      QUERY PLAN       
+-----------------------
  Result
-(1 row)
+   Replaces: Aggregate
+(2 rows)
 
 explain (costs off)
 select 1 from parted_b t1
   join (select t2.id from parted_b t2 left join parted_b t3 on t2.id = t3.id) s
   on t1.id = s.id
 group by ();
- QUERY PLAN 
-------------
+      QUERY PLAN       
+-----------------------
  Result
-(1 row)
+   Replaces: Aggregate
+(2 rows)
 
 -- likewise for a PHV embedded in an OR join clause
 explain (costs off)
@@ -7549,10 +8124,11 @@ select 1 from parted_b t1
   join (select t2.id from parted_b t2 left join parted_b t3 on t2.id = t3.id) s
   on (t1.id = 1 and s.id = 2) or (t1.id = 3 and s.id = 4)
 group by ();
- QUERY PLAN 
-------------
+      QUERY PLAN       
+-----------------------
  Result
-(1 row)
+   Replaces: Aggregate
+(2 rows)
 
 rollback;
 create temp table parent (k int primary key, pd int);
@@ -7614,8 +8190,9 @@ select p.* from
         QUERY PLAN        
 --------------------------
  Result
+   Replaces: Scan on p
    One-Time Filter: false
-(2 rows)
+(3 rows)
 
 select p.* from
   (parent p left join child c on (p.k = c.k)) join parent x on p.k = x.k
@@ -7631,8 +8208,20 @@ select p.* from
         QUERY PLAN        
 --------------------------
  Result
+   Replaces: Join on p, x
    One-Time Filter: false
-(2 rows)
+(3 rows)
+
+-- Ensure multiple gating quals are evaluated correctly
+select * from (
+  select c0 from
+    (select null::int as c0 from ((select 1) union all (select 2))) t1
+  full join (select 1) t2 on true
+  where c0 is not null
+) t3 where now() is not null;
+ c0 
+----
+(0 rows)
 
 -- bug 5255: this is not optimizable by join removal
 begin;
@@ -7697,15 +8286,16 @@ SELECT q2 FROM
                       QUERY PLAN                      
 ------------------------------------------------------
  Nested Loop Left Join
-   Output: q2
+   Output: int8_tbl.q2
    Join Filter: NULL::boolean
    Filter: (('constant'::text) >= ('constant'::text))
    ->  Seq Scan on public.int4_tbl
          Output: int4_tbl.f1
    ->  Result
-         Output: q2, 'constant'::text
+         Output: int8_tbl.q2, 'constant'::text
+         Replaces: Scan on int8_tbl
          One-Time Filter: false
-(9 rows)
+(10 rows)
 
 -- join removal bug #17786: check that OR conditions are cleaned up
 EXPLAIN (COSTS OFF)
@@ -7724,8 +8314,9 @@ FROM int4_tbl
                Filter: ((tenk1.unique1 = (42)) OR (tenk1.unique2 = (42)))
                ->  Seq Scan on tenk1
                ->  Result
+                     Replaces: Scan on int8_tbl
                      One-Time Filter: false
-(9 rows)
+(10 rows)
 
 rollback;
 -- another join removal bug: we must clean up correctly when removing a PHV
@@ -8207,8 +8798,9 @@ where q1.x = q2.y;
         QUERY PLAN        
 --------------------------
  Result
+   Replaces: Scan on sj
    One-Time Filter: false
-(2 rows)
+(3 rows)
 
 -- We can't use a cross-EC generated self join qual because of current logic of
 -- the generate_join_implied_equalities routine.
@@ -8266,7 +8858,7 @@ where t1.a = t2.a;
 ------------------------------------------
  Seq Scan on sj t2
    Filter: (a IS NOT NULL)
-   SubPlan 1
+   SubPlan expr_1
      ->  Result
            One-Time Filter: (t2.a = t2.a)
            ->  Seq Scan on sj
@@ -8796,8 +9388,9 @@ select * from sj p, sj q where p.a = q.a and p.b = 1 and q.b = 2;
         QUERY PLAN        
 --------------------------
  Result
+   Replaces: Scan on q
    One-Time Filter: false
-(2 rows)
+(3 rows)
 
 -- Check that attr_needed is updated correctly after self-join removal. In this
 -- test, the join of j1 with j2 is removed. k1.b is required at either j1 or j2.
@@ -9087,11 +9680,12 @@ select 1 from emp1 full join
         on true
     where false) s on true
 where false;
-        QUERY PLAN        
---------------------------
+            QUERY PLAN            
+----------------------------------
  Result
+   Replaces: Join on emp1, t1, t3
    One-Time Filter: false
-(2 rows)
+(3 rows)
 
 select 1 from emp1 full join
     (select * from emp1 t1 join
@@ -9385,8 +9979,9 @@ where false;
 --------------------------
  Result
    Output: 1
+   Replaces: Scan on ss
    One-Time Filter: false
-(3 rows)
+(4 rows)
 
 --
 -- Test LATERAL
@@ -9572,6 +10167,263 @@ explain (costs off)
                      ->  Seq Scan on int8_tbl int8_tbl_1
          ->  Seq Scan on int8_tbl
 (8 rows)
+
+-- lateral UNION ALL referencing a join alias Var that needs a PHV; the
+-- appendrel parent and children must share the PHV
+-- Here the Var is a whole-row reference to a nullable join.
+explain (verbose, costs off)
+select ss.j from
+  int4_tbl a left join (int4_tbl b cross join int4_tbl c) j on true,
+  lateral ((select j offset 0) union all select null) ss;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Nested Loop
+   Output: ((ROW(b.f1, c.f1)))
+   ->  Nested Loop Left Join
+         Output: (ROW(b.f1, c.f1))
+         ->  Seq Scan on public.int4_tbl a
+               Output: a.f1
+         ->  Materialize
+               Output: (ROW(b.f1, c.f1))
+               ->  Nested Loop
+                     Output: ROW(b.f1, c.f1)
+                     ->  Seq Scan on public.int4_tbl b
+                           Output: b.f1
+                     ->  Materialize
+                           Output: c.f1
+                           ->  Seq Scan on public.int4_tbl c
+                                 Output: c.f1
+   ->  Append
+         ->  Result
+               Output: (ROW(b.f1, c.f1))
+         ->  Result
+               Output: NULL::record
+(21 rows)
+
+explain (verbose, costs off)
+select ss.j from
+  int4_tbl a left join (int4_tbl b cross join int4_tbl c) j on true,
+  lateral (select j union all select null) ss;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Nested Loop
+   Output: ((ROW(b.f1, c.f1)))
+   ->  Nested Loop Left Join
+         Output: (ROW(b.f1, c.f1))
+         ->  Seq Scan on public.int4_tbl a
+               Output: a.f1
+         ->  Materialize
+               Output: (ROW(b.f1, c.f1))
+               ->  Nested Loop
+                     Output: ROW(b.f1, c.f1)
+                     ->  Seq Scan on public.int4_tbl b
+                           Output: b.f1
+                     ->  Materialize
+                           Output: c.f1
+                           ->  Seq Scan on public.int4_tbl c
+                                 Output: c.f1
+   ->  Append
+         ->  Result
+               Output: (ROW(b.f1, c.f1))
+         ->  Result
+               Output: NULL::record
+(21 rows)
+
+-- Here the Var is a merged column of a full join with a non-Var input
+explain (verbose, costs off)
+select ss.c from
+  int4_tbl a left join
+  ((select f1 + 0 as c from int4_tbl) s full join int4_tbl b(c) using (c)) j
+  on true,
+  lateral ((select j.c offset 0) union all select 1) ss;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Nested Loop
+   Output: ((COALESCE((int4_tbl.f1 + 0), b.c)))
+   ->  Nested Loop Left Join
+         Output: (COALESCE((int4_tbl.f1 + 0), b.c))
+         ->  Seq Scan on public.int4_tbl a
+               Output: a.f1
+         ->  Materialize
+               Output: (COALESCE((int4_tbl.f1 + 0), b.c))
+               ->  Hash Full Join
+                     Output: COALESCE((int4_tbl.f1 + 0), b.c)
+                     Hash Cond: ((int4_tbl.f1 + 0) = b.c)
+                     ->  Seq Scan on public.int4_tbl
+                           Output: int4_tbl.f1
+                     ->  Hash
+                           Output: b.c
+                           ->  Seq Scan on public.int4_tbl b
+                                 Output: b.c
+   ->  Append
+         ->  Result
+               Output: (COALESCE((int4_tbl.f1 + 0), b.c))
+         ->  Result
+               Output: 1
+(22 rows)
+
+explain (verbose, costs off)
+select ss.c from
+  int4_tbl a left join
+  ((select f1 + 0 as c from int4_tbl) s full join int4_tbl b(c) using (c)) j
+  on true,
+  lateral (select j.c union all select 1) ss;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Nested Loop
+   Output: ((COALESCE((int4_tbl.f1 + 0), b.c)))
+   ->  Nested Loop Left Join
+         Output: (COALESCE((int4_tbl.f1 + 0), b.c))
+         ->  Seq Scan on public.int4_tbl a
+               Output: a.f1
+         ->  Materialize
+               Output: (COALESCE((int4_tbl.f1 + 0), b.c))
+               ->  Hash Full Join
+                     Output: COALESCE((int4_tbl.f1 + 0), b.c)
+                     Hash Cond: ((int4_tbl.f1 + 0) = b.c)
+                     ->  Seq Scan on public.int4_tbl
+                           Output: int4_tbl.f1
+                     ->  Hash
+                           Output: b.c
+                           ->  Seq Scan on public.int4_tbl b
+                                 Output: b.c
+   ->  Append
+         ->  Result
+               Output: (COALESCE((int4_tbl.f1 + 0), b.c))
+         ->  Result
+               Output: 1
+(22 rows)
+
+-- Here the UNION ALL is nested in a pulled-up lateral subquery
+explain (verbose, costs off)
+select ss.j from
+  int4_tbl a left join (int4_tbl b cross join int4_tbl c) j on true,
+  lateral (select * from ((select j offset 0) union all select null) s) ss;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Nested Loop
+   Output: ((ROW(b.f1, c.f1)))
+   ->  Nested Loop Left Join
+         Output: (ROW(b.f1, c.f1))
+         ->  Seq Scan on public.int4_tbl a
+               Output: a.f1
+         ->  Materialize
+               Output: (ROW(b.f1, c.f1))
+               ->  Nested Loop
+                     Output: ROW(b.f1, c.f1)
+                     ->  Seq Scan on public.int4_tbl b
+                           Output: b.f1
+                     ->  Materialize
+                           Output: c.f1
+                           ->  Seq Scan on public.int4_tbl c
+                                 Output: c.f1
+   ->  Append
+         ->  Result
+               Output: (ROW(b.f1, c.f1))
+         ->  Result
+               Output: NULL::record
+(21 rows)
+
+explain (verbose, costs off)
+select ss.j from
+  int4_tbl a left join (int4_tbl b cross join int4_tbl c) j on true,
+  lateral (select * from (select j union all select null) s) ss;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Nested Loop
+   Output: ((ROW(b.f1, c.f1)))
+   ->  Nested Loop Left Join
+         Output: (ROW(b.f1, c.f1))
+         ->  Seq Scan on public.int4_tbl a
+               Output: a.f1
+         ->  Materialize
+               Output: (ROW(b.f1, c.f1))
+               ->  Nested Loop
+                     Output: ROW(b.f1, c.f1)
+                     ->  Seq Scan on public.int4_tbl b
+                           Output: b.f1
+                     ->  Materialize
+                           Output: c.f1
+                           ->  Seq Scan on public.int4_tbl c
+                                 Output: c.f1
+   ->  Append
+         ->  Result
+               Output: (ROW(b.f1, c.f1))
+         ->  Result
+               Output: NULL::record
+(21 rows)
+
+-- join alias Var needing a PHV, referenced in both the tlist and the quals of
+-- a pulled-up subquery; both references must share the PHV
+explain (verbose, costs off)
+select * from
+  (select v.k from int4_tbl a
+     left join (int4_tbl b cross join int4_tbl c) j on true
+     left join lateral (select j as k from int4_tbl d) v on true
+   where v.k::text is not null) ss;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Nested Loop
+   Output: ((ROW(b.f1, c.f1)))
+   ->  Nested Loop Left Join
+         Output: (ROW(b.f1, c.f1))
+         ->  Seq Scan on public.int4_tbl a
+               Output: a.f1
+         ->  Materialize
+               Output: (ROW(b.f1, c.f1))
+               ->  Nested Loop
+                     Output: ROW(b.f1, c.f1)
+                     ->  Seq Scan on public.int4_tbl b
+                           Output: b.f1
+                     ->  Materialize
+                           Output: c.f1
+                           ->  Seq Scan on public.int4_tbl c
+                                 Output: c.f1
+   ->  Seq Scan on public.int4_tbl d
+         Output: (ROW(b.f1, c.f1))
+         Filter: (((ROW(b.f1, c.f1)))::text IS NOT NULL)
+(19 rows)
+
+-- join alias Var needing a PHV, inside the PHV that grouping sets put around
+-- a pulled-up subquery's output; the qual must not compute ROW(NULL, 1)
+explain (verbose, costs off)
+select ss.x, count(*) from
+  int8_tbl a left join (int4_tbl b cross join (select 1 as c) s) j
+  on a.q1 = j.f1
+  cross join lateral (select j as x) ss
+where ss.x::text is not null
+group by rollup (ss.x);
+                         QUERY PLAN                         
+------------------------------------------------------------
+ GroupAggregate
+   Output: (ROW(b.f1, 1)), count(*)
+   Group Key: (ROW(b.f1, 1))
+   Group Key: ()
+   ->  Sort
+         Output: (ROW(b.f1, 1))
+         Sort Key: (ROW(b.f1, 1))
+         ->  Hash Left Join
+               Output: (ROW(b.f1, 1))
+               Hash Cond: (a.q1 = b.f1)
+               Filter: (((ROW(b.f1, 1)))::text IS NOT NULL)
+               ->  Seq Scan on public.int8_tbl a
+                     Output: a.q1, a.q2
+               ->  Hash
+                     Output: b.f1, (ROW(b.f1, 1))
+                     ->  Seq Scan on public.int4_tbl b
+                           Output: b.f1, ROW(b.f1, 1)
+(17 rows)
+
+select ss.x, count(*) from
+  int8_tbl a left join (int4_tbl b cross join (select 1 as c) s) j
+  on a.q1 = j.f1
+  cross join lateral (select j as x) ss
+where ss.x::text is not null
+group by rollup (ss.x);
+ x | count 
+---+-------
+   |     0
+(1 row)
 
 -- lateral with VALUES
 explain (costs off)
@@ -10147,20 +10999,20 @@ select * from int4_tbl i left join
 
 explain (verbose, costs off)
 select * from int4_tbl i left join
-  lateral (select coalesce(i) from int2_tbl j where i.f1 = j.f1) k on true;
-             QUERY PLAN              
--------------------------------------
+  lateral (select coalesce(i, i) from int2_tbl j where i.f1 = j.f1) k on true;
+                QUERY PLAN                
+------------------------------------------
  Nested Loop Left Join
-   Output: i.f1, (COALESCE(i.*))
+   Output: i.f1, (COALESCE(i.*, i.*))
    ->  Seq Scan on public.int4_tbl i
          Output: i.f1, i.*
    ->  Seq Scan on public.int2_tbl j
-         Output: j.f1, COALESCE(i.*)
+         Output: j.f1, COALESCE(i.*, i.*)
          Filter: (i.f1 = j.f1)
 (7 rows)
 
 select * from int4_tbl i left join
-  lateral (select coalesce(i) from int2_tbl j where i.f1 = j.f1) k on true;
+  lateral (select coalesce(i, i) from int2_tbl j where i.f1 = j.f1) k on true;
      f1      | coalesce 
 -------------+----------
            0 | (0)
@@ -10462,31 +11314,33 @@ select * from int4_tbl t1,
 explain (verbose, costs off)
 select * from int8_tbl i8 left join lateral
   (select *, i8.q2 from int4_tbl where false) ss on true;
-              QUERY PLAN              
---------------------------------------
+                  QUERY PLAN                  
+----------------------------------------------
  Nested Loop Left Join
-   Output: i8.q1, i8.q2, f1, (i8.q2)
+   Output: i8.q1, i8.q2, int4_tbl.f1, (i8.q2)
    Join Filter: false
    ->  Seq Scan on public.int8_tbl i8
          Output: i8.q1, i8.q2
    ->  Result
-         Output: f1, i8.q2
+         Output: int4_tbl.f1, i8.q2
+         Replaces: Scan on int4_tbl
          One-Time Filter: false
-(8 rows)
+(9 rows)
 
 explain (verbose, costs off)
 select * from int8_tbl i8 left join lateral
   (select *, i8.q2 from int4_tbl i1, int4_tbl i2 where false) ss on true;
-               QUERY PLAN                
------------------------------------------
+                  QUERY PLAN                   
+-----------------------------------------------
  Nested Loop Left Join
-   Output: i8.q1, i8.q2, f1, f1, (i8.q2)
+   Output: i8.q1, i8.q2, i1.f1, i2.f1, (i8.q2)
    ->  Seq Scan on public.int8_tbl i8
          Output: i8.q1, i8.q2
    ->  Result
-         Output: f1, f1, i8.q2
+         Output: i1.f1, i2.f1, i8.q2
+         Replaces: Join on i1, i2
          One-Time Filter: false
-(7 rows)
+(8 rows)
 
 -- check handling of nested appendrels inside LATERAL
 select * from
@@ -10556,8 +11410,8 @@ lateral (select * from int8_tbl t1,
                                      where q2 = (select greatest(t1.q1,t2.q2))
                                        and (select v.id=0)) offset 0) ss2) ss
          where t1.q1 = ss.q2) ss0;
-                                                         QUERY PLAN                                                         
-----------------------------------------------------------------------------------------------------------------------------
+                                                             QUERY PLAN                                                             
+------------------------------------------------------------------------------------------------------------------------------------
  Nested Loop
    Output: "*VALUES*".column1, t1.q1, t1.q2, ss2.q1, ss2.q2
    ->  Seq Scan on public.int8_tbl t1
@@ -10571,20 +11425,20 @@ lateral (select * from int8_tbl t1,
                Filter: (t1.q1 = ss2.q2)
                ->  Seq Scan on public.int8_tbl t2
                      Output: t2.q1, t2.q2
-                     Filter: (ANY ((t2.q1 = (SubPlan 3).col1) AND ((random() > '0'::double precision) = (SubPlan 3).col2)))
-                     SubPlan 3
+                     Filter: (ANY ((t2.q1 = (SubPlan any_1).col1) AND ((random() > '0'::double precision) = (SubPlan any_1).col2)))
+                     SubPlan any_1
                        ->  Result
                              Output: t3.q2, (random() > '0'::double precision)
-                             One-Time Filter: (InitPlan 2).col1
-                             InitPlan 1
+                             One-Time Filter: (InitPlan expr_2).col1
+                             InitPlan expr_1
                                ->  Result
                                      Output: GREATEST(t1.q1, t2.q2)
-                             InitPlan 2
+                             InitPlan expr_2
                                ->  Result
                                      Output: ("*VALUES*".column1 = 0)
                              ->  Seq Scan on public.int8_tbl t3
                                    Output: t3.q1, t3.q2
-                                   Filter: (t3.q2 = (InitPlan 1).col1)
+                                   Filter: (t3.q2 = (InitPlan expr_1).col1)
 (27 rows)
 
 select * from (values (0), (1)) v(id),
@@ -11278,7 +12132,7 @@ left join j2 on j1.id1 = j2.id1 where j1.id2 = 1;
          Output: j2.id1, j2.id2
 (8 rows)
 
-create unique index j1_id2_idx on j1(id2) where id2 is not null;
+create unique index j1_id2_idx on j1(id2) where id2 > 0;
 -- ensure we don't use a partial unique index as unique proofs
 explain (verbose, costs off)
 select * from j1
@@ -11301,12 +12155,14 @@ drop index j1_id2_idx;
 set enable_nestloop to 0;
 set enable_hashjoin to 0;
 set enable_sort to 0;
+-- we need additional data to get the partial indexes to be preferred
+insert into j1 select 2, i from generate_series(1, 100) i;
+insert into j2 select 1, i from generate_series(2, 100) i;
+analyze j1;
+analyze j2;
 -- create indexes that will be preferred over the PKs to perform the join
 create index j1_id1_idx on j1 (id1) where id1 % 1000 = 1;
 create index j2_id1_idx on j2 (id1) where id1 % 1000 = 1;
--- need an additional row in j2, if we want j2_id1_idx to be preferred
-insert into j2 values(1,2);
-analyze j2;
 explain (costs off) select * from j1
 inner join j2 on j1.id1 = j2.id1 and j1.id2 = j2.id2
 where j1.id1 % 1000 = 1 and j2.id1 % 1000 = 1;
@@ -11391,23 +12247,20 @@ where exists (select 1 from tenk1 t3
 ---------------------------------------------------------------------------------
  Nested Loop
    Output: t1.unique1, t2.hundred
-   ->  Hash Join
+   ->  Merge Join
          Output: t1.unique1, t3.tenthous
-         Hash Cond: (t3.thousand = t1.unique1)
-         ->  HashAggregate
+         Merge Cond: (t3.thousand = t1.unique1)
+         ->  Unique
                Output: t3.thousand, t3.tenthous
-               Group Key: t3.thousand, t3.tenthous
                ->  Index Only Scan using tenk1_thous_tenthous on public.tenk1 t3
                      Output: t3.thousand, t3.tenthous
-         ->  Hash
+         ->  Index Only Scan using onek_unique1 on public.onek t1
                Output: t1.unique1
-               ->  Index Only Scan using onek_unique1 on public.onek t1
-                     Output: t1.unique1
-                     Index Cond: (t1.unique1 < 1)
+               Index Cond: (t1.unique1 < 1)
    ->  Index Only Scan using tenk1_hundred on public.tenk1 t2
          Output: t2.hundred
          Index Cond: (t2.hundred = t3.tenthous)
-(18 rows)
+(15 rows)
 
 -- ... unless it actually is unique
 create table j3 as select unique1, tenthous from onek;
@@ -11486,13 +12339,13 @@ SELECT * FROM rescan_bhs t1 LEFT JOIN rescan_bhs t2 ON t1.a IN
                         QUERY PLAN                         
 -----------------------------------------------------------
  Nested Loop Left Join
-   Join Filter: (ANY (t1.a = (SubPlan 1).col1))
+   Join Filter: (ANY (t1.a = (SubPlan any_1).col1))
    ->  Bitmap Heap Scan on rescan_bhs t1
          ->  Bitmap Index Scan on rescan_bhs_a_idx
    ->  Materialize
          ->  Bitmap Heap Scan on rescan_bhs t2
                ->  Bitmap Index Scan on rescan_bhs_a_idx
-   SubPlan 1
+   SubPlan any_1
      ->  Result
            One-Time Filter: (t2.a > 1)
            ->  Bitmap Heap Scan on rescan_bhs t3
@@ -11516,14 +12369,14 @@ CREATE STATISTICS group_tbl_stat (ndistinct) ON a, b FROM group_tbl;
 ANALYZE group_tbl;
 EXPLAIN (COSTS OFF)
 SELECT 1 FROM group_tbl t1
-    LEFT JOIN (SELECT a c1, COALESCE(a) c2 FROM group_tbl t2) s ON TRUE
+    LEFT JOIN (SELECT a c1, COALESCE(a, a) c2 FROM group_tbl t2) s ON TRUE
 GROUP BY s.c1, s.c2;
-                 QUERY PLAN                 
---------------------------------------------
+                   QUERY PLAN                   
+------------------------------------------------
  Group
-   Group Key: t2.a, (COALESCE(t2.a))
+   Group Key: t2.a, (COALESCE(t2.a, t2.a))
    ->  Sort
-         Sort Key: t2.a, (COALESCE(t2.a))
+         Sort Key: t2.a, (COALESCE(t2.a, t2.a))
          ->  Nested Loop Left Join
                ->  Seq Scan on group_tbl t1
                ->  Seq Scan on group_tbl t2
@@ -11624,3 +12477,37 @@ WHERE s.x = s.c;
  123456 | 123456
 (1 row)
 
+-- Test the same for NOT IN, which needs non-nullable inputs to become an
+-- antijoin
+BEGIN;
+CREATE TEMP TABLE not_null_tab (f1 int4 NOT NULL);
+INSERT INTO not_null_tab VALUES (0), (123456), (-123456);
+ANALYZE not_null_tab;
+EXPLAIN (COSTS OFF)
+SELECT s.*
+FROM (VALUES (1)) AS v(z) LEFT JOIN
+  (SELECT 123456 AS c, t1.f1 AS x FROM not_null_tab t1
+   WHERE t1.f1 NOT IN (SELECT t2.unique1 FROM tenk1 t2
+                       WHERE t2.unique1 IS NOT NULL)) s ON true
+WHERE s.x = s.c;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Nested Loop Anti Join
+   Filter: (t1.f1 = 123456)
+   ->  Seq Scan on not_null_tab t1
+   ->  Index Only Scan using tenk1_unique1 on tenk1 t2
+         Index Cond: ((unique1 = t1.f1) AND (unique1 IS NOT NULL))
+(5 rows)
+
+SELECT s.*
+FROM (VALUES (1)) AS v(z) LEFT JOIN
+  (SELECT 123456 AS c, t1.f1 AS x FROM not_null_tab t1
+   WHERE t1.f1 NOT IN (SELECT t2.unique1 FROM tenk1 t2
+                       WHERE t2.unique1 IS NOT NULL)) s ON true
+WHERE s.x = s.c;
+   c    |   x    
+--------+--------
+ 123456 | 123456
+(1 row)
+
+ROLLBACK;

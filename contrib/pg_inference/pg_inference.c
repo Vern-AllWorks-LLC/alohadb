@@ -37,6 +37,7 @@
 #include "utils/vector.h"
 
 #include "pg_inference.h"
+#include "access/htup_details.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_inference",
@@ -836,6 +837,7 @@ pg_list_models(PG_FUNCTION_ARGS)
 						   TEXTOID, -1, 0);
 		TupleDescInitEntry(tupdesc, (AttrNumber) 4, "output_shape",
 						   TEXTOID, -1, 0);
+		TupleDescFinalize(tupdesc);
 		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
 		srfctx = (ListModelsSRFContext *)

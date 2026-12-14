@@ -434,6 +434,10 @@ def test_functions_deploy_list_invoke_delete(pg, tmp_path, monkeypatch, capsys):
     with psycopg.connect(dsn, autocommit=True) as c:
         assert c.execute("SELECT has_function_privilege('alohadb_clitest_role', 'functions.echo(jsonb)', 'EXECUTE')"
                          ).fetchone()[0]
+        # --grant: only the listed roles, not PUBLIC
+        assert not c.execute("SELECT bool_or(a.grantee = 0) FROM pg_proc p, aclexplode(p.proacl) a"
+                             " WHERE p.oid = 'functions.echo(jsonb)'::regprocedure"
+                             " AND a.privilege_type = 'EXECUTE'").fetchone()[0]
 
     # a syntax error is reported and the previous version stays
     (fdir / "echo" / "index.js").write_text("export default () => {\n")

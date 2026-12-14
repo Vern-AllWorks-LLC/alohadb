@@ -106,6 +106,18 @@ typedef struct CurlBuffer
 	size_t	alloc;
 } CurlBuffer;
 
+size_t
+objectstore_upload_read(char *buf, size_t size, size_t nitems, void *userdata)
+{
+	ObjectstoreUpload *u = (ObjectstoreUpload *) userdata;
+	size_t		n = Min(size * nitems, u->len - u->pos);
+
+	if (n > 0)
+		memcpy(buf, u->data + u->pos, n);
+	u->pos += n;
+	return n;
+}
+
 static size_t
 curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
 {
@@ -136,6 +148,7 @@ http_do_request(const char *method, const char *url,
 				const char *body, size_t body_len)
 {
 	CURL		   *curl;
+	ObjectstoreUpload upload;
 	CURLcode		res;
 	CurlBuffer		buf;
 	bytea		   *result = NULL;
@@ -164,8 +177,16 @@ http_do_request(const char *method, const char *url,
 		curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
 	else if (strcmp(method, "PUT") == 0)
 	{
+		/*
+		 * Without a read function libcurl treats READDATA as a FILE * and
+		 * crashed the backend.
+		 */
+		upload.data = body;
+		upload.len = body_len;
+		upload.pos = 0;
 		curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
-		curl_easy_setopt(curl, CURLOPT_READDATA, body);
+		curl_easy_setopt(curl, CURLOPT_READFUNCTION, objectstore_upload_read);
+		curl_easy_setopt(curl, CURLOPT_READDATA, &upload);
 		curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE,
 						 (curl_off_t) body_len);
 	}

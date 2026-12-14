@@ -41,6 +41,8 @@
 #include "utils/timestamp.h"
 
 #include "pg_tiering.h"
+#include "utils/tuplestore.h"
+#include "utils/wait_event.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_tiering",
@@ -606,6 +608,7 @@ pg_tiering_status(PG_FUNCTION_ARGS)
 					   INT4OID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 4, "last_check",
 					   TIMESTAMPTZOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 
 	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
 	oldcxt = MemoryContextSwitchTo(per_query_ctx);

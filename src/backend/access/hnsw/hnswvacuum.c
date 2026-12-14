@@ -10,7 +10,7 @@
  * type (halfvec/sparsevec/bit opclasses removed), GUCs defined in
  * guc_tables.c, parallel build entry points registered in parallel.c, and a
  * built-in LWLock tranche.  Version-conditional code resolved for the
- * PostgreSQL 18 code base.
+ * PostgreSQL 19 code base.
  */
 #include "postgres.h"
 
@@ -272,7 +272,7 @@ RepairGraphElement(HnswVacuumState * vacuumstate, HnswElement element, HnswEleme
 	page = GenericXLogRegisterBuffer(state, buf, 0);
 
 	/* Overwrite tuple */
-	if (!PageIndexTupleOverwrite(page, element->neighborOffno, (Item) ntup, ntupSize))
+	if (!PageIndexTupleOverwrite(page, element->neighborOffno, (void *) ntup, ntupSize))
 		elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 
 	/* Commit */

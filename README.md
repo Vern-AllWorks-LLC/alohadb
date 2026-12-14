@@ -1,8 +1,10 @@
 # AlohaDB
 
-AlohaDB is an AI-native database built on PostgreSQL 18 (currently based on 18.7). It extends standard PostgreSQL with a suite of purpose-built extensions for modern application development — including real-time change notifications, in-database ML inference, vector search, time-travel queries, columnar storage, GraphQL and REST APIs, and encrypted audit logging. Every feature ships as a standard `CREATE EXTENSION` module, so it composes naturally with the PostgreSQL you already know. All AlohaDB extensions in this repository are MIT-licensed; LLM document extraction, agent memory and natural-language-to-SQL are licensed add-ons (see *AlohaDB Pro* below).
+AlohaDB is an AI-native database built on PostgreSQL 19 (currently based on 19.0). It extends standard PostgreSQL with a suite of purpose-built extensions for modern application development — including real-time change notifications, in-database ML inference, vector search, time-travel queries, columnar storage, GraphQL and REST APIs, and encrypted audit logging. Every feature ships as a standard `CREATE EXTENSION` module, so it composes naturally with the PostgreSQL you already know. All AlohaDB extensions in this repository are MIT-licensed; LLM document extraction, agent memory and natural-language-to-SQL are licensed add-ons (see *AlohaDB Pro* below).
 
 Since 21.0, AlohaDB uses the stock PostgreSQL program and file names (`postgres`, `psql`, `initdb`, `pg_ctl`, `postgresql.conf`, `pg_hba.conf`, ...), and every AlohaDB extension is named `pg_*`, so PostgreSQL tools, drivers, packaging scripts and tutorials work unchanged. Coming from AlohaDB 20.x? See [Names in AlohaDB 21 and upgrading from 20.x](#names-in-alohadb-21-and-upgrading-from-20x).
+
+**How-to guides.** Step-by-step setup for the features that need more than a database connection — connecting an LLM, ingesting documents, RAG, agent memory, the key-value cache, connection pooling, the REST API, edge functions, jobs and change streams, object storage, replication, TLS, audit logging and secrets — is in [docs/howto](docs/howto/README.md) and at <https://vernallworks.com/docs-alohadb-howto.php>.
 
 ## AI, Vectors & Inference
 
@@ -367,15 +369,9 @@ SELECT * FROM intent_infer('I would like a refund please');
 
 **Use case:** Classify incoming support tickets or documents by intent for routing and analytics.
 
-### `pg_compat19` — PostgreSQL 19 function backports
+### `pg_compat19` — kept for old dumps
 
-Self-contained PostgreSQL 19 SQL additions for the 18.x base: `error_on_null()`, `tid_block()`/`tid_offset()`, `random(min, max)` for date/timestamp/timestamptz, `range_minus_multi()`/`multirange_minus_multi()`, and `uuid` ⇄ `bytea` casts. Drop it before upgrading a cluster to a PostgreSQL 19-based AlohaDB, where these are built in.
-
-```sql
-CREATE EXTENSION pg_compat19;
-SELECT random('2026-01-01'::date, '2026-12-31'::date);
-SELECT * FROM range_minus_multi('[1,10)'::int4range, '[3,5)'::int4range);
-```
+AlohaDB releases based on PostgreSQL 18 shipped this extension with backports of PostgreSQL 19 functions: `error_on_null()`, `tid_block()`/`tid_offset()`, `random(min, max)` for date/timestamp/timestamptz, `range_minus_multi()`/`multirange_minus_multi()` and the `uuid` ⇄ `bytea` casts. They are now built in, so the extension is empty; it still exists so that dumps of databases that had it installed restore.
 
 ## Real-time, Streaming & Queues
 
@@ -396,6 +392,8 @@ SELECT pg_realtime_cleanup('1 hour');
 
 Durable message queue with consumer groups, visibility timeouts, acknowledgements, and retention.
 
+**Known limitations in 22.0:** messages whose visibility timeout expires are not redelivered and `retention_period` is not enforced; the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md) shows SQL that does both.
+
 ```sql
 CREATE EXTENSION pg_queue;
 SELECT queue_create('jobs', '30 seconds', '7 days');
@@ -410,6 +408,8 @@ SELECT queue_ack('jobs', 1);
 
 Inbound streaming consumer for Apache Kafka and Amazon Kinesis that lands messages as queryable rows.
 
+**Preview — not functional in 22.0:** the consumer worker does not run (it queries columns the extension does not create), the packaged library is not linked to a Kafka client library, and the Kinesis consumer is a stub. Do not preload it.
+
 ```sql
 CREATE EXTENSION pg_kafka;
 SELECT kafka_consumer_create('events', 'broker:9092', 'clicks');
@@ -422,6 +422,8 @@ SELECT * FROM kafka_messages_poll('events', 1000);
 ### `pg_cdc_arrow` — Arrow IPC change data capture
 
 Logical decoding output plugin that emits change data capture in Arrow IPC format for efficient downstream consumption.
+
+**Known limitations in 22.0:** the output is an AlohaDB-specific Arrow-style framing that standard Arrow readers cannot open, it carries no table name or operation, and streaming replication clients (`pg_recvlogical`) fail; read it with `pg_logical_slot_get_binary_changes()` as shown in the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md).
 
 ```sql
 CREATE EXTENSION pg_cdc_arrow;
@@ -610,6 +612,8 @@ Server options: `region` (default `us-east-1`), `endpoint` (superuser only), `ur
 
 Cloud object storage reader and writer for S3, GCS, and Azure Blob, with credential management.
 
+**Preview in 22.0:** request signing does not yet follow the standard S3 signature rules, so S3-compatible services reject the requests, and an `endpoint` drops the bucket name. For reading Parquet, CSV and JSON from S3 use `pg_parquetio`, which signs correctly (see the [object storage guide](docs/howto/object-storage-and-tiering.md)).
+
 ```sql
 CREATE EXTENSION pg_objectstore;
 SELECT objectstore_credential_register('s3', 'prod', '{"region":"us-west-2"}');
@@ -622,6 +626,8 @@ SELECT * FROM objectstore_list('s3://bucket/', 'prod');
 ### `pg_tiering` — Automatic storage tiering
 
 Automatic storage tiering for partitioned tables, moving aged partitions to a colder tablespace by time-based rules.
+
+**Known limitations in 22.0:** rules work only for tables in the `public` schema, and `pg_tiering_check_now()` and `pg_tiering_status()` do not work; the background worker moves partitions on its schedule (see the [object storage guide](docs/howto/object-storage-and-tiering.md)).
 
 ```sql
 CREATE EXTENSION pg_tiering;
@@ -1347,9 +1353,9 @@ SELECT * FROM rebalance_shards();
 
 **Use case:** Scale a large table across multiple nodes by sharding on a distribution key.
 
-### `pg_pool` — Built-in connection pooling
+### `pg_pool` — Built-in connection pooling (preview)
 
-Built-in connection pooling with status, settings, and reset controls.
+Connection pool settings, status and reset controls in shared memory. **The connection proxy itself is not implemented yet:** the background worker starts but does not open `pg_pool.port`, so clients cannot connect through it. Until it is, pool connections in the application or the client driver (see the [pooling how-to guide](docs/howto/pooling-and-scale-to-zero.md)).
 
 ```sql
 CREATE EXTENSION pg_pool;
@@ -1357,7 +1363,7 @@ SELECT * FROM pool_status();
 SELECT pool_reset();
 ```
 
-**Use case:** Handle many short-lived client connections efficiently without an external pooler.
+**Use case:** Planned: handle many short-lived client connections without a separate pooler.
 
 ### `pg_scale` — Scale-to-zero management
 
@@ -1401,10 +1407,10 @@ SELECT audit_decrypt_log(:encrypted_line, :key, true);
 
 ### `pg_vault` — Encrypted secrets store
 
-Encrypted secrets store built on pgcrypto, with row-level security, audit trail, and key rotation. Requires `pgcrypto`. Secrets are encrypted with AES-256 (OpenPGP symmetric encryption); secrets stored by releases before 21.9 used AES-128 and are still read, and `pg_vault_rotate_key(old, new)` re-encrypts every secret with AES-256 (pass the same passphrase twice to keep it).
+Encrypted secrets store built on pgcrypto, with row-level security, audit trail, and key rotation. Requires `pgcrypto`. Secrets are encrypted with AES-256 (OpenPGP symmetric encryption); secrets stored by releases before 21.9 used AES-128 and are still read, and `pg_vault_rotate_key(old, new)` re-encrypts every secret with AES-256 (pass the same passphrase twice to keep it). The passphrase is the superuser-only setting `pg_vault.passphrase`; keep it in a file readable only by the server (for example `include_if_exists = 'vault.conf'` with mode 600) and restart rather than reload after changing it (a reload writes changed setting values to the server log). See the [security how-to guide](docs/howto/security-tls-audit-vault.md).
 
 ```sql
-CREATE EXTENSION pg_vault;
+CREATE EXTENSION pg_vault CASCADE;   -- also installs pgcrypto
 SELECT pg_vault_store('api_key', 'sk-123', 'Payments API key');
 SELECT pg_vault_fetch('api_key');
 SELECT * FROM pg_vault_list();
@@ -1543,6 +1549,8 @@ SELECT * FROM cron_job_status();
 
 DAG-based ETL pipeline orchestration with task dependency tracking and run history.
 
+**Preview — not functional in 22.0:** pipeline definitions and runs are recorded, but the background worker does not execute tasks.
+
 ```sql
 CREATE EXTENSION pg_pipeline;
 SELECT pipeline_create('nightly_etl');
@@ -1679,11 +1687,11 @@ doc/http.md                       optional documentation
 }
 ```
 
-`abi` is `alohadb-21` for libraries built against AlohaDB 21 or `postgresql-18` for libraries built against stock PostgreSQL 18. Platform names are `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-arm64` and `windows-x86_64`. A package without `lib/` (pure SQL or PL/pgSQL) installs on every platform. Before installing, `pg_install` checks every file against its SHA-256 (this catches corrupt downloads; it does not prove who made the package, so install packages only from sources you trust), refuses files the manifest does not list, paths outside `extension/`, `lib/PLATFORM/` and `doc/`, and `extension/` files that are not the control or script files of the package's own extensions, checks that each library is for this CPU and that its magic block matches the declared ABI, and never overwrites a file that belongs to a built-in extension or another package. Reinstalling the same version needs `--force`; installing a newer version replaces the old one (keep the upgrade scripts in the package so `ALTER EXTENSION ... UPDATE` works) and refuses to drop an extension or library of the old version that is still in use. If an install fails part way (on Windows, for example, a library the server has loaded cannot be replaced), run it again with `--force` after fixing the cause, or remove the package with `--delete`.
+`abi` is `alohadb-NN` (the AlohaDB major version) for libraries built against AlohaDB or `postgresql-19` for libraries built against stock PostgreSQL 19. Platform names are `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-arm64` and `windows-x86_64`. A package without `lib/` (pure SQL or PL/pgSQL) installs on every platform. Before installing, `pg_install` checks every file against its SHA-256 (this catches corrupt downloads; it does not prove who made the package, so install packages only from sources you trust), refuses files the manifest does not list, paths outside `extension/`, `lib/PLATFORM/` and `doc/`, and `extension/` files that are not the control or script files of the package's own extensions, checks that each library is for this CPU and that its magic block matches the declared ABI, and never overwrites a file that belongs to a built-in extension or another package. Reinstalling the same version needs `--force`; installing a newer version replaces the old one (keep the upgrade scripts in the package so `ALTER EXTENSION ... UPDATE` works) and refuses to drop an extension or library of the old version that is still in use. If an install fails part way (on Windows, for example, a library the server has loaded cannot be replaced), run it again with `--force` after fixing the cause, or remove the package with `--delete`.
 
-**Building packages.** `pg_install --build SRCDIR` builds an extension with PGXS (`make USE_PGXS=1`) against this installation and writes `NAME-VERSION-alohadb-21-PLATFORM.zip`; `--build SRCDIR --pg-config /path/to/postgresql-18/bin/pg_config` builds against stock PostgreSQL 18 instead and makes a `postgresql-18` package. `pg_install --pack DIR` packages files you already built, laid out as `extension/`, `lib/` (flat for the current platform, or one directory per platform) and `doc/`. `--name`, `--package-version`, `--abi`, `--platform` and `-o` override the defaults. Build one package per platform, or combine the `lib/PLATFORM/` directories of several builds into one package with `--pack`.
+**Building packages.** `pg_install --build SRCDIR` builds an extension with PGXS (`make USE_PGXS=1`) against this installation and writes `NAME-VERSION-alohadb-NN-PLATFORM.zip`; `--build SRCDIR --pg-config /path/to/postgresql-19/bin/pg_config` builds against stock PostgreSQL 19 instead and makes a `postgresql-19` package. `pg_install --pack DIR` packages files you already built, laid out as `extension/`, `lib/` (flat for the current platform, or one directory per platform) and `doc/`. `--name`, `--package-version`, `--abi`, `--platform` and `-o` override the defaults. Build one package per platform, or combine the `lib/PLATFORM/` directories of several builds into one package with `--pack`.
 
-**PostgreSQL 18 libraries (`extension_abi_compat`).** AlohaDB is built on PostgreSQL 18.7, but it changes some internal structures, so by default the server refuses libraries built for PostgreSQL 18 (`incompatible library ... Server is version 21, library is version 18`). Setting `extension_abi_compat = 'pg18'` (in `postgresql.conf` or with `ALTER SYSTEM`, then reload) also accepts them. Most extensions that add types, functions, operators or foreign data wrappers work this way. Extensions that reach into the executor or planner internals can misbehave or crash the server, and nothing can tell the two kinds apart when the library is loaded, so test such an extension before relying on it; rebuilding it against AlohaDB (`pg_install --build`) is always the safer choice. Libraries that call PostgreSQL functions AlohaDB has removed fail to load with an "undefined symbol" error. Libraries built for other PostgreSQL versions (17, 19, ...) are always refused.
+**PostgreSQL 19 libraries (`extension_abi_compat`).** AlohaDB is built on PostgreSQL 19.0, but it changes some internal structures, so by default the server refuses libraries built for PostgreSQL 19 (`incompatible library ... library is version 19`). Setting `extension_abi_compat = 'pg19'` (in `postgresql.conf` or with `ALTER SYSTEM`, then reload) also accepts them. Most extensions that add types, functions, operators or foreign data wrappers work this way. Extensions that reach into the executor or planner internals can misbehave or crash the server, and nothing can tell the two kinds apart when the library is loaded, so test such an extension before relying on it; rebuilding it against AlohaDB (`pg_install --build`) is always the safer choice. Libraries that call PostgreSQL functions AlohaDB has removed fail to load with an "undefined symbol" error. Libraries built for other PostgreSQL versions (17, 18, ...) are always refused. The old setting value `'pg18'` is still accepted in configuration files but no longer allows anything: PostgreSQL 18 libraries cannot work with a PostgreSQL 19-based server.
 
 **Conflicting extensions.** A few well-known extensions define objects with the same names as part of AlohaDB. `pg_install` refuses to install them, and the server refuses `CREATE EXTENSION` and refuses to load their libraries, while the built-in extension they collide with is installed. Remove the built-in first (`pg_install --remove pg_http`), or do without the third-party extension. When the collision is with the core server, the extension cannot be used with AlohaDB.
 
@@ -1700,7 +1708,7 @@ Installing a package whose extension has the same name as a built-in extension i
 
 ## Building for macOS, Linux & Windows
 
-AlohaDB builds from source with Meson + Ninja (the toolchain PostgreSQL 18 uses), producing the server plus the bundled `pg_*` extensions. Build natively on each OS. A few extensions depend on external native libraries (ONNX Runtime, Apache Arrow, librdkafka, OpenCL/CUDA): the core server builds everywhere, while full extension parity on Windows may require a reduced set.
+AlohaDB builds from source with Meson + Ninja (the toolchain PostgreSQL 19 uses), producing the server plus the bundled `pg_*` extensions. Build natively on each OS. A few extensions depend on external native libraries (ONNX Runtime, Apache Arrow, librdkafka, OpenCL/CUDA): the core server builds everywhere, while full extension parity on Windows may require a reduced set.
 
 ### Linux
 
@@ -1736,7 +1744,7 @@ ninja -C builddir install
 ### Windows
 
 ```sql
-:: Visual Studio 2022 + Meson + Ninja (PG18 supports MSVC via Meson)
+:: Visual Studio 2022 + Meson + Ninja (PG19 supports MSVC via Meson)
 git clone https://github.com/Vern-AllWorks-LLC/alohadb.git
 cd alohadb\alohadb-20.0
 meson setup builddir --prefix=C:\alohadb
@@ -1848,6 +1856,26 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### 22.0.0 — December 2026
+
+**Rebased on PostgreSQL 19.**
+
+- Based on PostgreSQL **19.0** (from 18.7). This is a new PostgreSQL major version, hence AlohaDB 22: the catalog format changed, so existing clusters need `pg_upgrade` or dump/restore, and extension libraries (and `pg_install` packages, ABI `alohadb-22`) must be rebuilt. Existing `hnsw` / `ivfflat` indexes carry over unchanged.
+- `pg_upgrade`, `pg_dump` and `psql` know that AlohaDB 20 and 21 are based on PostgreSQL 18, so they upgrade, dump and describe those servers correctly.
+- `pg_compat19` is now empty: everything it backported is built in. It is kept so that dumps of databases that used it restore. Before a `pg_upgrade`, `DROP EXTENSION pg_compat19` (its objects would collide with the built-in ones) and re-create it afterwards if wanted.
+- `extension_abi_compat = 'pg19'` replaces `'pg18'`: it allows libraries built for stock PostgreSQL 19. `pg_install` packages use the `postgresql-19` ABI. `'pg18'` is still accepted but allows nothing.
+- The `lirs` buffer eviction strategy and the lock-free buffer mapping table were ported to PostgreSQL 19's buffer manager (64-bit buffer state, no freelist, victim buffers pinned by the strategy).
+- `replication_mode = 'raft'` and the `raft_*` settings are accepted but have no effect yet (no leader election, automatic failover or commit quorum); use streaming replication with `synchronous_standby_names` (see the [replication how-to guide](docs/howto/replication.md)). Its shared memory, which was never allocated before, is now set up.
+- Security fixes: `pg_vault.passphrase` could be read by any role (`SHOW`); NULL arguments to `pg_ratelimit` functions crashed the server and `session_touch()` always crashed; `ratelimit_reset_all()`, `scale_suspend()`, `scale_configure()` and `pool_reset()` were executable by every role (`pg_ratelimit`, `pg_scale` and `pg_pool` 1.1; run `ALTER EXTENSION ... UPDATE` in existing databases); `alohadb functions deploy --grant` left functions callable by `PUBLIC`.
+- Fixed: `pg_realtime` failed on every change to a subscribed table (since 21.0). `pg_audit.encryption_key` now must be 64 hex digits; an invalid key used to be accepted and every entry was then written in plaintext. `session_get_all()` escapes keys; `ratelimit_sliding_window()` rejects windows over 60 seconds instead of silently shortening them.
+- `pg_pool`: the connection proxy is not implemented yet, and the documentation and log now say so (the worker never opened its port).
+- Fixed: `pg_cronjobs` day-of-week schedules (1–6 never ran, 0 ran every day; 7 is now accepted for Sunday) and jobs skipped when several were due at once; `objectstore_put()` crashed the server.
+- The documentation now states known limitations of `pg_queue`, `pg_kafka`, `pg_cdc_arrow`, `pg_objectstore`, `pg_tiering` and `pg_pipeline`.
+- Secret settings (`pg_vault.passphrase`, `pg_audit.encryption_key`, `alohadb_pro.license_key`) set in `postgresql.conf` are hidden from ordinary roles even before their library is loaded.
+- Fixed: `pg_rewind` refused targets with xxHash3 data checksums unless `wal_log_hints` was on.
+- Fixed: `pg_install --build` with `--pg-config` of a stock PostgreSQL 19 installation (it still expected 18).
+- New step-by-step how-to guides in `docs/howto` (also on the website).
 
 ### 21.11.0 — December 2026
 

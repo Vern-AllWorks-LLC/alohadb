@@ -20,5 +20,6 @@ contrib_targets += pg_ratelimit
 install_data(
   'pg_ratelimit.control',
   'pg_ratelimit--1.0.sql',
+  'pg_ratelimit--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )

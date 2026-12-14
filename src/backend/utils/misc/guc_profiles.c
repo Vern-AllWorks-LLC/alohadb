@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "catalog/pg_type.h"
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
@@ -625,6 +626,7 @@ pg_detect_hardware(PG_FUNCTION_ARGS)
 						   TEXTOID, -1, 0);
 		TupleDescInitEntry(tupdesc, (AttrNumber) 2, "value",
 						   TEXTOID, -1, 0);
+		TupleDescFinalize(tupdesc);
 
 		funcctx->attinmeta = TupleDescGetAttInMetadata(tupdesc);
 		funcctx->max_calls = NUM_HW_COMPONENTS;

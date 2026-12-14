@@ -153,8 +153,6 @@ extern PGDLLIMPORT int raft_heartbeat_interval_ms;
  *		raft.c  --  core state machine
  * ----------------------------------------------------------------
  */
-extern Size RaftShmemSize(void);
-extern void RaftShmemInit(void);
 extern void RaftInit(void);
 extern void RaftBecomeFollower(uint64 term, int leaderId);
 extern void RaftBecomeCandidate(void);

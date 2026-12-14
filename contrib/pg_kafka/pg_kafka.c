@@ -34,6 +34,8 @@
 #include "tcop/tcopprot.h"
 
 #include "pg_kafka.h"
+#include "utils/tuplestore.h"
+#include "utils/wait_event.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_kafka",
@@ -411,6 +413,7 @@ kafka_consumer_status(PG_FUNCTION_ARGS)
 	TupleDescInitEntry(tupdesc, (AttrNumber) 4, "status", TEXTOID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 5, "messages_received", INT8OID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 6, "last_polled_at", TIMESTAMPTZOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 
 	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
 	oldcxt = MemoryContextSwitchTo(per_query_ctx);

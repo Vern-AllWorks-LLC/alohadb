@@ -112,11 +112,11 @@ typedef struct RestApiShared
 static RestApiShared *restapi_shared = NULL;
 
 static void
-restapi_shared_init(void *ptr)
+restapi_shared_init(void *ptr, void *arg)
 {
 	RestApiShared *sh = (RestApiShared *) ptr;
 
-	sh->tranche_id = LWLockNewTrancheId();
+	sh->tranche_id = LWLockNewTrancheId("pg_restapi_workers");
 	LWLockInitialize(&sh->lock, sh->tranche_id);
 	sh->listening = 0;
 	pg_atomic_init_u64(&sh->storage_gc_last, 0);
@@ -130,8 +130,7 @@ restapi_shared_attach(void)
 	if (restapi_shared == NULL)
 	{
 		restapi_shared = GetNamedDSMSegment("pg_restapi_workers", sizeof(RestApiShared),
-											restapi_shared_init, &found);
-		LWLockRegisterTranche(restapi_shared->tranche_id, "pg_restapi_workers");
+											restapi_shared_init, &found, NULL);
 	}
 	return restapi_shared;
 }

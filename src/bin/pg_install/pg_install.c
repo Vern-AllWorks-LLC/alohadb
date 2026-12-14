@@ -7,10 +7,10 @@
  *		extension/<file>			control and SQL script files
  *		lib/<platform>/<file>		shared libraries, one directory per platform
  *		doc/<file>					optional documentation
- * The manifest names the package, its version and its ABI ("alohadb-21"
- * for libraries built against AlohaDB, "postgresql-18" for libraries built
- * against stock PostgreSQL 18, which the server loads only when
- * extension_abi_compat = 'pg18'), and the SHA-256 of every file.
+ * The manifest names the package, its version and its ABI ("alohadb-22"
+ * for libraries built against AlohaDB, "postgresql-19" for libraries built
+ * against stock PostgreSQL 19, which the server loads only when
+ * extension_abi_compat = 'pg19'), and the SHA-256 of every file.
  *
  * Installed packages are recorded in <sharedir>/pg_install/packages; removed
  * extensions (built-in or third-party) are kept in
@@ -76,7 +76,7 @@
 #define PI_PLATFORM PI_OS "-" PI_ARCH
 
 #define ABI_ALOHADB "alohadb-" PG_MAJORVERSION
-#define ABI_PG18 "postgresql-18"
+#define ABI_PG19 "postgresql-19"
 #define RECEIPT_HEADER "pg_install-receipt 1"
 
 typedef enum
@@ -545,7 +545,7 @@ library_base(const char *ref)
 
 /* ------------------------------------------------------------ magic blocks */
 
-/* Mirrors Pg_magic_struct in fmgr.h (identical in PostgreSQL 18) */
+/* Mirrors Pg_magic_struct in fmgr.h (identical in PostgreSQL 19) */
 typedef struct PiMagic
 {
 	int			len;
@@ -589,14 +589,14 @@ static char *
 check_library_abi(const char *name, const unsigned char *data, size_t len,
 				  const char *abi)
 {
-	int			want = strcmp(abi, ABI_PG18) == 0 ? 1800 : PG_VERSION_NUM / 100;
-	int			other = want == 1800 ? PG_VERSION_NUM / 100 : 1800;
+	int			want = strcmp(abi, ABI_PG19) == 0 ? 1900 : PG_VERSION_NUM / 100;
+	int			other = want == 1900 ? PG_VERSION_NUM / 100 : 1900;
 
 	if (library_has_magic(data, len, want))
 		return NULL;
 	if (library_has_magic(data, len, other))
 		return psprintf("library \"%s\" was built for %s, but the package says %s",
-						name, other == 1800 ? "PostgreSQL 18" : "AlohaDB " PG_MAJORVERSION,
+						name, other == 1900 ? "PostgreSQL 19" : "AlohaDB " PG_MAJORVERSION,
 						abi);
 	return psprintf("library \"%s\" has no magic block for %s on this platform "
 					"(built for another PostgreSQL version or platform?)", name, abi);
@@ -1685,9 +1685,9 @@ install_package(const char *zippath, bool info_only)
 		return;
 	}
 
-	if (strcmp(m.abi, ABI_ALOHADB) != 0 && strcmp(m.abi, ABI_PG18) != 0)
+	if (strcmp(m.abi, ABI_ALOHADB) != 0 && strcmp(m.abi, ABI_PG19) != 0)
 		pg_fatal("the package was built for \"%s\"; this installation accepts \"%s\" or \"%s\"",
-				 m.abi, ABI_ALOHADB, ABI_PG18);
+				 m.abi, ABI_ALOHADB, ABI_PG19);
 	if (has_libs && libs.head == NULL)
 		pg_fatal("the package has no libraries for this platform (%s); it has: %s",
 				 PI_PLATFORM, list_join(&platforms, ", "));
@@ -1784,14 +1784,14 @@ install_package(const char *zippath, bool info_only)
 						 l->val);
 	}
 
-	if (strcmp(m.abi, ABI_PG18) == 0)
+	if (strcmp(m.abi, ABI_PG19) == 0)
 	{
 		if (offline)
-			pg_log_warning("the package's libraries were built for PostgreSQL 18; the server loads them only with extension_abi_compat = 'pg18'");
-		else if (strcmp(server_abi_compat, "pg18") != 0)
+			pg_log_warning("the package's libraries were built for PostgreSQL 19; the server loads them only with extension_abi_compat = 'pg19'");
+		else if (strcmp(server_abi_compat, "pg19") != 0)
 		{
-			pg_log_error("the package's libraries were built for PostgreSQL 18, and the server does not accept those");
-			pg_log_error_hint("Rebuild the extension against AlohaDB, or allow PostgreSQL 18 libraries with: ALTER SYSTEM SET extension_abi_compat = 'pg18'; SELECT pg_reload_conf();");
+			pg_log_error("the package's libraries were built for PostgreSQL 19, and the server does not accept those");
+			pg_log_error_hint("Rebuild the extension against AlohaDB, or allow PostgreSQL 19 libraries with: ALTER SYSTEM SET extension_abi_compat = 'pg19'; SELECT pg_reload_conf();");
 			exit(1);
 		}
 	}
@@ -1879,8 +1879,8 @@ install_package(const char *zippath, bool info_only)
 			   list_join(&libs, ", "));
 	else if (old && libs.head)
 		printf("Sessions that already loaded the old library keep it until they reconnect.\n");
-	if (strcmp(m.abi, ABI_PG18) == 0)
-		printf("Its libraries were built for PostgreSQL 18: test the extension before relying on it.\n");
+	if (strcmp(m.abi, ABI_PG19) == 0)
+		printf("Its libraries were built for PostgreSQL 19: test the extension before relying on it.\n");
 }
 
 /* ---------------------------------------------------------- list / remove */
@@ -2464,8 +2464,8 @@ run_command(const char *cmd)
 
 /*
  * Builds an extension source tree with PGXS and packages the result.  With
- * --pg-config pointing at a stock PostgreSQL 18 installation, the package
- * is a PostgreSQL 18 one.
+ * --pg-config pointing at a stock PostgreSQL 19 installation, the package
+ * is a PostgreSQL 19 one.
  */
 static void
 build_package(const char *srcdir, const char *pg_config, const char *name,
@@ -2500,10 +2500,10 @@ build_package(const char *srcdir, const char *pg_config, const char *name,
 		pg_fatal("unexpected output from \"%s --version\": %s", cfg, line);
 	if (major == PG_VERSION_NUM / 10000)
 		abi = ABI_ALOHADB;
-	else if (major == 18)
-		abi = ABI_PG18;
+	else if (major == 19)
+		abi = ABI_PG19;
 	else
-		pg_fatal("\"%s\" is for PostgreSQL %d; packages can be built for AlohaDB %s or PostgreSQL 18",
+		pg_fatal("\"%s\" is for PostgreSQL %d; packages can be built for AlohaDB %s or PostgreSQL 19",
 				 cfg, major, PG_MAJORVERSION);
 
 #ifdef WIN32
@@ -2564,7 +2564,7 @@ usage(void)
 	printf(_("      --offline              do not contact the server (skips the in-use checks)\n"));
 	printf(_("      --name NAME            package name (--build/--pack; default: the extension)\n"));
 	printf(_("      --package-version VER  package version (default: the control file's)\n"));
-	printf(_("      --abi ABI              --pack: %s (default) or %s\n"), ABI_ALOHADB, ABI_PG18);
+	printf(_("      --abi ABI              --pack: %s (default) or %s\n"), ABI_ALOHADB, ABI_PG19);
 	printf(_("      --platform PLATFORM    --pack: platform of a flat lib/ (default %s)\n"), PI_PLATFORM);
 	printf(_("      --pg-config PATH       --build: pg_config to build with (default: this installation's)\n"));
 	printf(_("  -o, --output FILE          --build/--pack: package file to write\n"));
@@ -2740,8 +2740,8 @@ main(int argc, char **argv)
 		pg_fatal("--all-unused works with --remove or --delete");
 	if (offline && (all_unused || only_unused))
 		pg_fatal("finding unused extensions needs the server; do not use --offline");
-	if (strcmp(abi, ABI_ALOHADB) != 0 && strcmp(abi, ABI_PG18) != 0)
-		pg_fatal("--abi must be %s or %s", ABI_ALOHADB, ABI_PG18);
+	if (strcmp(abi, ABI_ALOHADB) != 0 && strcmp(abi, ABI_PG19) != 0)
+		pg_fatal("--abi must be %s or %s", ABI_ALOHADB, ABI_PG19);
 	if (!valid_name(platform) || strchr(platform, '-') == NULL)
 		pg_fatal("--platform must look like %s", PI_PLATFORM);
 

@@ -33,6 +33,7 @@
 #include "utils/snapmgr.h"
 
 #include "pg_schema_change.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_schema_change",

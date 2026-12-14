@@ -20,5 +20,6 @@ contrib_targets += pg_pool
 install_data(
   'pg_pool.control',
   'pg_pool--1.0.sql',
+  'pg_pool--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )

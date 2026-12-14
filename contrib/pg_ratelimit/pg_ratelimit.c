@@ -10,6 +10,7 @@
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "pg_ratelimit.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(.name = "pg_ratelimit", .version = "1.0");
 
@@ -62,7 +63,6 @@ ratelimit_shmem_startup(void)
     info.entrysize = sizeof(RateLimitEntry);
 
     ratelimit_hash = ShmemInitHash("pg_ratelimit_hash",
-                                    ratelimit_max_entries,
                                     ratelimit_max_entries,
                                     &info,
                                     HASH_ELEM | HASH_STRINGS);
@@ -294,7 +294,11 @@ ratelimit_sliding_window(PG_FUNCTION_ARGS)
     window_secs = (window_iv->time / 1000000) + window_iv->day * 86400 +
                   window_iv->month * 30 * 86400;
     if (window_secs <= 0) window_secs = 1;
-    if (window_secs > 60) window_secs = 60; /* max 60-second window for array */
+    if (window_secs > 60)		/* per-second counters cover 60 seconds */
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("window_size must be at most 60 seconds"),
+                 errhint("Use ratelimit_check() (token bucket) for longer periods.")));
 
     now_sec = get_current_time_us() / 1000000;
 

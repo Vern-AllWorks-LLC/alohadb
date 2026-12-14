@@ -34,6 +34,7 @@
 #include "access/htup_details.h"
 
 #include "pg_queue.h"
+#include "utils/tuplestore.h"
 
 /* ----------------------------------------------------------------
  * PG_FUNCTION_INFO_V1 declarations -- must be in the same file

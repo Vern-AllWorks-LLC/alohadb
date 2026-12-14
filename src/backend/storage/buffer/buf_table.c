@@ -16,7 +16,7 @@
  * coordinate with buffer header manipulation), but lookups become fully
  * lock-free.
  *
- * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  *
@@ -30,7 +30,7 @@
 #include "common/hashfn.h"
 #include "port/pg_bitutils.h"
 #include "storage/buf_internals.h"
-#include "storage/shmem.h"
+#include "storage/subsystems.h"
 
 /* entry for buffer lookup hashtable (legacy path) */
 typedef struct
@@ -48,76 +48,80 @@ bool		enable_lockfree_bufmap = false;
 /* Lock-free hash table in shared memory */
 static LockFreeBufHash *LockFreeBufTable = NULL;
 
-/* Size passed to InitBufTable, cached for hash computation */
-static int	LockFreeBufTableRequestedSize = 0;
+/* Number of slots of the lock-free table, fixed at shmem request time */
+static int	LockFreeBufTableNSlots = 0;
+
+static Size
+LockFreeBufTableSize(int nslots)
+{
+	return add_size(offsetof(LockFreeBufHash, slots),
+					mul_size(nslots, sizeof(pg_atomic_uint64)));
+}
+
+static void BufTableShmemRequest(void *arg);
+static void BufTableShmemInit(void *arg);
+
+const ShmemCallbacks BufTableShmemCallbacks = {
+	.request_fn = BufTableShmemRequest,
+	.init_fn = BufTableShmemInit,
+};
 
 /*
- * Estimate space needed for mapping hashtable
+ * Register shmem hash table for mapping buffers.
  *		size is the desired hash table size (possibly more than NBuffers)
  */
-Size
-BufTableShmemSize(int size)
+static void
+BufTableShmemRequest(void *arg)
 {
-	Size		lf_size;
-	int			nslots;
-
-	/* Always account for legacy hash table */
-	lf_size = hash_estimate_size(size, sizeof(BufferLookupEnt));
+	int			size;
 
 	/*
-	 * Add space for the lock-free table.  We size it to twice the requested
-	 * number of entries (for ~50% load factor), rounded up to a power of 2.
+	 * Request the shared buffer lookup hashtable.
+	 *
+	 * Since we can't tolerate running out of lookup table entries, we must be
+	 * sure to specify an adequate table size here.  The maximum steady-state
+	 * usage is of course NBuffers entries, but BufferAlloc() tries to insert
+	 * a new entry before deleting the old.  In principle this could be
+	 * happening in each partition concurrently, so we could need as many as
+	 * NBuffers + NUM_BUFFER_PARTITIONS entries.
 	 */
-	nslots = pg_nextpower2_32(size * 2);
-	lf_size = add_size(lf_size,
-					   offsetof(LockFreeBufHash, slots) +
-					   (Size) nslots * sizeof(pg_atomic_uint64));
+	size = NBuffers + NUM_BUFFER_PARTITIONS;
 
-	return lf_size;
+	ShmemRequestHash(.name = "Shared Buffer Lookup Table",
+					 .nelems = size,
+					 .ptr = &SharedBufHash,
+					 .hash_info.keysize = sizeof(BufferTag),
+					 .hash_info.entrysize = sizeof(BufferLookupEnt),
+					 .hash_info.num_partitions = NUM_BUFFER_PARTITIONS,
+					 .hash_flags = HASH_ELEM | HASH_BLOBS | HASH_PARTITION | HASH_FIXED_SIZE,
+		);
+
+	/*
+	 * AlohaDB: the lock-free table is always allocated, so that
+	 * enable_lockfree_bufmap does not change the shared memory layout.  We
+	 * size it to twice the number of entries (for ~50% load factor), rounded
+	 * up to a power of 2.
+	 */
+	LockFreeBufTableNSlots = pg_nextpower2_32(size * 2);
+	ShmemRequestStruct(.name = "Lock-Free Buffer Lookup Table",
+					   .size = LockFreeBufTableSize(LockFreeBufTableNSlots),
+					   .ptr = (void **) &LockFreeBufTable,
+		);
 }
 
 /*
- * Initialize shmem hash table for mapping buffers
- *		size is the desired hash table size (possibly more than NBuffers)
+ * Initialize the lock-free buffer lookup table: all slots empty.
  */
-void
-InitBufTable(int size)
+static void
+BufTableShmemInit(void *arg)
 {
-	HASHCTL		info;
-	int			nslots;
-	bool		found;
+	int			nslots = LockFreeBufTableNSlots;
 
-	/* --- Legacy hash table (always initialized as fallback) --- */
-	info.keysize = sizeof(BufferTag);
-	info.entrysize = sizeof(BufferLookupEnt);
-	info.num_partitions = NUM_BUFFER_PARTITIONS;
+	LockFreeBufTable->nslots = nslots;
+	LockFreeBufTable->mask = (uint32) (nslots - 1);
 
-	SharedBufHash = ShmemInitHash("Shared Buffer Lookup Table",
-								  size, size,
-								  &info,
-								  HASH_ELEM | HASH_BLOBS | HASH_PARTITION);
-
-	/* --- Lock-free hash table --- */
-	LockFreeBufTableRequestedSize = size;
-	nslots = pg_nextpower2_32(size * 2);
-
-	LockFreeBufTable = (LockFreeBufHash *)
-		ShmemInitStruct("Lock-Free Buffer Lookup Table",
-						offsetof(LockFreeBufHash, slots) +
-						(Size) nslots * sizeof(pg_atomic_uint64),
-						&found);
-
-	if (!found)
-	{
-		int		i;
-
-		LockFreeBufTable->nslots = nslots;
-		LockFreeBufTable->mask = (uint32) (nslots - 1);
-
-		for (i = 0; i < nslots; i++)
-			pg_atomic_init_u64(&LockFreeBufTable->slots[i],
-							   LOCKFREE_BUF_EMPTY);
-	}
+	for (int i = 0; i < nslots; i++)
+		pg_atomic_init_u64(&LockFreeBufTable->slots[i], LOCKFREE_BUF_EMPTY);
 }
 
 /*

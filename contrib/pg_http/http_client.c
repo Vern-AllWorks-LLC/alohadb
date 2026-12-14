@@ -36,6 +36,7 @@
 #include "utils/jsonb.h"
 
 #include "pg_http.h"
+#include "utils/tuplestore.h"
 
 /* ----------------------------------------------------------------
  * PG_FUNCTION_INFO_V1 declarations -- MUST be in the same file
