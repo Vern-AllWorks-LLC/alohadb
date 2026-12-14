@@ -6388,6 +6388,7 @@ graph_cypher(PG_FUNCTION_ARGS)
 	oldcxt = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
 	tupdesc = CreateTemplateTupleDesc(1);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "graph_cypher", JSONBOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 	tupstore = tuplestore_begin_heap(true, false, work_mem);
 	MemoryContextSwitchTo(oldcxt);
 
@@ -6440,6 +6441,7 @@ graph_cypher_exec(PG_FUNCTION_ARGS)
 	oldcxt = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
 	tupdesc = CreateTemplateTupleDesc(1);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "graph_cypher_exec", JSONBOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 	tupstore = tuplestore_begin_heap(true, false, work_mem);
 	MemoryContextSwitchTo(oldcxt);
 
@@ -6512,6 +6514,7 @@ graph_cypher_shortest(PG_FUNCTION_ARGS)
 	oldcxt = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
 	tupdesc = CreateTemplateTupleDesc(1);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "path", JSONBOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 	tupstore = tuplestore_begin_heap(true, false, work_mem);
 	MemoryContextSwitchTo(oldcxt);
 	rsinfo->returnMode = SFRM_Materialize;

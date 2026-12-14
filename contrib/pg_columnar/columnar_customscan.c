@@ -634,7 +634,7 @@ columnar_next(ScanState *ss)
 		EState	   *estate = ss->ps.state;
 
 		state->scan = table_beginscan(ss->ss_currentRelation,
-									  estate->es_snapshot, 0, NULL);
+									  estate->es_snapshot, 0, NULL, SO_NONE);
 		setup_read(state);
 	}
 	if (columnar_read_next_row(((ColumnarScanDesc) state->scan)->rs, slot))
@@ -707,7 +707,7 @@ columnar_init_dsm(CustomScanState *node, ParallelContext *pcxt,
 	state->shared_removed = &shared->removed;
 	state->pscan = SHARED_PSCAN(shared);
 	state->scan = table_beginscan_parallel(node->ss.ss_currentRelation,
-										   state->pscan);
+										   state->pscan, SO_NONE);
 	setup_read(state);
 }
 
@@ -730,7 +730,7 @@ columnar_init_worker(CustomScanState *node, shm_toc *toc, void *coordinate)
 	state->shared_removed = &shared->removed;
 	state->pscan = SHARED_PSCAN(shared);
 	state->scan = table_beginscan_parallel(node->ss.ss_currentRelation,
-										   state->pscan);
+										   state->pscan, SO_NONE);
 	setup_read(state);
 }
 

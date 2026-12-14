@@ -55,6 +55,7 @@
 #include "utils/wait_event.h"
 
 #include "pg_federated.h"
+#include "access/htup_details.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_federated",
@@ -89,11 +90,11 @@ static BackgroundWorkerHandle *fl_worker_handle = NULL;
  * ----------------------------------------------------------------
  */
 static void
-fl_init_state(void *ptr)
+fl_init_state(void *ptr, void *arg)
 {
 	FLSharedState *state = (FLSharedState *) ptr;
 
-	LWLockInitialize(&state->lock, LWLockNewTrancheId());
+	LWLockInitialize(&state->lock, LWLockNewTrancheId("pg_federated"));
 	state->worker_pid = InvalidPid;
 	state->status = FL_STATUS_STOPPED;
 	state->last_round = 0;
@@ -118,8 +119,7 @@ fl_init_shmem(void)
 	fl_shared = GetNamedDSMSegment("pg_federated",
 								   sizeof(FLSharedState),
 								   fl_init_state,
-								   &found);
-	LWLockRegisterTranche(fl_shared->lock.tranche, "pg_federated");
+								   &found, NULL);
 
 	return found;
 }

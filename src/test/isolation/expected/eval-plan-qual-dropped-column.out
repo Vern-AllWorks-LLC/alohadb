@@ -27,7 +27,7 @@ QUERY PLAN
 LockRows                                                
   ->  Nested Loop                                       
         ->  Subquery Scan on s                          
-              ->  Subquery Scan on "*SELECT*"           
+              ->  Subquery Scan on unnamed_subquery     
                     ->  Result                          
         ->  Index Scan using epq_lock_pkey on epq_lock t
               Index Cond: (id = s.id)                   

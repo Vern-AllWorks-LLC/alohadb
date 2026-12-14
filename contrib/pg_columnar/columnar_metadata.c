@@ -75,6 +75,7 @@
 #include "utils/syscache.h"
 
 #include "pg_columnar.h"
+#include "utils/tuplestore.h"
 
 /* column numbers */
 #define Natts_stripe					11
@@ -1185,7 +1186,7 @@ delete_rows_by_storage(Oid relid, Oid indexid, uint64 storage_id)
 		 * DDL paths that get here).
 		 */
 		(void) heap_delete(rel, &tup->t_self, GetCurrentCommandId(true),
-						   InvalidSnapshot, true, &tmfd, false);
+						   0, InvalidSnapshot, true, &tmfd);
 	}
 	systable_endscan(scan);
 	table_close(rel, RowExclusiveLock);

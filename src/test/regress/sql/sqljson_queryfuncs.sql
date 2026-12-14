@@ -394,7 +394,7 @@ INSERT INTO test_jsonb_constraints VALUES ('{"a": 10}', 1);
 
 DROP TABLE test_jsonb_constraints;
 
--- Test mutabilily of query functions
+-- Test mutability of query functions
 CREATE TABLE test_jsonb_mutability(js jsonb, b int);
 CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$'));
 CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a[0]'));
@@ -438,6 +438,15 @@ CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$[1, $.a ? (@.datetime() 
 CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$[1, 0 to $.a ? (@.datetime() == $x)]' PASSING '12:34'::time AS x));
 CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$[1, $.a ? (@.datetime("HH:MI") == $x)]' PASSING '12:34'::time AS x));
 CREATE INDEX ON test_jsonb_mutability (JSON_VALUE(js, '$' DEFAULT random()::int ON ERROR));
+
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.rtrim()'));
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.ltrim()'));
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.btrim()'));
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.lower()'));
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.upper()'));
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.initcap()'));
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.replace("hello", "bye")'));
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.split_part(",", 2)'));
 
 -- DEFAULT expression
 CREATE OR REPLACE FUNCTION ret_setint() RETURNS SETOF integer AS
@@ -523,6 +532,31 @@ SELECT count(*) AS toasted_chunks
 SELECT JSON_VALUE(jsonb 'null', '$a' PASSING t AS a) = t AS ok
   FROM test_passing_toast;
 DROP TABLE test_passing_toast;
+
+-- Test PASSING of string types other than text and varchar; they are
+-- converted the same way as by to_jsonb(), so char(n) keeps its padding
+CREATE DOMAIN queryfuncs_text AS text;
+CREATE DOMAIN queryfuncs_char3 AS char(3);
+SELECT JSON_EXISTS(jsonb '["abc"]', '$[*] ? (@ == $c)' PASSING 'abc'::char(3) AS c);
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'ab'::char(3) AS c),
+       to_jsonb('ab'::char(3));
+SELECT JSON_VALUE(jsonb 'null', '$c' PASSING 'abc'::name AS c);
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'abc'::queryfuncs_text AS c);
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'ab'::queryfuncs_char3 AS c);
+SELECT * FROM JSON_TABLE(jsonb '[1]', '$[*]' PASSING 'abc'::char(3) AS c
+  COLUMNS (v text PATH '$c'));
+DROP DOMAIN queryfuncs_text;
+DROP DOMAIN queryfuncs_char3;
+-- ... including a non-built-in string type, which uses its output function
+CREATE TYPE queryfuncs_str;
+CREATE FUNCTION queryfuncs_str_in(cstring) RETURNS queryfuncs_str
+  AS 'textin' LANGUAGE internal IMMUTABLE STRICT;
+CREATE FUNCTION queryfuncs_str_out(queryfuncs_str) RETURNS cstring
+  AS 'textout' LANGUAGE internal IMMUTABLE STRICT;
+CREATE TYPE queryfuncs_str (INPUT = queryfuncs_str_in, OUTPUT = queryfuncs_str_out,
+  LIKE = text, CATEGORY = 'S');
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'abc'::queryfuncs_str AS c);
+DROP TYPE queryfuncs_str CASCADE;
 
 -- Test ON ERROR / EMPTY value validity for the function; all fail.
 SELECT JSON_EXISTS(jsonb '1', '$' DEFAULT 1 ON ERROR);

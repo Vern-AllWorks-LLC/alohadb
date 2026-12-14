@@ -32,6 +32,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/typcache.h"
+#include "access/htup_details.h"
 
 PG_FUNCTION_INFO_V1(approx_topk_transfn);
 PG_FUNCTION_INFO_V1(approx_topk_finalfn);
@@ -306,6 +307,7 @@ approx_topk(PG_FUNCTION_ARGS)
 						   TEXTOID, -1, 0);
 		TupleDescInitEntry(tupdesc, (AttrNumber) 2, "count",
 						   INT8OID, -1, 0);
+		TupleDescFinalize(tupdesc);
 		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
 		/* Set up the SRF context */

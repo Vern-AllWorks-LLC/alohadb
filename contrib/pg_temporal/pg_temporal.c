@@ -38,6 +38,7 @@
 #include "utils/timestamp.h"
 
 #include "pg_temporal.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_temporal",

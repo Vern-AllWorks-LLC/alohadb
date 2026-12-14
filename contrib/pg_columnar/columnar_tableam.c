@@ -397,7 +397,7 @@ typedef struct ColumnarIndexFetchData
 } ColumnarIndexFetchData;
 
 static IndexFetchTableData *
-columnar_index_fetch_begin(Relation rel)
+columnar_index_fetch_begin(Relation rel, uint32 flags)
 {
 	ColumnarIndexFetchData *scan = palloc0(sizeof(ColumnarIndexFetchData));
 
@@ -581,7 +581,7 @@ columnar_index_delete_tuples(Relation rel, TM_IndexDeleteOp *delstate)
  */
 static void
 columnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
-					  int options, struct BulkInsertStateData *bistate)
+					  uint32 options, BulkInsertStateData *bistate)
 {
 	columnar_insert_slot(rel, slot, cid);
 	pgstat_count_heap_insert(rel, 1);
@@ -589,8 +589,8 @@ columnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 
 static void
 columnar_tuple_insert_speculative(Relation rel, TupleTableSlot *slot,
-								  CommandId cid, int options,
-								  struct BulkInsertStateData *bistate,
+								  CommandId cid, uint32 options,
+								  BulkInsertStateData *bistate,
 								  uint32 specToken)
 {
 	columnar_insert_slot(rel, slot, cid);
@@ -607,8 +607,8 @@ columnar_tuple_complete_speculative(Relation rel, TupleTableSlot *slot,
 
 static void
 columnar_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
-					  CommandId cid, int options,
-					  struct BulkInsertStateData *bistate)
+					  CommandId cid, uint32 options,
+					  BulkInsertStateData *bistate)
 {
 	for (int i = 0; i < nslots; i++)
 		columnar_insert_slot(rel, slots[i], cid);
@@ -685,9 +685,11 @@ modify_row(Relation rel, ItemPointer tid, CommandId cid, Snapshot snapshot,
 
 static TM_Result
 columnar_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
-					  Snapshot snapshot, Snapshot crosscheck, bool wait,
-					  TM_FailureData *tmfd, bool changingPart)
+					  uint32 options, Snapshot snapshot, Snapshot crosscheck,
+					  bool wait, TM_FailureData *tmfd)
 {
+	bool		changingPart = (options & TABLE_DELETE_CHANGING_PARTITION) != 0;
+
 	/*
 	 * A cross-partition UPDATE deletes the old row with changingPart; like
 	 * heap, record that it moved so that concurrent writers fail instead of
@@ -708,7 +710,8 @@ columnar_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
  */
 static TM_Result
 columnar_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
-					  CommandId cid, Snapshot snapshot, Snapshot crosscheck,
+					  CommandId cid, uint32 options,
+					  Snapshot snapshot, Snapshot crosscheck,
 					  bool wait, TM_FailureData *tmfd,
 					  LockTupleMode *lockmode,
 					  TU_UpdateIndexes *update_indexes)
@@ -826,7 +829,7 @@ columnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 }
 
 static void
-columnar_finish_bulk_insert(Relation rel, int options)
+columnar_finish_bulk_insert(Relation rel, uint32 options)
 {
 	columnar_flush_relation(rel);
 }
@@ -951,6 +954,7 @@ static void
 columnar_relation_copy_for_cluster(Relation OldTable, Relation NewTable,
 								   Relation OldIndex, bool use_sort,
 								   TransactionId OldestXmin,
+								   Snapshot snapshot,
 								   TransactionId *xid_cutoff,
 								   MultiXactId *multi_cutoff,
 								   double *num_tuples,
@@ -1257,7 +1261,7 @@ vacuum_allow_writes(void)
  * aborted writers.  Deleted rows' data is only removed by VACUUM FULL.
  */
 static void
-columnar_relation_vacuum(Relation rel, struct VacuumParams *params,
+columnar_relation_vacuum(Relation rel, const VacuumParams *params,
 						 BufferAccessStrategy bstrategy)
 {
 	uint64		rows,
@@ -1299,7 +1303,7 @@ columnar_relation_vacuum(Relation rel, struct VacuumParams *params,
 
 			if (!TransactionIdIsNormal(x))
 				continue;
-			if (GlobalVisTestIsRemovableXid(vistest, x))
+			if (GlobalVisTestIsRemovableXid(vistest, x, true))
 			{
 				vacuum_allow_writes();
 				columnar_freeze_stripe_xid(st.storage_id, stripes[i].stripe_id);
@@ -1312,7 +1316,7 @@ columnar_relation_vacuum(Relation rel, struct VacuumParams *params,
 	}
 	if (TransactionIdIsNormal(st.rewrite_xid))
 	{
-		if (GlobalVisTestIsRemovableXid(vistest, st.rewrite_xid))
+		if (GlobalVisTestIsRemovableXid(vistest, st.rewrite_xid, true))
 			columnar_set_rewrite_xid(rel, InvalidFullTransactionId);
 		else if (!TransactionIdIsValid(min_xid) ||
 				 TransactionIdPrecedes(st.rewrite_xid, min_xid))
@@ -1360,8 +1364,7 @@ columnar_relation_vacuum(Relation rel, struct VacuumParams *params,
 						InvalidMultiXactId, NULL, NULL, false);
 	if (columnar_read_metapage(rel, &meta))
 		columnar_set_estimates(rel, rows - deleted, meta.rows_written);
-	pgstat_report_vacuum(RelationGetRelid(rel), rel->rd_rel->relisshared,
-						 (PgStat_Counter) (rows - deleted), 0, start);
+	pgstat_report_vacuum(rel, (PgStat_Counter) (rows - deleted), 0, start);
 	ereport(elevel,
 			(errmsg("columnar table \"%s\": " UINT64_FORMAT " rows, " UINT64_FORMAT " deleted rows (" UINT64_FORMAT " newly folded), %u pages",
 					RelationGetRelationName(rel), rows, deleted, folded, nblocks),
@@ -1407,7 +1410,7 @@ columnar_scan_analyze_next_block(TableScanDesc sscan, ReadStream *stream)
 }
 
 static bool
-columnar_scan_analyze_next_tuple(TableScanDesc sscan, TransactionId OldestXmin,
+columnar_scan_analyze_next_tuple(TableScanDesc sscan,
 								 double *liverows, double *deadrows,
 								 TupleTableSlot *slot)
 {

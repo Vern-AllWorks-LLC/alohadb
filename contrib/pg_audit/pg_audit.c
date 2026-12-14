@@ -46,6 +46,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/timestamp.h"
+#include "access/htup_details.h"
 
 PG_MODULE_MAGIC_EXT(
 	.name = "pg_audit",
@@ -873,9 +874,9 @@ audit_ExecutorEnd(QueryDesc *queryDesc)
 			goto chain;
 
 		/* Get table name from result relations */
-		if (queryDesc->plannedstmt->resultRelations != NIL)
+		if (!bms_is_empty(queryDesc->plannedstmt->resultRelationRelids))
 		{
-			int		rtindex = linitial_int(queryDesc->plannedstmt->resultRelations);
+			int		rtindex = bms_next_member(queryDesc->plannedstmt->resultRelationRelids, -1);
 			RangeTblEntry *rte = list_nth(queryDesc->plannedstmt->rtable, rtindex - 1);
 
 			if (rte->rtekind == RTE_RELATION)

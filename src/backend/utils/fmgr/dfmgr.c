@@ -3,7 +3,7 @@
  * dfmgr.c
  *	  Dynamic function manager code.
  *
- * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  *
@@ -247,7 +247,7 @@ check_library_conflict(const char *libname)
 
 /*
  * Is the module's magic block one we accept?  Libraries built for this
- * server always are; libraries built for PostgreSQL 18 only when
+ * server always are; libraries built for PostgreSQL 19 only when
  * extension_abi_compat allows it.  AlohaDB keeps FMGR_ABI_EXTRA at
  * "PostgreSQL", so apart from the major version the fields must match.
  */
@@ -260,8 +260,8 @@ module_magic_ok(const Pg_magic_struct *module)
 		return false;
 	if (memcmp(&module->abi_fields, &magic_data, sizeof(Pg_abi_values)) == 0)
 		return true;
-	if (extension_abi_compat != EXTENSION_ABI_COMPAT_PG18 ||
-		module->abi_fields.version != 1800)
+	if (extension_abi_compat != EXTENSION_ABI_COMPAT_PG19 ||
+		module->abi_fields.version != 1900)
 		return false;
 	abi = module->abi_fields;
 	abi.version = magic_data.version;
@@ -411,8 +411,8 @@ incompatible_module_error(const char *libname,
 	 * block might not even have the fields we expect.
 	 */
 	if (magic_data.version != module_magic_data->version &&
-		!(extension_abi_compat == EXTENSION_ABI_COMPAT_PG18 &&
-		  module_magic_data->version == 1800))
+		!(extension_abi_compat == EXTENSION_ABI_COMPAT_PG19 &&
+		  module_magic_data->version == 1900))
 	{
 		char		library_version[32];
 
@@ -428,10 +428,10 @@ incompatible_module_error(const char *libname,
 						libname),
 				 errdetail("Server is version %d, library is version %s.",
 						   magic_data.version / 100, library_version),
-				 module_magic_data->version == 1800 &&
+				 module_magic_data->version == 1900 &&
 				 extension_abi_compat == EXTENSION_ABI_COMPAT_NONE ?
-				 errhint("The library was built for PostgreSQL 18. Rebuild it against AlohaDB, "
-						 "or set extension_abi_compat = 'pg18' to allow PostgreSQL 18 libraries.") : 0));
+				 errhint("The library was built for PostgreSQL 19. Rebuild it against AlohaDB, "
+						 "or set extension_abi_compat = 'pg19' to allow PostgreSQL 19 libraries.") : 0));
 	}
 
 	/*

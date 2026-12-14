@@ -71,11 +71,11 @@ typedef struct RtRing
 static RtRing *rt_ring = NULL;
 
 static void
-rt_ring_init(void *ptr)
+rt_ring_init(void *ptr, void *arg)
 {
 	RtRing	   *r = (RtRing *) ptr;
 
-	r->tranche_id = LWLockNewTrancheId();
+	r->tranche_id = LWLockNewTrancheId("pg_restapi_realtime_send");
 	LWLockInitialize(&r->lock, r->tranche_id);
 	r->worker = INVALID_PROC_NUMBER;
 	r->head = r->tail = r->dropped = 0;
@@ -89,8 +89,7 @@ rt_ring_attach(void)
 	if (rt_ring == NULL)
 	{
 		rt_ring = GetNamedDSMSegment("pg_restapi_realtime_send", sizeof(RtRing),
-									 rt_ring_init, &found);
-		LWLockRegisterTranche(rt_ring->tranche_id, "pg_restapi_realtime_send");
+									 rt_ring_init, &found, NULL);
 	}
 	return rt_ring;
 }

@@ -37,6 +37,7 @@
 #include "utils/timestamp.h"
 #include "utils/wait_classes.h"
 #include "lib/stringinfo.h"
+#include "utils/tuplestore.h"
 
 #include <unistd.h>
 

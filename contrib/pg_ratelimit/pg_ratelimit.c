@@ -10,6 +10,7 @@
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "pg_ratelimit.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(.name = "pg_ratelimit", .version = "1.0");
 
@@ -62,7 +63,6 @@ ratelimit_shmem_startup(void)
     info.entrysize = sizeof(RateLimitEntry);
 
     ratelimit_hash = ShmemInitHash("pg_ratelimit_hash",
-                                    ratelimit_max_entries,
                                     ratelimit_max_entries,
                                     &info,
                                     HASH_ELEM | HASH_STRINGS);

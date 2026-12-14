@@ -48,6 +48,7 @@
 #include "utils/lsyscache.h"
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(.name = "pg_tsfunc", .version = "1.0");
 

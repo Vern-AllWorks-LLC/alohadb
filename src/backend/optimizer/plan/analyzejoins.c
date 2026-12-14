@@ -16,7 +16,7 @@
  * to match; instead, query_planner() throws them all away and recomputes them
  * whenever we report having removed something.
  *
- * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  *
@@ -36,23 +36,10 @@
 #include "optimizer/planmain.h"
 #include "optimizer/prep.h"
 #include "optimizer/restrictinfo.h"
+#include "parser/parse_agg.h"
 #include "parser/parse_relation.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
-
-/*
- * One element of the list passed to query_is_distinct_for_with_collations().
- * Each entry names a subquery output column that the caller needs to be
- * distinct over, plus the upper-level equality operator and its input
- * collation, so that the subquery's own DISTINCT/GROUP BY/set-op clauses can
- * be compared for compatibility.
- */
-typedef struct DistinctColInfo
-{
-	int			colno;			/* subquery output column resno */
-	Oid			opid;			/* upper-level equality operator */
-	Oid			collid;			/* input collation of opid */
-} DistinctColInfo;
 
 /*
  * Utility structure.  A sorting procedure is needed to simplify the search
@@ -85,9 +72,15 @@ static bool reduce_semijoin_in_jointree(Node *jtnode, Relids syn_righthand);
 static bool rel_supports_distinctness(PlannerInfo *root, RelOptInfo *rel);
 static bool rel_is_distinct_for(PlannerInfo *root, RelOptInfo *rel,
 								List *clause_list, List **extra_clauses);
-static bool query_is_distinct_for_with_collations(Query *query,
-												  List *distinct_cols);
 static DistinctColInfo *distinct_col_search(int colno, List *distinct_cols);
+static bool innerrel_is_unique_ext(PlannerInfo *root,
+								   Relids joinrelids,
+								   Relids outerrelids,
+								   RelOptInfo *innerrel,
+								   JoinType jointype,
+								   List *restrictlist,
+								   bool force_cache,
+								   List **extra_clauses);
 static bool is_innerrel_unique_for(PlannerInfo *root,
 								   Relids joinrelids,
 								   Relids outerrelids,
@@ -680,11 +673,10 @@ rel_is_distinct_for(PlannerInfo *root, RelOptInfo *rel, List *clause_list,
 	{
 		/*
 		 * Examine the indexes to see if we have a matching unique index.
-		 * relation_has_unique_index_ext automatically adds any usable
+		 * relation_has_unique_index_for automatically adds any usable
 		 * restriction clauses for the rel, so we needn't do that here.
 		 */
-		if (relation_has_unique_index_ext(root, rel, clause_list, NIL, NIL,
-										  extra_clauses))
+		if (relation_has_unique_index_for(root, rel, clause_list, extra_clauses))
 			return true;
 	}
 	else if (rel->rtekind == RTE_SUBQUERY)
@@ -695,13 +687,13 @@ rel_is_distinct_for(PlannerInfo *root, RelOptInfo *rel, List *clause_list,
 		ListCell   *l;
 
 		/*
-		 * Build the argument list for query_is_distinct_for_with_collations:
-		 * a list of DistinctColInfo entries, each holding an output column
-		 * number that the query needs to be distinct over, the equality
-		 * operator that the column needs to be distinct according to, and
-		 * that operator's input collation.  The collation matters because the
-		 * subquery's own DISTINCT / GROUP BY / set-op proves uniqueness under
-		 * its own collation, which need not agree with the operator's.
+		 * Build the argument list for query_is_distinct_for: a list of
+		 * DistinctColInfo entries, each holding an output column number that
+		 * the query needs to be distinct over, the equality operator that the
+		 * column needs to be distinct according to, and that operator's input
+		 * collation.  The collation matters because the subquery's own
+		 * DISTINCT / GROUP BY / set-op proves uniqueness under its own
+		 * collation, which need not agree with the operator's.
 		 *
 		 * (XXX we are not considering restriction clauses attached to the
 		 * subquery; is that worth doing?)
@@ -717,8 +709,8 @@ rel_is_distinct_for(PlannerInfo *root, RelOptInfo *rel, List *clause_list,
 			 * The caller's mergejoinability test should have selected only
 			 * OpExprs.  The operator might be a cross-type operator and thus
 			 * not exactly the same operator the subquery would consider;
-			 * that's all right since query_is_distinct_for_with_collations
-			 * can resolve such cases.
+			 * that's all right since query_is_distinct_for can resolve such
+			 * cases.
 			 */
 			opexpr = castNode(OpExpr, rinfo->clause);
 
@@ -751,7 +743,7 @@ rel_is_distinct_for(PlannerInfo *root, RelOptInfo *rel, List *clause_list,
 			distinct_cols = lappend(distinct_cols, dcinfo);
 		}
 
-		if (query_is_distinct_for_with_collations(subquery, distinct_cols))
+		if (query_is_distinct_for(subquery, distinct_cols))
 			return true;
 	}
 	return false;
@@ -790,40 +782,8 @@ query_supports_distinctness(Query *query)
 }
 
 /*
- * query_is_distinct_for - ABI-preserving wrapper around
- *		query_is_distinct_for_with_collations().
- *
- * The original signature took parallel colnos/opids lists and did not
- * consider collations.  External callers built against earlier minor
- * releases continue to call it with the historical (collation-blind)
- * semantics; we forward with InvalidOid collations, which makes the
- * collation check a no-op (see collations_agree_on_equality()).
- */
-bool
-query_is_distinct_for(Query *query, List *colnos, List *opids)
-{
-	List	   *distinct_cols = NIL;
-	ListCell   *lc1;
-	ListCell   *lc2;
-
-	Assert(list_length(colnos) == list_length(opids));
-
-	forboth(lc1, colnos, lc2, opids)
-	{
-		DistinctColInfo *dcinfo = palloc(sizeof(DistinctColInfo));
-
-		dcinfo->colno = lfirst_int(lc1);
-		dcinfo->opid = lfirst_oid(lc2);
-		dcinfo->collid = InvalidOid;
-		distinct_cols = lappend(distinct_cols, dcinfo);
-	}
-
-	return query_is_distinct_for_with_collations(query, distinct_cols);
-}
-
-/*
- * query_is_distinct_for_with_collations - does query never return duplicates
- *		of the specified columns?
+ * query_is_distinct_for - does query never return duplicates of the
+ *		specified columns?
  *
  * query is a not-yet-planned subquery (in current usage, it's always from
  * a subquery RTE, which the planner avoids scribbling on).
@@ -849,8 +809,8 @@ query_is_distinct_for(Query *query, List *colnos, List *opids)
  * collations agree on equality if they match or if both are deterministic (in
  * which case both reduce equality to byte-equality; see CREATE COLLATION).
  */
-static bool
-query_is_distinct_for_with_collations(Query *query, List *distinct_cols)
+bool
+query_is_distinct_for(Query *query, List *distinct_cols)
 {
 	ListCell   *l;
 	DistinctColInfo *dcinfo;
@@ -919,6 +879,8 @@ query_is_distinct_for_with_collations(Query *query, List *distinct_cols)
 	}
 	else if (query->groupingSets)
 	{
+		List	   *gsets;
+
 		/*
 		 * If we have grouping sets with expressions, we probably don't have
 		 * uniqueness and analysis would be hard. Punt.
@@ -928,15 +890,17 @@ query_is_distinct_for_with_collations(Query *query, List *distinct_cols)
 
 		/*
 		 * If we have no groupClause (therefore no grouping expressions), we
-		 * might have one or many empty grouping sets. If there's just one,
-		 * then we're returning only one row and are certainly unique. But
-		 * otherwise, we know we're certainly not unique.
+		 * might have one or many empty grouping sets.  If there's just one,
+		 * or if the DISTINCT clause is used on the GROUP BY, then we're
+		 * returning only one row and are certainly unique.  But otherwise, we
+		 * know we're certainly not unique.
 		 */
-		if (list_length(query->groupingSets) == 1 &&
-			((GroupingSet *) linitial(query->groupingSets))->kind == GROUPING_SET_EMPTY)
+		if (query->groupDistinct)
 			return true;
-		else
-			return false;
+
+		gsets = expand_grouping_sets(query->groupingSets, false, -1);
+
+		return (list_length(gsets) == 1);
 	}
 	else
 	{
@@ -1001,7 +965,7 @@ query_is_distinct_for_with_collations(Query *query, List *distinct_cols)
 }
 
 /*
- * distinct_col_search - subroutine for query_is_distinct_for_with_collations
+ * distinct_col_search - subroutine for query_is_distinct_for
  *
  * If colno matches the colno field of an entry in distinct_cols, return a
  * pointer to that entry; else return NULL.  (Ordinarily distinct_cols would
@@ -1068,7 +1032,7 @@ innerrel_is_unique(PlannerInfo *root,
  * A non-NULL extra_clauses indicates that we're checking for self-join and
  * correspondingly dealing with filtered clauses.
  */
-bool
+static bool
 innerrel_is_unique_ext(PlannerInfo *root,
 					   Relids joinrelids,
 					   Relids outerrelids,
@@ -1170,17 +1134,14 @@ innerrel_is_unique_ext(PlannerInfo *root,
 		 *
 		 * However, in normal planning mode, caching this knowledge is totally
 		 * pointless; it won't be queried again, because we build up joinrels
-		 * from smaller to larger.  It is useful in GEQO mode, where the
-		 * knowledge can be carried across successive planning attempts; and
-		 * it's likely to be useful when using join-search plugins, too. Hence
-		 * cache when join_search_private is non-NULL.  (Yeah, that's a hack,
-		 * but it seems reasonable.)
+		 * from smaller to larger.  It's only useful when using GEQO or
+		 * another planner extension that attempts planning multiple times.
 		 *
 		 * Also, allow callers to override that heuristic and force caching;
 		 * that's useful for reduce_unique_semijoins, which calls here before
 		 * the normal join search starts.
 		 */
-		if (force_cache || root->join_search_private)
+		if (force_cache || root->assumeReplanning)
 		{
 			old_context = MemoryContextSwitchTo(root->planner_cxt);
 			innerrel->non_unique_for_rels =

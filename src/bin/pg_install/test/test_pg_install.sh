@@ -7,11 +7,11 @@
 # default 55950) and changes the installation that BINDIR belongs to: run it
 # against a scratch installation only.  Everything it installs is deleted
 # again and removed built-ins are restored.  PG18_PG_CONFIG, if given, is a
-# stock PostgreSQL 18 pg_config used to build a PostgreSQL 18 library for the
+# stock PostgreSQL 19 pg_config used to build a PostgreSQL 19 library for the
 # extension_abi_compat tests.  The C test extension is built with PGXS, so
 # make and a C compiler must be available (set SKIP_BUILD=1 to skip it).
 set -u
-B=$1 W=$2 PG18=${3:-}
+B=$1 W=$2 PG19=${3:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PORT=${TEST_PORT:-55950}
 export PGHOST=127.0.0.1 PGPORT=$PORT PGDATABASE=postgres
@@ -54,7 +54,7 @@ SERVER_OPTS="-p $PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories="
   { cat "$W/server.log"; exit 1; }
 restart() { "$B/pg_ctl" -D "$W/data" -l "$W/server.log" -w -m fast -o "$SERVER_OPTS" restart >/dev/null; }
 cleanup() {
-  for p in pi_sql pi_req pi_hello http pi_hello18; do
+  for p in pi_sql pi_req pi_hello http pi_hello19; do
     PI --delete -y "$p" >/dev/null 2>&1
   done
   PI --restore pg_http >/dev/null 2>&1
@@ -212,7 +212,7 @@ case "$DLSUFFIX" in .so) expect_fail "libraries for another CPU are refused" "is
 fi
 expect_fail "a non-zip file is refused" "not a zip archive" PI "$HERE/pi_sql/extension/pi_sql.control"
 
-# --- C extension built against this installation, and PostgreSQL 18 libraries
+# --- C extension built against this installation, and PostgreSQL 19 libraries
 if [ "${SKIP_BUILD:-}" != 1 ]; then
   rm -rf "$W/src" && cp -r "$HERE/pi_hello" "$W/src"
   expect_ok "--build a C extension" PI --build "$W/src" -o "$W/pkgs/pi_hello.zip"
@@ -236,23 +236,23 @@ if [ "${SKIP_BUILD:-}" != 1 ]; then
   [ ! -e "$LIB/pi_hello$DLSUFFIX" ] && ok "its library was set aside" || bad "its library was set aside"
   expect_ok "delete the removed copy" PI --delete -y pi_hello
 
-  if [ -n "$PG18" ]; then
+  if [ -n "$PG19" ]; then
     rm -rf "$W/src18" && cp -r "$HERE/pi_hello" "$W/src18"
-    expect_ok "--build against PostgreSQL 18" PI --build "$W/src18" --pg-config "$PG18" --name pi_hello18 -o "$W/pkgs/pi_hello18.zip"
-    expect_eq "the package is a PostgreSQL 18 one" "$(PI --info "$W/pkgs/pi_hello18.zip" | sed -n 's/^abi: *//p')" postgresql-18
-    expect_fail "PostgreSQL 18 packages need extension_abi_compat" "extension_abi_compat = 'pg18'" PI "$W/pkgs/pi_hello18.zip"
-    sql "ALTER SYSTEM SET extension_abi_compat = 'pg18'" >/dev/null && sql "SELECT pg_reload_conf()" >/dev/null
+    expect_ok "--build against PostgreSQL 19" PI --build "$W/src18" --pg-config "$PG19" --name pi_hello19 -o "$W/pkgs/pi_hello19.zip"
+    expect_eq "the package is a PostgreSQL 19 one" "$(PI --info "$W/pkgs/pi_hello19.zip" | sed -n 's/^abi: *//p')" postgresql-19
+    expect_fail "PostgreSQL 19 packages need extension_abi_compat" "extension_abi_compat = 'pg19'" PI "$W/pkgs/pi_hello19.zip"
+    sql "ALTER SYSTEM SET extension_abi_compat = 'pg19'" >/dev/null && sql "SELECT pg_reload_conf()" >/dev/null
     sleep 1
-    expect_ok "with extension_abi_compat = pg18 it installs" PI "$W/pkgs/pi_hello18.zip"
-    expect_eq "the PostgreSQL 18 library works" \
-      "$(sql "CREATE EXTENSION pi_hello; SELECT pi_hello('pg18'), (pi_pair(7)).b, pi_first(pi_pair(5)), pi_first(ROW(9, 'x'))")" \
-      "hello, pg18 (built for 18)|pair|5|9"
+    expect_ok "with extension_abi_compat = pg19 it installs" PI "$W/pkgs/pi_hello19.zip"
+    expect_eq "the PostgreSQL 19 library works" \
+      "$(sql "CREATE EXTENSION pi_hello; SELECT pi_hello('pg19'), (pi_pair(7)).b, pi_first(pi_pair(5)), pi_first(ROW(9, 'x'))")" \
+      "hello, pg19 (built for 19)|pair|5|9"
     sql "ALTER SYSTEM RESET extension_abi_compat" >/dev/null && sql "SELECT pg_reload_conf()" >/dev/null
     sleep 1
-    expect_fail "without the setting the server refuses the library" "extension_abi_compat = 'pg18'" \
+    expect_fail "without the setting the server refuses the library" "extension_abi_compat = 'pg19'" \
       "$B/psql" -X -At -v ON_ERROR_STOP=1 -c "LOAD 'pi_hello'"
     sql "DROP EXTENSION pi_hello" >/dev/null
-    expect_ok "delete the PostgreSQL 18 package" PI --delete -y pi_hello18
+    expect_ok "delete the PostgreSQL 19 package" PI --delete -y pi_hello19
   fi
 fi
 

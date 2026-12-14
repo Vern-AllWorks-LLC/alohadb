@@ -31,6 +31,7 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
+#include "storage/subsystems.h"
 #include "utils/guc.h"
 #include "utils/timestamp.h"
 
@@ -43,50 +44,50 @@ char	   *raft_members = NULL;
 int			raft_election_timeout_ms = 1000;
 int			raft_heartbeat_interval_ms = 150;
 
+static void RaftShmemRequest(void *arg);
+static void RaftShmemInit(void *arg);
+
+const ShmemCallbacks RaftShmemCallbacks = {
+	.request_fn = RaftShmemRequest,
+	.init_fn = RaftShmemInit,
+};
+
 /*
- * RaftShmemSize
- *		Compute the amount of shared memory required for Raft state.
+ * RaftShmemRequest
+ *		Register the shared-memory Raft state block.
  */
-Size
-RaftShmemSize(void)
+static void
+RaftShmemRequest(void *arg)
 {
-	return MAXALIGN(sizeof(RaftState));
+	ShmemRequestStruct(.name = "Raft Ctl",
+					   .size = sizeof(RaftState),
+					   .ptr = (void **) &RaftCtl,
+		);
 }
 
 /*
  * RaftShmemInit
- *		Allocate and initialise the shared-memory Raft state block.
- *
- * Called from CreateSharedMemoryAndSemaphores().
+ *		Initialise the shared-memory Raft state block.
  */
-void
-RaftShmemInit(void)
+static void
+RaftShmemInit(void *arg)
 {
-	bool		found;
+	MemSet(RaftCtl, 0, sizeof(RaftState));
 
-	RaftCtl = (RaftState *)
-		ShmemInitStruct("Raft Ctl", RaftShmemSize(), &found);
+	RaftCtl->currentTerm = 0;
+	RaftCtl->votedFor = -1;
+	RaftCtl->commitIndex = InvalidXLogRecPtr;
+	RaftCtl->lastApplied = InvalidXLogRecPtr;
+	RaftCtl->role = RAFT_ROLE_FOLLOWER;
+	RaftCtl->leaderId = -1;
+	RaftCtl->selfNodeId = -1;
+	RaftCtl->numNodes = 0;
+	RaftCtl->lastHeartbeat = 0;
+	RaftCtl->electionTimeoutMs = 0;
+	RaftCtl->initialized = false;
 
-	if (!found)
-	{
-		/* First time through -- zero everything */
-		MemSet(RaftCtl, 0, RaftShmemSize());
-
-		RaftCtl->currentTerm = 0;
-		RaftCtl->votedFor = -1;
-		RaftCtl->commitIndex = InvalidXLogRecPtr;
-		RaftCtl->lastApplied = InvalidXLogRecPtr;
-		RaftCtl->role = RAFT_ROLE_FOLLOWER;
-		RaftCtl->leaderId = -1;
-		RaftCtl->selfNodeId = -1;
-		RaftCtl->numNodes = 0;
-		RaftCtl->lastHeartbeat = 0;
-		RaftCtl->electionTimeoutMs = 0;
-		RaftCtl->initialized = false;
-
-		SpinLockInit(&RaftCtl->mutex);
-		ConditionVariableInit(&RaftCtl->commitCV);
-	}
+	SpinLockInit(&RaftCtl->mutex);
+	ConditionVariableInit(&RaftCtl->commitCV);
 }
 
 /*

@@ -32,6 +32,7 @@
 #include "utils/snapmgr.h"
 
 #include "pg_vault.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_vault",

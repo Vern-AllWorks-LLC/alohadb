@@ -833,6 +833,7 @@ pg_list_branches(PG_FUNCTION_ARGS)
 						   TEXTOID, -1, 0);
 		TupleDescInitEntry(tupdesc, (AttrNumber) 6, "created_at",
 						   TIMESTAMPTZOID, -1, 0);
+		TupleDescFinalize(tupdesc);
 
 		funcctx->attinmeta = TupleDescGetAttInMetadata(tupdesc);
 

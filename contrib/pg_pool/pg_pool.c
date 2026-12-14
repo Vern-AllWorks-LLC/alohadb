@@ -47,6 +47,7 @@
 #include "utils/wait_classes.h"
 
 #include "pg_pool.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_pool",

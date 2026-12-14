@@ -67,6 +67,7 @@
 #include "pg_js.h"
 #include "pg_js_edge.h"
 #include "pg_js_prelude.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(.name = "pg_js",.version = "1.0");
 

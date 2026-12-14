@@ -31,6 +31,7 @@
 #include "utils/snapmgr.h"
 
 #include "pg_ftsearch.h"
+#include "utils/tuplestore.h"
 
 PG_FUNCTION_INFO_V1(search_haversine);
 PG_FUNCTION_INFO_V1(search_nearby);

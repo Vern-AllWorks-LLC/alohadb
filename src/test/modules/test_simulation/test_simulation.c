@@ -34,6 +34,7 @@
 #include "utils/timestamp.h"
 
 #include "test_simulation.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC;
 

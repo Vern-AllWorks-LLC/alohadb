@@ -996,6 +996,8 @@ CREATE INDEX collate_test1_idx3 ON collate_test1 ((b COLLATE "C")); -- this is d
 CREATE INDEX collate_test1_idx4 ON collate_test1 (((b||'foo') COLLATE "POSIX"));
 CREATE INDEX collate_test1_idx5 ON collate_test1 (a COLLATE "C"); -- fail
 ERROR:  collations are not supported by type integer
+LINE 1: CREATE INDEX collate_test1_idx5 ON collate_test1 (a COLLATE ...
+                                                          ^
 CREATE INDEX collate_test1_idx6 ON collate_test1 ((a COLLATE "C")); -- fail
 ERROR:  collations are not supported by type integer
 LINE 1: ...ATE INDEX collate_test1_idx6 ON collate_test1 ((a COLLATE "C...
@@ -1295,6 +1297,14 @@ DROP TABLE test7;
 CREATE COLLATION testcoll_rulesx (provider = icu, locale = '', rules = '!!wrong!!');
 NOTICE:  using standard form "und" for ICU locale ""
 ERROR:  could not open collator for locale "und" with rules "!!wrong!!": U_INVALID_FORMAT_ERROR
+-- strength specified in the rules
+CREATE COLLATION strength_in_rule (provider = icu, locale = 'und', deterministic = false, rules = '[strength 1]');
+SELECT 'a' = 'à' COLLATE strength_in_rule;  -- true because of the rule
+ ?column? 
+----------
+ t
+(1 row)
+
 -- nondeterministic collations
 CREATE COLLATION ctest_det (provider = icu, locale = '', deterministic = true);
 NOTICE:  using standard form "und" for ICU locale ""
@@ -2092,6 +2102,34 @@ DETAIL:  Key (x)=(ABC) already exists.
 CREATE UNIQUE INDEX ON test3ci (x);  -- error
 ERROR:  could not create unique index "test3ci_x_idx"
 DETAIL:  Key (x)=(abc) is duplicated.
+-- ON CONFLICT ON CONSTRAINT must not use an index that differs from the
+-- named constraint's index in collation
+CREATE TABLE test_arbiter_ci (x text, y text);
+ALTER TABLE test_arbiter_ci ADD CONSTRAINT test_arbiter_ci_x_key UNIQUE (x);
+CREATE UNIQUE INDEX test_arbiter_ci_x_ci
+  ON test_arbiter_ci (x COLLATE case_insensitive);
+INSERT INTO test_arbiter_ci VALUES ('abc', 'first');
+INSERT INTO test_arbiter_ci VALUES ('ABC', 'second')
+  ON CONFLICT ON CONSTRAINT test_arbiter_ci_x_key
+  DO UPDATE SET y = excluded.y;  -- error
+ERROR:  duplicate key value violates unique constraint "test_arbiter_ci_x_ci"
+DETAIL:  Key (x)=(ABC) already exists.
+INSERT INTO test_arbiter_ci VALUES ('ABC', 'third')
+  ON CONFLICT ON CONSTRAINT test_arbiter_ci_x_key DO NOTHING;  -- error
+ERROR:  duplicate key value violates unique constraint "test_arbiter_ci_x_ci"
+DETAIL:  Key (x)=(ABC) already exists.
+INSERT INTO test_arbiter_ci VALUES ('ABC', 'fourth')
+  ON CONFLICT ON CONSTRAINT test_arbiter_ci_x_key
+  DO SELECT RETURNING *;  -- error
+ERROR:  duplicate key value violates unique constraint "test_arbiter_ci_x_ci"
+DETAIL:  Key (x)=(ABC) already exists.
+SELECT x, y FROM test_arbiter_ci;
+  x  |   y   
+-----+-------
+ abc | first
+(1 row)
+
+DROP TABLE test_arbiter_ci;
 SELECT string_to_array('ABC,DEF,GHI' COLLATE case_insensitive, ',', 'abc');
  string_to_array 
 -----------------
@@ -2115,13 +2153,13 @@ SET LOCAL enable_hashagg TO off;
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM test1ci
 WHERE x COLLATE case_insensitive IN (SELECT x FROM test3cs);
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
+                               QUERY PLAN                               
+------------------------------------------------------------------------
  Aggregate
    ->  Nested Loop
          ->  Unique
                ->  Sort
-                     Sort Key: ((test3cs.x)::text) COLLATE case_insensitive
+                     Sort Key: test3cs.x COLLATE case_insensitive
                      ->  Index Only Scan using test3cs_x_idx on test3cs
          ->  Index Only Scan using test1ci_x_idx on test1ci
                Index Cond: (x = (test3cs.x)::text)
@@ -2197,6 +2235,64 @@ GROUP BY t2.x ORDER BY t2.x;
  ABC |    10
  def |    10
  ghi |    10
+(4 rows)
+
+ROLLBACK;
+-- Likewise, but with a case-sensitive hashable join operator that is not the
+-- type's default equality operator.  Memoize must use the join operator's
+-- notion of equality for its cache keys.
+BEGIN;
+CREATE FUNCTION test_memoize_byteeq(text, text) RETURNS bool
+  AS $$ BEGIN RETURN $1::bytea = $2::bytea; END $$
+  LANGUAGE plpgsql IMMUTABLE STRICT;
+CREATE FUNCTION test_memoize_bytehash(text) RETURNS int
+  AS $$ SELECT hashtext($1 COLLATE "C") $$
+  LANGUAGE sql IMMUTABLE STRICT;
+CREATE OPERATOR === (LEFTARG = text, RIGHTARG = text,
+  FUNCTION = test_memoize_byteeq, COMMUTATOR = ===, HASHES);
+CREATE OPERATOR CLASS test_memoize_byteops FOR TYPE text USING hash AS
+  OPERATOR 1 === (text, text),
+  FUNCTION 1 test_memoize_bytehash(text);
+CREATE TABLE test_memoize_ci (x text COLLATE case_insensitive);
+INSERT INTO test_memoize_ci SELECT x FROM test3ci, generate_series(1, 10);
+CREATE TABLE test_memoize_ci_inner (x text COLLATE case_insensitive);
+INSERT INTO test_memoize_ci_inner SELECT x FROM test3ci;
+CREATE INDEX ON test_memoize_ci_inner USING hash (x test_memoize_byteops);
+ANALYZE test_memoize_ci, test_memoize_ci_inner;
+SET LOCAL enable_hashjoin TO off;
+SET LOCAL enable_mergejoin TO off;
+SET LOCAL enable_seqscan TO off;
+-- Ensure we get a Memoize plan
+EXPLAIN (COSTS OFF)
+SELECT t1.x COLLATE "C", t2.x COLLATE "C", count(*) FROM test_memoize_ci t1
+  INNER JOIN test_memoize_ci_inner t2 ON t2.x === t1.x
+GROUP BY 1, 2 ORDER BY 1, 2;
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: ((t1.x)::text) COLLATE "C", ((t2.x)::text) COLLATE "C"
+   ->  HashAggregate
+         Group Key: (t1.x)::text, (t2.x)::text
+         ->  Nested Loop
+               ->  Seq Scan on test_memoize_ci t1
+                     Disabled: true
+               ->  Memoize
+                     Cache Key: t1.x
+                     Cache Mode: logical
+                     ->  Index Scan using test_memoize_ci_inner_x_idx on test_memoize_ci_inner t2
+                           Index Cond: (x === t1.x)
+(12 rows)
+
+-- Ensure we get the expected results
+SELECT t1.x COLLATE "C", t2.x COLLATE "C", count(*) FROM test_memoize_ci t1
+  INNER JOIN test_memoize_ci_inner t2 ON t2.x === t1.x
+GROUP BY 1, 2 ORDER BY 1, 2;
+  x  |  x  | count 
+-----+-----+-------
+ ABC | ABC |    10
+ abc | abc |    10
+ def | def |    10
+ ghi | ghi |    10
 (4 rows)
 
 ROLLBACK;
@@ -3197,6 +3293,42 @@ CREATE TABLE test11pk (x text COLLATE case_insensitive PRIMARY KEY);
 CREATE TABLE test11fk (x text COLLATE case_sensitive REFERENCES test11pk (x) ON UPDATE CASCADE ON DELETE CASCADE);  -- error
 ERROR:  foreign key constraint "test11fk_x_fkey" cannot be implemented
 DETAIL:  Key columns "x" of the referencing table and "x" of the referenced table have incompatible collations: "case_sensitive" and "case_insensitive".  If either collation is nondeterministic, then both collations have to be the same.
+-- The referenced index's collation can differ from the column's collation.
+-- Use reversed index columns to exercise the index-to-table column mapping.
+CREATE TABLE fk_collation_pk (id int, x text COLLATE case_insensitive);
+CREATE UNIQUE INDEX fk_collation_idx ON fk_collation_pk (x COLLATE "C", id);
+INSERT INTO fk_collation_pk VALUES (1, 'ABC');
+CREATE TABLE fk_collation_fk (id int, x text COLLATE case_insensitive);
+INSERT INTO fk_collation_fk VALUES (1, 'abc');
+-- Lack of SELECT on the PK table forces per-row validation.
+CREATE ROLE regress_fk_collation;
+GRANT USAGE ON SCHEMA collate_tests TO regress_fk_collation;
+GRANT REFERENCES ON fk_collation_pk TO regress_fk_collation;
+ALTER TABLE fk_collation_fk OWNER TO regress_fk_collation;
+SET ROLE regress_fk_collation;
+ALTER TABLE fk_collation_fk ADD CONSTRAINT fk_collation_fkey
+    FOREIGN KEY (id, x) REFERENCES fk_collation_pk (id, x);
+-- Ordinary DML must also use the column's case-insensitive equality.
+INSERT INTO fk_collation_fk VALUES (1, 'aBc');
+INSERT INTO fk_collation_fk VALUES (2, 'abc'); -- fails
+ERROR:  insert or update on table "fk_collation_fk" violates foreign key constraint "fk_collation_fkey"
+DETAIL:  Key (id, x)=(2, abc) is not present in table "fk_collation_pk".
+RESET ROLE;
+DROP TABLE fk_collation_fk, fk_collation_pk;
+REVOKE USAGE ON SCHEMA collate_tests FROM regress_fk_collation;
+DROP ROLE regress_fk_collation;
+-- Conversely, a case-insensitive index must not make the FK comparison
+-- accept unequal values under the column's deterministic collation.
+CREATE TABLE fk_collation_pk (x text COLLATE "C");
+CREATE UNIQUE INDEX fk_collation_idx ON fk_collation_pk (x COLLATE case_insensitive);
+INSERT INTO fk_collation_pk VALUES ('ABC');
+CREATE TABLE fk_collation_fk (x text COLLATE "C",
+    CONSTRAINT fk_collation_fkey FOREIGN KEY (x) REFERENCES fk_collation_pk (x));
+INSERT INTO fk_collation_fk VALUES ('ABC');
+INSERT INTO fk_collation_fk VALUES ('abc'); -- fails
+ERROR:  insert or update on table "fk_collation_fk" violates foreign key constraint "fk_collation_fkey"
+DETAIL:  Key (x)=(abc) is not present in table "fk_collation_pk".
+DROP TABLE fk_collation_fk, fk_collation_pk;
 -- foreign key actions
 -- Some of the behaviors are most easily visible with a
 -- case-insensitive collation.
@@ -3703,6 +3835,72 @@ RESET enable_partitionwise_aggregate;
 RESET max_parallel_workers_per_gather;
 RESET enable_incremental_sort;
 --
+-- Test for eager aggregation non-deterministic collation bug
+--
+CREATE TABLE eager_agg_t1 (id int, val text COLLATE case_insensitive);
+CREATE TABLE eager_agg_t2 (val text COLLATE case_insensitive);
+INSERT INTO eager_agg_t1 SELECT 1, 'a' FROM generate_series(1, 50);
+INSERT INTO eager_agg_t1 SELECT 1, 'A' FROM generate_series(1, 50);
+INSERT INTO eager_agg_t2 VALUES ('A');
+ANALYZE eager_agg_t1;
+ANALYZE eager_agg_t2;
+-- Ensure that eager aggregation is not used for t1.val due to the
+-- non-deterministic collation.
+EXPLAIN (COSTS OFF)
+SELECT t1.id, count(t1.val)
+  FROM eager_agg_t1 t1
+  JOIN eager_agg_t2 t2 ON t1.val = t2.val COLLATE "C"
+GROUP BY t1.id;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ HashAggregate
+   Group Key: t1.id
+   ->  Nested Loop
+         Join Filter: ((t1.val)::text = (t2.val)::text)
+         ->  Seq Scan on eager_agg_t2 t2
+         ->  Seq Scan on eager_agg_t1 t1
+(6 rows)
+
+-- Ensure it returns 1 row with count = 50
+SELECT t1.id, count(t1.val)
+  FROM eager_agg_t1 t1
+  JOIN eager_agg_t2 t2 ON t1.val = t2.val COLLATE "C"
+GROUP BY t1.id;
+ id | count 
+----+-------
+  1 |    50
+(1 row)
+
+-- Ensure that eager aggregation is not used when grouping by a column with
+-- non-deterministic collation.
+EXPLAIN (COSTS OFF)
+SELECT t1.id, t1.val, count(t1.val)
+  FROM eager_agg_t1 t1
+  JOIN eager_agg_t2 t2 ON t1.val = t2.val COLLATE "C"
+GROUP BY t1.id, t1.val;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ HashAggregate
+   Group Key: t1.id, t1.val
+   ->  Nested Loop
+         Join Filter: ((t1.val)::text = (t2.val)::text)
+         ->  Seq Scan on eager_agg_t2 t2
+         ->  Seq Scan on eager_agg_t1 t1
+(6 rows)
+
+-- Ensure it returns 1 row with count = 50
+SELECT t1.id, t1.val, count(t1.val)
+  FROM eager_agg_t1 t1
+  JOIN eager_agg_t2 t2 ON t1.val = t2.val COLLATE "C"
+GROUP BY t1.id, t1.val;
+ id | val | count 
+----+-----+-------
+  1 | A   |    50
+(1 row)
+
+DROP TABLE eager_agg_t1;
+DROP TABLE eager_agg_t2;
+--
 -- A unique index can prove functional dependency for GROUP BY column
 -- removal only if its per-column collation agrees on equality with
 -- the GROUP BY column's collation.  An index built under a different
@@ -3734,6 +3932,31 @@ SELECT a, b FROM groupby_collation_t GROUP BY a, b ORDER BY a, b;
 (2 rows)
 
 DROP TABLE groupby_collation_t;
+--
+-- An expression that is simplified to one of its inputs must keep its own
+-- collation.
+--
+CREATE TABLE simplify_collation_t (a text COLLATE "C" NOT NULL, b text);
+INSERT INTO simplify_collation_t VALUES ('foo'), ('FOO');
+SELECT count(*) FROM (SELECT COALESCE(a, b COLLATE case_insensitive) FROM simplify_collation_t GROUP BY 1);
+ count 
+-------
+     1
+(1 row)
+
+SELECT count(*) FROM (SELECT CASE WHEN true THEN a ELSE b COLLATE case_insensitive END FROM simplify_collation_t GROUP BY 1);
+ count 
+-------
+     1
+(1 row)
+
+SELECT count(*) FROM (SELECT NULLIF(a, NULL::text COLLATE case_insensitive) FROM simplify_collation_t GROUP BY 1);
+ count 
+-------
+     1
+(1 row)
+
+DROP TABLE simplify_collation_t;
 -- virtual generated columns
 CREATE TABLE t5 (
     a int,

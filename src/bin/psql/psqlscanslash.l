@@ -8,7 +8,7 @@
  *
  * See fe_utils/psqlscan_int.h for additional commentary.
  *
- * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  * IDENTIFICATION
@@ -761,28 +761,6 @@ psql_scan_set_lex_state(PsqlScanState state,
 	state->init_idents_count = lex_state->init_idents_count;
 	memcpy(state->init_idents, lex_state->init_idents,
 		   sizeof(state->init_idents));
-}
-
-/*
- * Fetch current paren nesting depth
- *
- * (These functions are obsolete, and kept around only to avoid API/ABI
- * breakage in the back branches.)
- */
-int
-psql_scan_get_paren_depth(PsqlScanState state)
-{
-	return state->paren_depth;
-}
-
-/*
- * Set paren nesting depth
- */
-void
-psql_scan_set_paren_depth(PsqlScanState state, int depth)
-{
-	Assert(depth >= 0);
-	state->paren_depth = depth;
 }
 
 /*

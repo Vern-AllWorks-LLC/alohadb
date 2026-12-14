@@ -32,6 +32,7 @@
 #include "utils/timestamp.h"
 
 #include "pg_objectstore.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_objectstore",
@@ -287,6 +288,7 @@ objectstore_list(PG_FUNCTION_ARGS)
 	TupleDescInitEntry(tupdesc, (AttrNumber) 2, "size_bytes", INT8OID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "last_modified", TIMESTAMPTZOID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 4, "etag", TEXTOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 
 	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
 	oldcxt = MemoryContextSwitchTo(per_query_ctx);

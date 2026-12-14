@@ -7,9 +7,9 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: pg_test_fsync (PostgreSQL) 18\n"
+"Project-Id-Version: pg_test_fsync (PostgreSQL) 19\n"
 "Report-Msgid-Bugs-To: pgsql-bugs@lists.postgresql.org\n"
-"POT-Creation-Date: 2026-11-03 14:54+0000\n"
+"POT-Creation-Date: 2026-11-03 15:54+0000\n"
 "PO-Revision-Date: 2026-11-04 08:45+0800\n"
 "Last-Translator: Ruohang Feng <rh@vonng.com>\n"
 "Language-Team: Chinese (Simplified) <pgsql-translators@postgresql.org>\n"
@@ -19,22 +19,22 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-#: ../../../src/common/logging.c:279
+#: ../../../src/common/logging.c:293 ../../../src/common/logging.c:295
 #, c-format
 msgid "error: "
 msgstr "错误: "
 
-#: ../../../src/common/logging.c:286
+#: ../../../src/common/logging.c:302 ../../../src/common/logging.c:304
 #, c-format
 msgid "warning: "
 msgstr "警告: "
 
-#: ../../../src/common/logging.c:297
+#: ../../../src/common/logging.c:315 ../../../src/common/logging.c:317
 #, c-format
 msgid "detail: "
 msgstr "详情: "
 
-#: ../../../src/common/logging.c:304
+#: ../../../src/common/logging.c:324 ../../../src/common/logging.c:326
 #, c-format
 msgid "hint: "
 msgstr "提示: "
@@ -71,76 +71,76 @@ msgstr "%13.3f ops/sec  %6.0f usecs/op\n"
 msgid "could not create thread for alarm"
 msgstr "无法创建定时通知线程"
 
-#: pg_test_fsync.c:99
+#: pg_test_fsync.c:98
 #, c-format
 msgid "%s: %m"
 msgstr "%s: %m"
 
-#: pg_test_fsync.c:162
+#: pg_test_fsync.c:161
 #, c-format
 msgid "Usage: %s [-f FILENAME] [-s SECS-PER-TEST]\n"
 msgstr "用法: %s [-f 文件名] [-s 每次测试的秒数]\n"
 
-#: pg_test_fsync.c:188
+#: pg_test_fsync.c:187
 #, c-format
 msgid "invalid argument for option %s"
 msgstr "选项 %s 的参数无效"
 
-#: pg_test_fsync.c:189 pg_test_fsync.c:201 pg_test_fsync.c:210
+#: pg_test_fsync.c:188 pg_test_fsync.c:200 pg_test_fsync.c:209
 #, c-format
 msgid "Try \"%s --help\" for more information."
 msgstr "运行 \"%s --help\" 获取更多信息。"
 
-#: pg_test_fsync.c:195
+#: pg_test_fsync.c:194
 #, c-format
 msgid "%s must be in range %u..%u"
 msgstr "%s 必须位于 %u..%u 的范围内"
 
-#: pg_test_fsync.c:208
+#: pg_test_fsync.c:207
 #, c-format
 msgid "too many command-line arguments (first is \"%s\")"
 msgstr "命令行参数过多（第一个多余参数是 \"%s\"）"
 
-#: pg_test_fsync.c:214
+#: pg_test_fsync.c:213
 #, c-format
 msgid "%u second per test\n"
 msgid_plural "%u seconds per test\n"
 msgstr[0] "每次测试 %u 秒\n"
 
-#: pg_test_fsync.c:219
+#: pg_test_fsync.c:218
 #, c-format
 msgid "O_DIRECT supported on this platform for open_datasync and open_sync.\n"
 msgstr "此平台支持为 open_datasync 和 open_sync 使用 O_DIRECT。\n"
 
-#: pg_test_fsync.c:221
+#: pg_test_fsync.c:220
 #, c-format
 msgid "F_NOCACHE supported on this platform for open_datasync and open_sync.\n"
 msgstr "此平台支持为 open_datasync 和 open_sync 使用 F_NOCACHE。\n"
 
-#: pg_test_fsync.c:223
+#: pg_test_fsync.c:222
 #, c-format
 msgid "Direct I/O is not supported on this platform.\n"
 msgstr "此平台不支持直接 I/O。\n"
 
-#: pg_test_fsync.c:248 pg_test_fsync.c:338 pg_test_fsync.c:360
-#: pg_test_fsync.c:384 pg_test_fsync.c:528 pg_test_fsync.c:540
-#: pg_test_fsync.c:556 pg_test_fsync.c:562 pg_test_fsync.c:584
+#: pg_test_fsync.c:245 pg_test_fsync.c:335 pg_test_fsync.c:357
+#: pg_test_fsync.c:381 pg_test_fsync.c:525 pg_test_fsync.c:537
+#: pg_test_fsync.c:553 pg_test_fsync.c:559 pg_test_fsync.c:581
 msgid "could not open output file"
 msgstr "无法打开输出文件"
 
-#: pg_test_fsync.c:252 pg_test_fsync.c:322 pg_test_fsync.c:347
-#: pg_test_fsync.c:369 pg_test_fsync.c:393 pg_test_fsync.c:432
-#: pg_test_fsync.c:491 pg_test_fsync.c:530 pg_test_fsync.c:558
-#: pg_test_fsync.c:589
+#: pg_test_fsync.c:249 pg_test_fsync.c:319 pg_test_fsync.c:344
+#: pg_test_fsync.c:366 pg_test_fsync.c:390 pg_test_fsync.c:429
+#: pg_test_fsync.c:488 pg_test_fsync.c:527 pg_test_fsync.c:555
+#: pg_test_fsync.c:586
 msgid "write failed"
 msgstr "写入失败"
 
-#: pg_test_fsync.c:256 pg_test_fsync.c:371 pg_test_fsync.c:395
-#: pg_test_fsync.c:532 pg_test_fsync.c:564
+#: pg_test_fsync.c:253 pg_test_fsync.c:368 pg_test_fsync.c:392
+#: pg_test_fsync.c:529 pg_test_fsync.c:561
 msgid "fsync failed"
 msgstr "fsync 失败"
 
-#: pg_test_fsync.c:295
+#: pg_test_fsync.c:292
 #, c-format
 msgid ""
 "\n"
@@ -149,7 +149,7 @@ msgstr ""
 "\n"
 "通过一次 %d kB 的写入比较文件同步方法:\n"
 
-#: pg_test_fsync.c:297
+#: pg_test_fsync.c:294
 #, c-format
 msgid ""
 "\n"
@@ -158,7 +158,7 @@ msgstr ""
 "\n"
 "通过两次 %d kB 的写入比较文件同步方法:\n"
 
-#: pg_test_fsync.c:298
+#: pg_test_fsync.c:295
 #, c-format
 msgid ""
 "(in \"wal_sync_method\" preference order, except fdatasync is Linux's "
@@ -166,16 +166,16 @@ msgid ""
 msgstr ""
 "（按 \"wal_sync_method\" 的优先顺序排列，但 Linux 默认使用 fdatasync）\n"
 
-#: pg_test_fsync.c:309 pg_test_fsync.c:412 pg_test_fsync.c:479
+#: pg_test_fsync.c:306 pg_test_fsync.c:409 pg_test_fsync.c:476
 msgid "n/a*"
 msgstr "n/a*"
 
-#: pg_test_fsync.c:328 pg_test_fsync.c:400 pg_test_fsync.c:438
-#: pg_test_fsync.c:497
+#: pg_test_fsync.c:325 pg_test_fsync.c:397 pg_test_fsync.c:435
+#: pg_test_fsync.c:494
 msgid "n/a"
 msgstr "n/a"
 
-#: pg_test_fsync.c:443
+#: pg_test_fsync.c:440
 #, c-format
 msgid ""
 "* This file system and its mount options do not support direct\n"
@@ -183,7 +183,7 @@ msgid ""
 msgstr ""
 "* 此文件系统及其挂载选项不支持直接 I/O，例如，使用 journaled 模式的 ext4。\n"
 
-#: pg_test_fsync.c:451
+#: pg_test_fsync.c:448
 #, c-format
 msgid ""
 "\n"
@@ -192,7 +192,7 @@ msgstr ""
 "\n"
 "比较不同写入大小情况下的 open_sync:\n"
 
-#: pg_test_fsync.c:452
+#: pg_test_fsync.c:449
 #, c-format
 msgid ""
 "(This is designed to compare the cost of writing 16kB in different write\n"
@@ -201,27 +201,27 @@ msgstr ""
 "（此测试用于比较采用不同单次写入大小时，以 open_sync 写入 16 kB 数据的开"
 "销。）\n"
 
-#: pg_test_fsync.c:455
+#: pg_test_fsync.c:452
 msgid " 1 * 16kB open_sync write"
 msgstr " 1 * 16kB open_sync 写入"
 
-#: pg_test_fsync.c:456
+#: pg_test_fsync.c:453
 msgid " 2 *  8kB open_sync writes"
 msgstr " 2 *  8kB open_sync 写入"
 
-#: pg_test_fsync.c:457
+#: pg_test_fsync.c:454
 msgid " 4 *  4kB open_sync writes"
 msgstr " 4 *  4kB open_sync 写入"
 
-#: pg_test_fsync.c:458
+#: pg_test_fsync.c:455
 msgid " 8 *  2kB open_sync writes"
 msgstr " 8 *  2kB open_sync 写入"
 
-#: pg_test_fsync.c:459
+#: pg_test_fsync.c:456
 msgid "16 *  1kB open_sync writes"
 msgstr "16 *  1kB open_sync 写入"
 
-#: pg_test_fsync.c:513
+#: pg_test_fsync.c:510
 #, c-format
 msgid ""
 "\n"
@@ -230,7 +230,7 @@ msgstr ""
 "\n"
 "测试未用于写入的文件描述符上的 fsync 是否生效:\n"
 
-#: pg_test_fsync.c:514
+#: pg_test_fsync.c:511
 #, c-format
 msgid ""
 "(If the times are similar, fsync() can sync data written on a different\n"
@@ -238,7 +238,7 @@ msgid ""
 msgstr ""
 "（如果耗时相近，说明 fsync() 可以同步通过其他文件描述符写入的数据。）\n"
 
-#: pg_test_fsync.c:579
+#: pg_test_fsync.c:576
 #, c-format
 msgid ""
 "\n"

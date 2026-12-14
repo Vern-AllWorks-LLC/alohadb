@@ -29,6 +29,7 @@
 #include "utils/snapmgr.h"
 
 #include "pg_json_schema.h"
+#include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_json_schema",

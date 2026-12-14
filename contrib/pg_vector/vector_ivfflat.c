@@ -35,6 +35,7 @@
 #include "utils/snapmgr.h"
 
 #include "pg_vector.h"
+#include "utils/tuplestore.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -260,6 +261,7 @@ vector_index_search(PG_FUNCTION_ARGS)
 	tupdesc = CreateTemplateTupleDesc(2);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "entry_id", TEXTOID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 2, "distance", FLOAT8OID, -1, 0);
+	TupleDescFinalize(tupdesc);
 
 	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
 	oldcxt = MemoryContextSwitchTo(per_query_ctx);

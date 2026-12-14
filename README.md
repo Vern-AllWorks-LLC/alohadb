@@ -1,6 +1,6 @@
 # AlohaDB
 
-AlohaDB is an AI-native database built on PostgreSQL 18 (currently based on 18.7). It extends standard PostgreSQL with a suite of purpose-built extensions for modern application development — including real-time change notifications, in-database ML inference, vector search, time-travel queries, columnar storage, GraphQL and REST APIs, and encrypted audit logging. Every feature ships as a standard `CREATE EXTENSION` module, so it composes naturally with the PostgreSQL you already know. All AlohaDB extensions in this repository are MIT-licensed; LLM document extraction, agent memory and natural-language-to-SQL are licensed add-ons (see *AlohaDB Pro* below).
+AlohaDB is an AI-native database built on PostgreSQL 19 (currently based on 19.0). It extends standard PostgreSQL with a suite of purpose-built extensions for modern application development — including real-time change notifications, in-database ML inference, vector search, time-travel queries, columnar storage, GraphQL and REST APIs, and encrypted audit logging. Every feature ships as a standard `CREATE EXTENSION` module, so it composes naturally with the PostgreSQL you already know. All AlohaDB extensions in this repository are MIT-licensed; LLM document extraction, agent memory and natural-language-to-SQL are licensed add-ons (see *AlohaDB Pro* below).
 
 Since 21.0, AlohaDB uses the stock PostgreSQL program and file names (`postgres`, `psql`, `initdb`, `pg_ctl`, `postgresql.conf`, `pg_hba.conf`, ...), and every AlohaDB extension is named `pg_*`, so PostgreSQL tools, drivers, packaging scripts and tutorials work unchanged. Coming from AlohaDB 20.x? See [Names in AlohaDB 21 and upgrading from 20.x](#names-in-alohadb-21-and-upgrading-from-20x).
 
@@ -367,15 +367,9 @@ SELECT * FROM intent_infer('I would like a refund please');
 
 **Use case:** Classify incoming support tickets or documents by intent for routing and analytics.
 
-### `pg_compat19` — PostgreSQL 19 function backports
+### `pg_compat19` — kept for old dumps
 
-Self-contained PostgreSQL 19 SQL additions for the 18.x base: `error_on_null()`, `tid_block()`/`tid_offset()`, `random(min, max)` for date/timestamp/timestamptz, `range_minus_multi()`/`multirange_minus_multi()`, and `uuid` ⇄ `bytea` casts. Drop it before upgrading a cluster to a PostgreSQL 19-based AlohaDB, where these are built in.
-
-```sql
-CREATE EXTENSION pg_compat19;
-SELECT random('2026-01-01'::date, '2026-12-31'::date);
-SELECT * FROM range_minus_multi('[1,10)'::int4range, '[3,5)'::int4range);
-```
+AlohaDB releases based on PostgreSQL 18 shipped this extension with backports of PostgreSQL 19 functions: `error_on_null()`, `tid_block()`/`tid_offset()`, `random(min, max)` for date/timestamp/timestamptz, `range_minus_multi()`/`multirange_minus_multi()` and the `uuid` ⇄ `bytea` casts. They are now built in, so the extension is empty; it still exists so that dumps of databases that had it installed restore.
 
 ## Real-time, Streaming & Queues
 
@@ -1679,11 +1673,11 @@ doc/http.md                       optional documentation
 }
 ```
 
-`abi` is `alohadb-21` for libraries built against AlohaDB 21 or `postgresql-18` for libraries built against stock PostgreSQL 18. Platform names are `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-arm64` and `windows-x86_64`. A package without `lib/` (pure SQL or PL/pgSQL) installs on every platform. Before installing, `pg_install` checks every file against its SHA-256 (this catches corrupt downloads; it does not prove who made the package, so install packages only from sources you trust), refuses files the manifest does not list, paths outside `extension/`, `lib/PLATFORM/` and `doc/`, and `extension/` files that are not the control or script files of the package's own extensions, checks that each library is for this CPU and that its magic block matches the declared ABI, and never overwrites a file that belongs to a built-in extension or another package. Reinstalling the same version needs `--force`; installing a newer version replaces the old one (keep the upgrade scripts in the package so `ALTER EXTENSION ... UPDATE` works) and refuses to drop an extension or library of the old version that is still in use. If an install fails part way (on Windows, for example, a library the server has loaded cannot be replaced), run it again with `--force` after fixing the cause, or remove the package with `--delete`.
+`abi` is `alohadb-NN` (the AlohaDB major version) for libraries built against AlohaDB or `postgresql-19` for libraries built against stock PostgreSQL 19. Platform names are `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-arm64` and `windows-x86_64`. A package without `lib/` (pure SQL or PL/pgSQL) installs on every platform. Before installing, `pg_install` checks every file against its SHA-256 (this catches corrupt downloads; it does not prove who made the package, so install packages only from sources you trust), refuses files the manifest does not list, paths outside `extension/`, `lib/PLATFORM/` and `doc/`, and `extension/` files that are not the control or script files of the package's own extensions, checks that each library is for this CPU and that its magic block matches the declared ABI, and never overwrites a file that belongs to a built-in extension or another package. Reinstalling the same version needs `--force`; installing a newer version replaces the old one (keep the upgrade scripts in the package so `ALTER EXTENSION ... UPDATE` works) and refuses to drop an extension or library of the old version that is still in use. If an install fails part way (on Windows, for example, a library the server has loaded cannot be replaced), run it again with `--force` after fixing the cause, or remove the package with `--delete`.
 
-**Building packages.** `pg_install --build SRCDIR` builds an extension with PGXS (`make USE_PGXS=1`) against this installation and writes `NAME-VERSION-alohadb-21-PLATFORM.zip`; `--build SRCDIR --pg-config /path/to/postgresql-18/bin/pg_config` builds against stock PostgreSQL 18 instead and makes a `postgresql-18` package. `pg_install --pack DIR` packages files you already built, laid out as `extension/`, `lib/` (flat for the current platform, or one directory per platform) and `doc/`. `--name`, `--package-version`, `--abi`, `--platform` and `-o` override the defaults. Build one package per platform, or combine the `lib/PLATFORM/` directories of several builds into one package with `--pack`.
+**Building packages.** `pg_install --build SRCDIR` builds an extension with PGXS (`make USE_PGXS=1`) against this installation and writes `NAME-VERSION-alohadb-NN-PLATFORM.zip`; `--build SRCDIR --pg-config /path/to/postgresql-19/bin/pg_config` builds against stock PostgreSQL 19 instead and makes a `postgresql-19` package. `pg_install --pack DIR` packages files you already built, laid out as `extension/`, `lib/` (flat for the current platform, or one directory per platform) and `doc/`. `--name`, `--package-version`, `--abi`, `--platform` and `-o` override the defaults. Build one package per platform, or combine the `lib/PLATFORM/` directories of several builds into one package with `--pack`.
 
-**PostgreSQL 18 libraries (`extension_abi_compat`).** AlohaDB is built on PostgreSQL 18.7, but it changes some internal structures, so by default the server refuses libraries built for PostgreSQL 18 (`incompatible library ... Server is version 21, library is version 18`). Setting `extension_abi_compat = 'pg18'` (in `postgresql.conf` or with `ALTER SYSTEM`, then reload) also accepts them. Most extensions that add types, functions, operators or foreign data wrappers work this way. Extensions that reach into the executor or planner internals can misbehave or crash the server, and nothing can tell the two kinds apart when the library is loaded, so test such an extension before relying on it; rebuilding it against AlohaDB (`pg_install --build`) is always the safer choice. Libraries that call PostgreSQL functions AlohaDB has removed fail to load with an "undefined symbol" error. Libraries built for other PostgreSQL versions (17, 19, ...) are always refused.
+**PostgreSQL 19 libraries (`extension_abi_compat`).** AlohaDB is built on PostgreSQL 19.0, but it changes some internal structures, so by default the server refuses libraries built for PostgreSQL 19 (`incompatible library ... library is version 19`). Setting `extension_abi_compat = 'pg19'` (in `postgresql.conf` or with `ALTER SYSTEM`, then reload) also accepts them. Most extensions that add types, functions, operators or foreign data wrappers work this way. Extensions that reach into the executor or planner internals can misbehave or crash the server, and nothing can tell the two kinds apart when the library is loaded, so test such an extension before relying on it; rebuilding it against AlohaDB (`pg_install --build`) is always the safer choice. Libraries that call PostgreSQL functions AlohaDB has removed fail to load with an "undefined symbol" error. Libraries built for other PostgreSQL versions (17, 18, ...) are always refused. The old setting value `'pg18'` is still accepted in configuration files but no longer allows anything: PostgreSQL 18 libraries cannot work with a PostgreSQL 19-based server.
 
 **Conflicting extensions.** A few well-known extensions define objects with the same names as part of AlohaDB. `pg_install` refuses to install them, and the server refuses `CREATE EXTENSION` and refuses to load their libraries, while the built-in extension they collide with is installed. Remove the built-in first (`pg_install --remove pg_http`), or do without the third-party extension. When the collision is with the core server, the extension cannot be used with AlohaDB.
 
@@ -1700,7 +1694,7 @@ Installing a package whose extension has the same name as a built-in extension i
 
 ## Building for macOS, Linux & Windows
 
-AlohaDB builds from source with Meson + Ninja (the toolchain PostgreSQL 18 uses), producing the server plus the bundled `pg_*` extensions. Build natively on each OS. A few extensions depend on external native libraries (ONNX Runtime, Apache Arrow, librdkafka, OpenCL/CUDA): the core server builds everywhere, while full extension parity on Windows may require a reduced set.
+AlohaDB builds from source with Meson + Ninja (the toolchain PostgreSQL 19 uses), producing the server plus the bundled `pg_*` extensions. Build natively on each OS. A few extensions depend on external native libraries (ONNX Runtime, Apache Arrow, librdkafka, OpenCL/CUDA): the core server builds everywhere, while full extension parity on Windows may require a reduced set.
 
 ### Linux
 
@@ -1848,6 +1842,15 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### Unreleased — rebased on PostgreSQL 19
+
+- Based on PostgreSQL **19.0** (from 18.7). This is a new PostgreSQL major version: the on-disk catalog format changed, so existing clusters need `al_upgrade` (pg_upgrade) or dump/restore, and extension libraries must be rebuilt.
+- `pg_compat19` is now empty: everything it backported is built in. It is kept so that dumps of databases that used it restore. Before a `pg_upgrade`, `DROP EXTENSION pg_compat19` (its objects would collide with the built-in ones) and re-create it afterwards if wanted.
+- `extension_abi_compat = 'pg19'` replaces `'pg18'`: it allows libraries built for stock PostgreSQL 19. `pg_install` packages use the `postgresql-19` ABI. `'pg18'` is still accepted but allows nothing.
+- The `lirs` buffer eviction strategy and the lock-free buffer mapping table were ported to PostgreSQL 19's buffer manager (64-bit buffer state, no freelist, victim buffers pinned by the strategy).
+- Fixed: Raft replication state in shared memory was never allocated; `replication_mode = 'raft'` now has its shared state.
+- Fixed: `pg_rewind` refused targets with xxHash3 data checksums unless `wal_log_hints` was on.
 
 ### 21.11.0 — December 2026
 
