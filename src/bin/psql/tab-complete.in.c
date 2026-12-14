@@ -3963,7 +3963,7 @@ match_previous_words(int pattern_id,
 			 Matches("CREATE", "OR", "REPLACE", "TRIGGER", MatchAnyN,
 					 "ON", MatchAny))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("NOT DEFERRABLE", "DEFERRABLE", "INITIALLY",
 						  "REFERENCING", "FOR", "WHEN (", "EXECUTE FUNCTION");
 		else
@@ -3979,7 +3979,7 @@ match_previous_words(int pattern_id,
 			 Matches("CREATE", "OR", "REPLACE", "TRIGGER", MatchAnyN,
 					 "INITIALLY", "IMMEDIATE|DEFERRED"))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("REFERENCING", "FOR", "WHEN (", "EXECUTE FUNCTION");
 		else
 			COMPLETE_WITH("REFERENCING", "FOR", "WHEN (", "EXECUTE PROCEDURE");
@@ -4003,7 +4003,7 @@ match_previous_words(int pattern_id,
 			 Matches("CREATE", "OR", "REPLACE", "TRIGGER", MatchAnyN,
 					 "REFERENCING", "OLD", "TABLE", MatchAny))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("NEW TABLE", "FOR", "WHEN (", "EXECUTE FUNCTION");
 		else
 			COMPLETE_WITH("NEW TABLE", "FOR", "WHEN (", "EXECUTE PROCEDURE");
@@ -4017,7 +4017,7 @@ match_previous_words(int pattern_id,
 			 Matches("CREATE", "OR", "REPLACE", "TRIGGER", MatchAnyN,
 					 "REFERENCING", "NEW", "TABLE", MatchAny))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("OLD TABLE", "FOR", "WHEN (", "EXECUTE FUNCTION");
 		else
 			COMPLETE_WITH("OLD TABLE", "FOR", "WHEN (", "EXECUTE PROCEDURE");
@@ -4039,7 +4039,7 @@ match_previous_words(int pattern_id,
 			 Matches("CREATE", "OR", "REPLACE", "TRIGGER", MatchAnyN,
 					 "REFERENCING", "OLD|NEW", "TABLE", MatchAny, "OLD|NEW", "TABLE", MatchAny))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("FOR", "WHEN (", "EXECUTE FUNCTION");
 		else
 			COMPLETE_WITH("FOR", "WHEN (", "EXECUTE PROCEDURE");
@@ -4063,7 +4063,7 @@ match_previous_words(int pattern_id,
 			 Matches("CREATE", "OR", "REPLACE", "TRIGGER", MatchAnyN,
 					 "FOR", "ROW|STATEMENT"))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("WHEN (", "EXECUTE FUNCTION");
 		else
 			COMPLETE_WITH("WHEN (", "EXECUTE PROCEDURE");
@@ -4073,7 +4073,7 @@ match_previous_words(int pattern_id,
 			 Matches("CREATE", "OR", "REPLACE", "TRIGGER", MatchAnyN,
 					 "WHEN", "(*)"))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("EXECUTE FUNCTION");
 		else
 			COMPLETE_WITH("EXECUTE PROCEDURE");
@@ -4088,7 +4088,7 @@ match_previous_words(int pattern_id,
 			 Matches("CREATE", "OR", "REPLACE", "TRIGGER", MatchAnyN,
 					 "EXECUTE"))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("FUNCTION");
 		else
 			COMPLETE_WITH("PROCEDURE");
@@ -4239,14 +4239,14 @@ match_previous_words(int pattern_id,
 	 */
 	else if (Matches("CREATE", "EVENT", "TRIGGER", MatchAny, "ON", MatchAny))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("WHEN TAG IN (", "EXECUTE FUNCTION");
 		else
 			COMPLETE_WITH("WHEN TAG IN (", "EXECUTE PROCEDURE");
 	}
 	else if (Matches("CREATE", "EVENT", "TRIGGER", MatchAnyN, "WHEN|AND", MatchAny, "IN", "(*)"))
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			COMPLETE_WITH("EXECUTE FUNCTION");
 		else
 			COMPLETE_WITH("EXECUTE PROCEDURE");
@@ -5844,7 +5844,7 @@ complete_from_versioned_query(const char *text, int state)
 	const VersionedQuery *vquery = completion_vquery;
 
 	/* Find appropriate array element */
-	while (pset.sversion < vquery->min_server_version)
+	while (pset.sversion_pg < vquery->min_server_version)
 		vquery++;
 	/* Fail completion if server is too old */
 	if (vquery->query == NULL)
@@ -5868,7 +5868,7 @@ complete_from_versioned_schema_query(const char *text, int state)
 	const SchemaQuery *squery = completion_squery;
 
 	/* Find appropriate array element */
-	while (pset.sversion < squery->min_server_version)
+	while (pset.sversion_pg < squery->min_server_version)
 		squery++;
 	/* Fail completion if server is too old */
 	if (squery->catname == NULL)

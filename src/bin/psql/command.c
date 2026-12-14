@@ -27,6 +27,7 @@
 #include "catalog/pg_class_d.h"
 #include "command.h"
 #include "common.h"
+#include "common/alohadb_version.h"
 #include "common/logging.h"
 #include "common/string.h"
 #include "copy.h"
@@ -4592,6 +4593,7 @@ SyncVariables(void)
 	pset.encoding = PQclientEncoding(pset.db);
 	pset.popt.topt.encoding = pset.encoding;
 	pset.sversion = PQserverVersion(pset.db);
+	pset.sversion_pg = alohadb_upstream_version_num(pset.sversion);
 
 	setFmtEncoding(pset.encoding);
 
@@ -6292,7 +6294,7 @@ get_create_object_cmd(EditableObjectType obj_type, Oid oid,
 			 * arbitrary storage parameter reloptions.
 			 */
 			addQueryComment(query, "Get view's definition and details");
-			if (pset.sversion >= 90400)
+			if (pset.sversion_pg >= 90400)
 			{
 				appendPQExpBuffer(query,
 								  "SELECT nspname, relname, relkind, "

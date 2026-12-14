@@ -1,7 +1,7 @@
 #!/bin/bash
 # End-to-end test of pg_install, extension_abi_compat and the conflict list.
 #
-#   test_pg_install.sh BINDIR WORKDIR [PG18_PG_CONFIG]
+#   test_pg_install.sh BINDIR WORKDIR [PG19_PG_CONFIG]
 #
 # Creates a throwaway cluster in WORKDIR (listening on 127.0.0.1:$TEST_PORT,
 # default 55950) and changes the installation that BINDIR belongs to: run it
@@ -185,14 +185,15 @@ fi
 PY3=$(command -v python3 || command -v python || true)
 if [ -n "$PY3" ]; then
 PLATFORM=$(PI --help | sed -n 's/.*platform of a flat lib\/ (default \(.*\))/\1/p')
-"$PY3" - "$W/pkgs" "$PLATFORM" "$DLSUFFIX" <<'PY' && ok "made malicious packages" || bad "made malicious packages"
+ABI="alohadb-$("$B/pg_config" --version | sed 's/^[^0-9]*\([0-9]*\).*/\1/')"
+"$PY3" - "$W/pkgs" "$PLATFORM" "$DLSUFFIX" "$ABI" <<'PY' && ok "made malicious packages" || bad "made malicious packages"
 import sys, zipfile, hashlib, json
 d = sys.argv[1]
 def pkg(name, files, manifest_files=None):
     with zipfile.ZipFile(f"{d}/{name}.zip", "w") as z:
         mf = {p: hashlib.sha256(b).hexdigest() for p, b in (manifest_files or files).items()}
         z.writestr("manifest.json", json.dumps({"format": 1, "name": name, "version": "1.0",
-                                                "abi": "alohadb-21", "files": mf}))
+                                                "abi": sys.argv[4], "files": mf}))
         for p, b in files.items():
             z.writestr(p, b)
 ctl = b"default_version = '1.0'\n"

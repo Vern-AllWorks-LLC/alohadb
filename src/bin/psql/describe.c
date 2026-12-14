@@ -97,7 +97,7 @@ describeAggregates(const char *pattern, bool verbose, bool showSystem)
 					  gettext_noop("Result data type"),
 					  gettext_noop("Argument data types"));
 
-	if (pset.sversion >= 110000)
+	if (pset.sversion_pg >= 110000)
 		appendPQExpBuffer(&buf,
 						  "  pg_catalog.obj_description(p.oid, 'pg_proc') as \"%s\"\n"
 						  "FROM pg_catalog.pg_proc p\n"
@@ -153,7 +153,7 @@ describeAccessMethods(const char *pattern, bool verbose)
 	printQueryOpt myopt = pset.popt;
 	static const bool translate_columns[] = {false, true, false, false};
 
-	if (pset.sversion < 90600)
+	if (pset.sversion_pg < 90600)
 	{
 		char		sverbuf[32];
 
@@ -320,7 +320,7 @@ describeFunctions(const char *functypes, const char *func_pattern,
 		return true;
 	}
 
-	if (showProcedure && pset.sversion < 110000)
+	if (showProcedure && pset.sversion_pg < 110000)
 	{
 		char		sverbuf[32];
 
@@ -334,7 +334,7 @@ describeFunctions(const char *functypes, const char *func_pattern,
 	if (!showAggregate && !showNormal && !showProcedure && !showTrigger && !showWindow)
 	{
 		showAggregate = showNormal = showTrigger = showWindow = true;
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 			showProcedure = true;
 	}
 
@@ -347,7 +347,7 @@ describeFunctions(const char *functypes, const char *func_pattern,
 					  gettext_noop("Schema"),
 					  gettext_noop("Name"));
 
-	if (pset.sversion >= 110000)
+	if (pset.sversion_pg >= 110000)
 		appendPQExpBuffer(&buf,
 						  "  pg_catalog.pg_get_function_result(p.oid) as \"%s\",\n"
 						  "  pg_catalog.pg_get_function_arguments(p.oid) as \"%s\",\n"
@@ -399,7 +399,7 @@ describeFunctions(const char *functypes, const char *func_pattern,
 						  gettext_noop("stable"),
 						  gettext_noop("volatile"),
 						  gettext_noop("Volatility"));
-		if (pset.sversion >= 90600)
+		if (pset.sversion_pg >= 90600)
 			appendPQExpBuffer(&buf,
 							  ",\n CASE\n"
 							  "  WHEN p.proparallel = "
@@ -469,13 +469,13 @@ describeFunctions(const char *functypes, const char *func_pattern,
 				appendPQExpBufferStr(&buf, "WHERE ");
 				have_where = true;
 			}
-			if (pset.sversion >= 110000)
+			if (pset.sversion_pg >= 110000)
 				appendPQExpBufferStr(&buf, "p.prokind <> "
 									 CppAsString2(PROKIND_AGGREGATE) "\n");
 			else
 				appendPQExpBufferStr(&buf, "NOT p.proisagg\n");
 		}
-		if (!showProcedure && pset.sversion >= 110000)
+		if (!showProcedure && pset.sversion_pg >= 110000)
 		{
 			if (have_where)
 				appendPQExpBufferStr(&buf, "      AND ");
@@ -507,7 +507,7 @@ describeFunctions(const char *functypes, const char *func_pattern,
 				appendPQExpBufferStr(&buf, "WHERE ");
 				have_where = true;
 			}
-			if (pset.sversion >= 110000)
+			if (pset.sversion_pg >= 110000)
 				appendPQExpBufferStr(&buf, "p.prokind <> "
 									 CppAsString2(PROKIND_WINDOW) "\n");
 			else
@@ -523,7 +523,7 @@ describeFunctions(const char *functypes, const char *func_pattern,
 		/* Note: at least one of these must be true ... */
 		if (showAggregate)
 		{
-			if (pset.sversion >= 110000)
+			if (pset.sversion_pg >= 110000)
 				appendPQExpBufferStr(&buf, "p.prokind = "
 									 CppAsString2(PROKIND_AGGREGATE) "\n");
 			else
@@ -550,7 +550,7 @@ describeFunctions(const char *functypes, const char *func_pattern,
 		{
 			if (needs_or)
 				appendPQExpBufferStr(&buf, "       OR ");
-			if (pset.sversion >= 110000)
+			if (pset.sversion_pg >= 110000)
 				appendPQExpBufferStr(&buf, "p.prokind = "
 									 CppAsString2(PROKIND_WINDOW) "\n");
 			else
@@ -612,7 +612,7 @@ describeFunctions(const char *functypes, const char *func_pattern,
 
 	myopt.title = _("List of functions");
 	myopt.translate_header = true;
-	if (pset.sversion >= 90600)
+	if (pset.sversion_pg >= 90600)
 	{
 		myopt.translate_columns = translate_columns;
 		myopt.n_translate_columns = lengthof(translate_columns);
@@ -966,7 +966,7 @@ listAllDbs(const char *pattern, bool verbose)
 					  gettext_noop("Name"),
 					  gettext_noop("Owner"),
 					  gettext_noop("Encoding"));
-	if (pset.sversion >= 150000)
+	if (pset.sversion_pg >= 150000)
 		appendPQExpBuffer(&buf,
 						  "  CASE d.datlocprovider "
 						  "WHEN " CppAsString2(COLLPROVIDER_BUILTIN) " THEN 'builtin' "
@@ -983,11 +983,11 @@ listAllDbs(const char *pattern, bool verbose)
 					  "  d.datctype as \"%s\",\n",
 					  gettext_noop("Collate"),
 					  gettext_noop("Ctype"));
-	if (pset.sversion >= 170000)
+	if (pset.sversion_pg >= 170000)
 		appendPQExpBuffer(&buf,
 						  "  d.datlocale as \"%s\",\n",
 						  gettext_noop("Locale"));
-	else if (pset.sversion >= 150000)
+	else if (pset.sversion_pg >= 150000)
 		appendPQExpBuffer(&buf,
 						  "  d.daticulocale as \"%s\",\n",
 						  gettext_noop("Locale"));
@@ -995,7 +995,7 @@ listAllDbs(const char *pattern, bool verbose)
 		appendPQExpBuffer(&buf,
 						  "  NULL as \"%s\",\n",
 						  gettext_noop("Locale"));
-	if (pset.sversion >= 160000)
+	if (pset.sversion_pg >= 160000)
 		appendPQExpBuffer(&buf,
 						  "  d.daticurules as \"%s\",\n",
 						  gettext_noop("ICU Rules"));
@@ -1015,7 +1015,7 @@ listAllDbs(const char *pattern, bool verbose)
 						  "  END as \"%s\""
 						  ",\n  t.spcname as \"%s\""
 						  ",\n  pg_catalog.shobj_description(d.oid, 'pg_database') as \"%s\"",
-						  pset.sversion >= 100000 ? "OR pg_catalog.pg_has_role('pg_read_all_stats', 'USAGE')\n" : "",
+						  pset.sversion_pg >= 100000 ? "OR pg_catalog.pg_has_role('pg_read_all_stats', 'USAGE')\n" : "",
 						  gettext_noop("Size"),
 						  gettext_noop("Tablespace"),
 						  gettext_noop("Description"));
@@ -1108,7 +1108,7 @@ permissionsList(const char *pattern, bool showSystem)
 					  "  ), E'\\n') AS \"%s\"",
 					  gettext_noop("Column privileges"));
 
-	if (pset.sversion >= 90500 && pset.sversion < 100000)
+	if (pset.sversion_pg >= 90500 && pset.sversion_pg < 100000)
 		appendPQExpBuffer(&buf,
 						  ",\n  pg_catalog.array_to_string(ARRAY(\n"
 						  "    SELECT polname\n"
@@ -1139,7 +1139,7 @@ permissionsList(const char *pattern, bool showSystem)
 						  "    AS \"%s\"",
 						  gettext_noop("Policies"));
 
-	if (pset.sversion >= 100000)
+	if (pset.sversion_pg >= 100000)
 		appendPQExpBuffer(&buf,
 						  ",\n  pg_catalog.array_to_string(ARRAY(\n"
 						  "    SELECT polname\n"
@@ -1645,7 +1645,7 @@ describeOneTableDetails(const char *schemaname,
 
 	/* Get general table info */
 	addQueryComment(&buf, "Get general information about one relation");
-	if (pset.sversion >= 120000)
+	if (pset.sversion_pg >= 120000)
 	{
 		appendPQExpBuffer(&buf,
 						  "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, "
@@ -1663,7 +1663,7 @@ describeOneTableDetails(const char *schemaname,
 						   : "''"),
 						  oid);
 	}
-	else if (pset.sversion >= 100000)
+	else if (pset.sversion_pg >= 100000)
 	{
 		appendPQExpBuffer(&buf,
 						  "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, "
@@ -1680,7 +1680,7 @@ describeOneTableDetails(const char *schemaname,
 						   : "''"),
 						  oid);
 	}
-	else if (pset.sversion >= 90500)
+	else if (pset.sversion_pg >= 90500)
 	{
 		appendPQExpBuffer(&buf,
 						  "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, "
@@ -1697,7 +1697,7 @@ describeOneTableDetails(const char *schemaname,
 						   : "''"),
 						  oid);
 	}
-	else if (pset.sversion >= 90400)
+	else if (pset.sversion_pg >= 90400)
 	{
 		appendPQExpBuffer(&buf,
 						  "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, "
@@ -1758,9 +1758,9 @@ describeOneTableDetails(const char *schemaname,
 	tableinfo.reloftype = (strcmp(PQgetvalue(res, 0, 11), "") != 0) ?
 		pg_strdup(PQgetvalue(res, 0, 11)) : NULL;
 	tableinfo.relpersistence = *(PQgetvalue(res, 0, 12));
-	tableinfo.relreplident = (pset.sversion >= 90400) ?
+	tableinfo.relreplident = (pset.sversion_pg >= 90400) ?
 		*(PQgetvalue(res, 0, 13)) : 'd';
-	if (pset.sversion >= 120000)
+	if (pset.sversion_pg >= 120000)
 		tableinfo.relam = PQgetisnull(res, 0, 14) ?
 			NULL : pg_strdup(PQgetvalue(res, 0, 14));
 	else
@@ -1778,7 +1778,7 @@ describeOneTableDetails(const char *schemaname,
 		char	   *footers[3] = {NULL, NULL, NULL};
 
 		addQueryComment(&buf, "Get sequence information");
-		if (pset.sversion >= 100000)
+		if (pset.sversion_pg >= 100000)
 		{
 			appendPQExpBuffer(&buf,
 							  "SELECT pg_catalog.format_type(seqtypid, NULL) AS \"%s\",\n"
@@ -1874,7 +1874,7 @@ describeOneTableDetails(const char *schemaname,
 		PQclear(result);
 
 		/* Print any publications */
-		if (pset.sversion >= 190000)
+		if (pset.sversion_pg >= 190000)
 		{
 			addQueryComment(&buf, "Get publications containing this sequence");
 			appendPQExpBuffer(&buf, "SELECT pubname FROM pg_catalog.pg_publication p"
@@ -1965,12 +1965,12 @@ describeOneTableDetails(const char *schemaname,
 		appendPQExpBufferStr(&buf, ",\n  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n"
 							 "   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation");
 		attcoll_col = cols++;
-		if (pset.sversion >= 100000)
+		if (pset.sversion_pg >= 100000)
 			appendPQExpBufferStr(&buf, ",\n  a.attidentity");
 		else
 			appendPQExpBufferStr(&buf, ",\n  ''::pg_catalog.char AS attidentity");
 		attidentity_col = cols++;
-		if (pset.sversion >= 120000)
+		if (pset.sversion_pg >= 120000)
 			appendPQExpBufferStr(&buf, ",\n  a.attgenerated");
 		else
 			appendPQExpBufferStr(&buf, ",\n  ''::pg_catalog.char AS attgenerated");
@@ -1979,7 +1979,7 @@ describeOneTableDetails(const char *schemaname,
 	if (tableinfo.relkind == RELKIND_INDEX ||
 		tableinfo.relkind == RELKIND_PARTITIONED_INDEX)
 	{
-		if (pset.sversion >= 110000)
+		if (pset.sversion_pg >= 110000)
 		{
 			appendPQExpBuffer(&buf, ",\n  CASE WHEN a.attnum <= (SELECT i.indnkeyatts FROM pg_catalog.pg_index i WHERE i.indexrelid = '%s') THEN '%s' ELSE '%s' END AS is_key",
 							  oid,
@@ -2004,7 +2004,7 @@ describeOneTableDetails(const char *schemaname,
 		attstorage_col = cols++;
 
 		/* compression info, if relevant to relkind */
-		if (pset.sversion >= 140000 &&
+		if (pset.sversion_pg >= 140000 &&
 			!pset.hide_compression &&
 			(tableinfo.relkind == RELKIND_RELATION ||
 			 tableinfo.relkind == RELKIND_PARTITIONED_TABLE ||
@@ -2255,7 +2255,7 @@ describeOneTableDetails(const char *schemaname,
 							 "  pg_catalog.pg_get_expr(c.relpartbound, c.oid),\n  ");
 
 		appendPQExpBufferStr(&buf,
-							 pset.sversion >= 140000 ? "inhdetachpending" :
+							 pset.sversion_pg >= 140000 ? "inhdetachpending" :
 							 "false as inhdetachpending");
 
 		/* If verbose, also request the partition constraint definition */
@@ -2378,12 +2378,12 @@ describeOneTableDetails(const char *schemaname,
 							 CppAsString2(CONSTRAINT_EXCLUSION) ") AND "
 							 "condeferred) AS condeferred,\n");
 
-		if (pset.sversion >= 90400)
+		if (pset.sversion_pg >= 90400)
 			appendPQExpBufferStr(&buf, "i.indisreplident,\n");
 		else
 			appendPQExpBufferStr(&buf, "false AS indisreplident,\n");
 
-		if (pset.sversion >= 150000)
+		if (pset.sversion_pg >= 150000)
 			appendPQExpBufferStr(&buf, "i.indnullsnotdistinct,\n");
 		else
 			appendPQExpBufferStr(&buf, "false AS indnullsnotdistinct,\n");
@@ -2486,12 +2486,12 @@ describeOneTableDetails(const char *schemaname,
 								 "pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),\n  "
 								 "pg_catalog.pg_get_constraintdef(con.oid, true), "
 								 "contype, condeferrable, condeferred");
-			if (pset.sversion >= 90400)
+			if (pset.sversion_pg >= 90400)
 				appendPQExpBufferStr(&buf, ", i.indisreplident");
 			else
 				appendPQExpBufferStr(&buf, ", false AS indisreplident");
 			appendPQExpBufferStr(&buf, ", c2.reltablespace");
-			if (pset.sversion >= 180000)
+			if (pset.sversion_pg >= 180000)
 				appendPQExpBufferStr(&buf, ", con.conperiod");
 			else
 				appendPQExpBufferStr(&buf, ", false AS conperiod");
@@ -2617,7 +2617,7 @@ describeOneTableDetails(const char *schemaname,
 
 		/* Print foreign-key constraints */
 		addQueryComment(&buf, "Get foreign key constraints for this table");
-		if (pset.sversion >= 120000 &&
+		if (pset.sversion_pg >= 120000 &&
 			(tableinfo.ispartition || tableinfo.relkind == RELKIND_PARTITIONED_TABLE))
 		{
 			/*
@@ -2645,7 +2645,7 @@ describeOneTableDetails(const char *schemaname,
 							  "WHERE r.conrelid = '%s' AND r.contype = " CppAsString2(CONSTRAINT_FOREIGN) "\n",
 							  oid);
 
-			if (pset.sversion >= 120000)
+			if (pset.sversion_pg >= 120000)
 				appendPQExpBufferStr(&buf, "     AND conparentid = 0\n");
 			appendPQExpBufferStr(&buf, "ORDER BY conname");
 		}
@@ -2688,7 +2688,7 @@ describeOneTableDetails(const char *schemaname,
 
 		/* print incoming foreign-key references */
 		addQueryComment(&buf, "Get foreign keys referencing this table");
-		if (pset.sversion >= 120000)
+		if (pset.sversion_pg >= 120000)
 		{
 			appendPQExpBuffer(&buf,
 							  "SELECT conname, conrelid::pg_catalog.regclass AS ontable,\n"
@@ -2737,11 +2737,11 @@ describeOneTableDetails(const char *schemaname,
 		PQclear(result);
 
 		/* print any row-level policies */
-		if (pset.sversion >= 90500)
+		if (pset.sversion_pg >= 90500)
 		{
 			addQueryComment(&buf, "Get row-level policies for this table");
 			appendPQExpBufferStr(&buf, "SELECT pol.polname,");
-			if (pset.sversion >= 100000)
+			if (pset.sversion_pg >= 100000)
 				appendPQExpBufferStr(&buf,
 									 " pol.polpermissive,\n");
 			else
@@ -2820,7 +2820,7 @@ describeOneTableDetails(const char *schemaname,
 		}
 
 		/* print any extended statistics */
-		if (pset.sversion >= 140000)
+		if (pset.sversion_pg >= 140000)
 		{
 			addQueryComment(&buf, "Get extended statistics for this table");
 			appendPQExpBuffer(&buf,
@@ -2919,7 +2919,7 @@ describeOneTableDetails(const char *schemaname,
 			}
 			PQclear(result);
 		}
-		else if (pset.sversion >= 100000)
+		else if (pset.sversion_pg >= 100000)
 		{
 			addQueryComment(&buf, "Get extended statistics for this table");
 			appendPQExpBufferStr(&buf,
@@ -2935,7 +2935,7 @@ describeOneTableDetails(const char *schemaname,
 								 "  " CppAsString2(STATS_EXT_DEPENDENCIES) " = any(stxkind) AS deps_enabled,\n"
 								 "  " CppAsString2(STATS_EXT_MCV) " = any(stxkind) AS mcv_enabled,\n");
 
-			if (pset.sversion >= 130000)
+			if (pset.sversion_pg >= 130000)
 				appendPQExpBufferStr(&buf, "  stxstattarget\n");
 			else
 				appendPQExpBufferStr(&buf, "  -1 AS stxstattarget\n");
@@ -3083,10 +3083,10 @@ describeOneTableDetails(const char *schemaname,
 		}
 
 		/* print any publications */
-		if (pset.sversion >= 100000)
+		if (pset.sversion_pg >= 100000)
 		{
 			addQueryComment(&buf, "Get publications that publish this table");
-			if (pset.sversion >= 150000)
+			if (pset.sversion_pg >= 150000)
 			{
 				appendPQExpBuffer(&buf,
 								  "SELECT pubname\n"
@@ -3111,7 +3111,7 @@ describeOneTableDetails(const char *schemaname,
 								  "WHERE pr.prrelid = '%s'\n",
 								  oid, oid, oid);
 
-				if (pset.sversion >= 190000)
+				if (pset.sversion_pg >= 190000)
 				{
 					/*
 					 * Skip entries where this relation appears in the
@@ -3196,7 +3196,7 @@ describeOneTableDetails(const char *schemaname,
 		}
 
 		/* Print publications where the table is in the EXCEPT clause */
-		if (pset.sversion >= 190000)
+		if (pset.sversion_pg >= 190000)
 		{
 			addQueryComment(&buf, "Get publications that exclude this table");
 			appendPQExpBuffer(&buf,
@@ -3364,7 +3364,7 @@ describeOneTableDetails(const char *schemaname,
 		 * unrelated, non-inherited triggers with the same name further up the
 		 * stack, so this is important.)
 		 */
-		if (pset.sversion >= 130000)
+		if (pset.sversion_pg >= 130000)
 			appendPQExpBufferStr(&buf,
 								 "  CASE WHEN t.tgparentid != 0 THEN\n"
 								 "    (SELECT u.tgrelid::pg_catalog.regclass\n"
@@ -3389,7 +3389,7 @@ describeOneTableDetails(const char *schemaname,
 		 * inherited triggers to avoid them being hidden, which is their
 		 * dependence on another trigger.
 		 */
-		if (pset.sversion >= 110000 && pset.sversion < 150000)
+		if (pset.sversion_pg >= 110000 && pset.sversion_pg < 150000)
 			appendPQExpBufferStr(&buf, "(NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D') \n"
 								 "    OR EXISTS (SELECT 1 FROM pg_catalog.pg_depend WHERE objid = t.oid \n"
 								 "        AND refclassid = 'pg_catalog.pg_trigger'::pg_catalog.regclass))");
@@ -3600,7 +3600,7 @@ describeOneTableDetails(const char *schemaname,
 
 		/* print child tables (with additional info if partitions) */
 		addQueryComment(&buf, "Get child tables");
-		if (pset.sversion >= 140000)
+		if (pset.sversion_pg >= 140000)
 			appendPQExpBuffer(&buf,
 							  "SELECT c.oid::pg_catalog.regclass, c.relkind,"
 							  " inhdetachpending,"
@@ -3610,7 +3610,7 @@ describeOneTableDetails(const char *schemaname,
 							  "ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT',"
 							  " c.oid::pg_catalog.regclass::pg_catalog.text;",
 							  oid);
-		else if (pset.sversion >= 100000)
+		else if (pset.sversion_pg >= 100000)
 			appendPQExpBuffer(&buf,
 							  "SELECT c.oid::pg_catalog.regclass, c.relkind,"
 							  " false AS inhdetachpending,"
@@ -3868,7 +3868,7 @@ describeRoles(const char *pattern, bool verbose, bool showSystem)
 	}
 	appendPQExpBufferStr(&buf, "\n, r.rolreplication");
 
-	if (pset.sversion >= 90500)
+	if (pset.sversion_pg >= 90500)
 	{
 		appendPQExpBufferStr(&buf, "\n, r.rolbypassrls");
 	}
@@ -3926,7 +3926,7 @@ describeRoles(const char *pattern, bool verbose, bool showSystem)
 		if (strcmp(PQgetvalue(res, i, (verbose ? 9 : 8)), "t") == 0)
 			add_role_attribute(&buf, _("Replication"));
 
-		if (pset.sversion >= 90500)
+		if (pset.sversion_pg >= 90500)
 			if (strcmp(PQgetvalue(res, i, (verbose ? 10 : 9)), "t") == 0)
 				add_role_attribute(&buf, _("Bypass RLS"));
 
@@ -4070,7 +4070,7 @@ describeRoleGrants(const char *pattern, bool showSystem)
 					  gettext_noop("Role name"),
 					  gettext_noop("Member of"));
 
-	if (pset.sversion >= 160000)
+	if (pset.sversion_pg >= 160000)
 		appendPQExpBufferStr(&buf,
 							 "    CASE WHEN pam.admin_option THEN 'ADMIN' END,\n"
 							 "    CASE WHEN pam.inherit_option THEN 'INHERIT' END,\n"
@@ -4226,7 +4226,7 @@ listTables(const char *tabtypes, const char *pattern, bool verbose, bool showSys
 		 * Access methods exist for tables, materialized views and indexes.
 		 * This has been introduced in PostgreSQL 12 for tables.
 		 */
-		if (pset.sversion >= 120000 && !pset.hide_tableam &&
+		if (pset.sversion_pg >= 120000 && !pset.hide_tableam &&
 			(showTables || showMatViews || showIndexes))
 			appendPQExpBuffer(&buf,
 							  ",\n  am.amname as \"%s\"",
@@ -4243,7 +4243,7 @@ listTables(const char *tabtypes, const char *pattern, bool verbose, bool showSys
 						 "\nFROM pg_catalog.pg_class c"
 						 "\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace");
 
-	if (pset.sversion >= 120000 && !pset.hide_tableam &&
+	if (pset.sversion_pg >= 120000 && !pset.hide_tableam &&
 		(showTables || showMatViews || showIndexes))
 		appendPQExpBufferStr(&buf,
 							 "\n     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam");
@@ -4408,7 +4408,7 @@ listPartitionedTables(const char *reltypes, const char *pattern, bool verbose)
 	/*
 	 * Note: Declarative table partitioning is only supported as of Pg 10.0.
 	 */
-	if (pset.sversion < 100000)
+	if (pset.sversion_pg < 100000)
 	{
 		char		sverbuf[32];
 
@@ -4515,7 +4515,7 @@ listPartitionedTables(const char *reltypes, const char *pattern, bool verbose)
 		appendPQExpBufferStr(&buf,
 							 "\n     LEFT JOIN pg_catalog.pg_am am ON c.relam = am.oid");
 
-		if (pset.sversion < 120000)
+		if (pset.sversion_pg < 120000)
 		{
 			appendPQExpBufferStr(&buf,
 								 ",\n     LATERAL (WITH RECURSIVE d\n"
@@ -4867,7 +4867,7 @@ describeConfigurationParameters(const char *pattern, bool verbose,
 						  ", s.vartype AS \"%s\", s.context AS \"%s\", ",
 						  gettext_noop("Type"),
 						  gettext_noop("Context"));
-		if (pset.sversion >= 150000)
+		if (pset.sversion_pg >= 150000)
 			printACLColumn(&buf, "p.paracl");
 		else
 			appendPQExpBuffer(&buf, "NULL AS \"%s\"",
@@ -4876,7 +4876,7 @@ describeConfigurationParameters(const char *pattern, bool verbose,
 
 	appendPQExpBufferStr(&buf, "\nFROM pg_catalog.pg_settings s\n");
 
-	if (verbose && pset.sversion >= 150000)
+	if (verbose && pset.sversion_pg >= 150000)
 		appendPQExpBufferStr(&buf,
 							 "  LEFT JOIN pg_catalog.pg_parameter_acl p\n"
 							 "  ON pg_catalog.lower(s.name) = p.parname\n");
@@ -4923,7 +4923,7 @@ listEventTriggers(const char *pattern, bool verbose)
 	static const bool translate_columns[] =
 	{false, false, false, true, false, false, false};
 
-	if (pset.sversion < 90300)
+	if (pset.sversion_pg < 90300)
 	{
 		char		sverbuf[32];
 
@@ -5002,7 +5002,7 @@ listExtendedStats(const char *pattern, bool verbose)
 	PGresult   *res;
 	printQueryOpt myopt = pset.popt;
 
-	if (pset.sversion < 100000)
+	if (pset.sversion_pg < 100000)
 	{
 		char		sverbuf[32];
 
@@ -5022,7 +5022,7 @@ listExtendedStats(const char *pattern, bool verbose)
 					  gettext_noop("Schema"),
 					  gettext_noop("Name"));
 
-	if (pset.sversion >= 140000)
+	if (pset.sversion_pg >= 140000)
 		appendPQExpBuffer(&buf,
 						  "pg_catalog.format('%%s FROM %%s', \n"
 						  "  pg_catalog.pg_get_statisticsobjdef_columns(es.oid), \n"
@@ -5051,7 +5051,7 @@ listExtendedStats(const char *pattern, bool verbose)
 	/*
 	 * Include the MCV statistics kind.
 	 */
-	if (pset.sversion >= 120000)
+	if (pset.sversion_pg >= 120000)
 	{
 		appendPQExpBuffer(&buf,
 						  ",\nCASE WHEN " CppAsString2(STATS_EXT_MCV) " = any(es.stxkind) THEN 'defined' \n"
@@ -5241,7 +5241,7 @@ listCollations(const char *pattern, bool verbose, bool showSystem)
 					  gettext_noop("Schema"),
 					  gettext_noop("Name"));
 
-	if (pset.sversion >= 100000)
+	if (pset.sversion_pg >= 100000)
 		appendPQExpBuffer(&buf,
 						  "  CASE c.collprovider "
 						  "WHEN " CppAsString2(COLLPROVIDER_DEFAULT) " THEN 'default' "
@@ -5261,11 +5261,11 @@ listCollations(const char *pattern, bool verbose, bool showSystem)
 					  gettext_noop("Collate"),
 					  gettext_noop("Ctype"));
 
-	if (pset.sversion >= 170000)
+	if (pset.sversion_pg >= 170000)
 		appendPQExpBuffer(&buf,
 						  "  c.colllocale AS \"%s\",\n",
 						  gettext_noop("Locale"));
-	else if (pset.sversion >= 150000)
+	else if (pset.sversion_pg >= 150000)
 		appendPQExpBuffer(&buf,
 						  "  c.colliculocale AS \"%s\",\n",
 						  gettext_noop("Locale"));
@@ -5274,7 +5274,7 @@ listCollations(const char *pattern, bool verbose, bool showSystem)
 						  "  c.collcollate AS \"%s\",\n",
 						  gettext_noop("Locale"));
 
-	if (pset.sversion >= 160000)
+	if (pset.sversion_pg >= 160000)
 		appendPQExpBuffer(&buf,
 						  "  c.collicurules AS \"%s\",\n",
 						  gettext_noop("ICU Rules"));
@@ -5283,7 +5283,7 @@ listCollations(const char *pattern, bool verbose, bool showSystem)
 						  "  NULL AS \"%s\",\n",
 						  gettext_noop("ICU Rules"));
 
-	if (pset.sversion >= 120000)
+	if (pset.sversion_pg >= 120000)
 		appendPQExpBuffer(&buf,
 						  "  CASE WHEN c.collisdeterministic THEN '%s' ELSE '%s' END AS \"%s\"",
 						  gettext_noop("yes"), gettext_noop("no"),
@@ -5397,7 +5397,7 @@ listSchemas(const char *pattern, bool verbose, bool showSystem)
 	myopt.title = _("List of schemas");
 	myopt.translate_header = true;
 
-	if (pattern && pset.sversion >= 150000)
+	if (pattern && pset.sversion_pg >= 150000)
 	{
 		PGresult   *result;
 		int			i;
@@ -6575,7 +6575,7 @@ listPublications(const char *pattern)
 	printQueryOpt myopt = pset.popt;
 	static const bool translate_columns[] = {false, false, false, false, false, false, false, false, false, false};
 
-	if (pset.sversion < 100000)
+	if (pset.sversion_pg < 100000)
 	{
 		char		sverbuf[32];
 
@@ -6596,7 +6596,7 @@ listPublications(const char *pattern)
 					  gettext_noop("Owner"),
 					  gettext_noop("All tables"));
 
-	if (pset.sversion >= 190000)
+	if (pset.sversion_pg >= 190000)
 		appendPQExpBuffer(&buf,
 						  ",\n  puballsequences AS \"%s\"",
 						  gettext_noop("All sequences"));
@@ -6608,11 +6608,11 @@ listPublications(const char *pattern)
 					  gettext_noop("Inserts"),
 					  gettext_noop("Updates"),
 					  gettext_noop("Deletes"));
-	if (pset.sversion >= 110000)
+	if (pset.sversion_pg >= 110000)
 		appendPQExpBuffer(&buf,
 						  ",\n  pubtruncate AS \"%s\"",
 						  gettext_noop("Truncates"));
-	if (pset.sversion >= 180000)
+	if (pset.sversion_pg >= 180000)
 		appendPQExpBuffer(&buf,
 						  ",\n (CASE pubgencols\n"
 						  "    WHEN '%c' THEN 'none'\n"
@@ -6621,7 +6621,7 @@ listPublications(const char *pattern)
 						  PUBLISH_GENCOLS_NONE,
 						  PUBLISH_GENCOLS_STORED,
 						  gettext_noop("Generated columns"));
-	if (pset.sversion >= 130000)
+	if (pset.sversion_pg >= 130000)
 		appendPQExpBuffer(&buf,
 						  ",\n  pubviaroot AS \"%s\"",
 						  gettext_noop("Via root"));
@@ -6722,7 +6722,7 @@ describePublications(const char *pattern)
 	PQExpBufferData title;
 	printTableContent cont;
 
-	if (pset.sversion < 100000)
+	if (pset.sversion_pg < 100000)
 	{
 		char		sverbuf[32];
 
@@ -6732,10 +6732,10 @@ describePublications(const char *pattern)
 		return true;
 	}
 
-	has_pubsequence = (pset.sversion >= 190000);
-	has_pubtruncate = (pset.sversion >= 110000);
-	has_pubgencols = (pset.sversion >= 180000);
-	has_pubviaroot = (pset.sversion >= 130000);
+	has_pubsequence = (pset.sversion_pg >= 190000);
+	has_pubtruncate = (pset.sversion_pg >= 110000);
+	has_pubgencols = (pset.sversion_pg >= 180000);
+	has_pubviaroot = (pset.sversion_pg >= 130000);
 
 	initPQExpBuffer(&buf);
 
@@ -6878,7 +6878,7 @@ describePublications(const char *pattern)
 			/* Get the tables for the specified publication */
 			addQueryComment(&buf, "Get tables published by this publication");
 			appendPQExpBufferStr(&buf, "SELECT n.nspname, c.relname");
-			if (pset.sversion >= 150000)
+			if (pset.sversion_pg >= 150000)
 			{
 				appendPQExpBufferStr(&buf,
 									 ", pg_catalog.pg_get_expr(pr.prqual, c.oid)");
@@ -6903,14 +6903,14 @@ describePublications(const char *pattern)
 							  "  AND c.oid = pr.prrelid\n"
 							  "  AND pr.prpubid = '%s'\n", pubid);
 
-			if (pset.sversion >= 190000)
+			if (pset.sversion_pg >= 190000)
 				appendPQExpBufferStr(&buf, "  AND NOT pr.prexcept\n");
 
 			appendPQExpBufferStr(&buf, "ORDER BY 1,2");
 			if (!addFooterToPublicationDesc(&buf, _("Tables:"), false, &cont))
 				goto error_return;
 
-			if (pset.sversion >= 150000)
+			if (pset.sversion_pg >= 150000)
 			{
 				/* Get the schemas for the specified publication */
 				addQueryComment(&buf, "Get schemas published by this publication");
@@ -6927,7 +6927,7 @@ describePublications(const char *pattern)
 		}
 		else
 		{
-			if (pset.sversion >= 190000)
+			if (pset.sversion_pg >= 190000)
 			{
 				/* Get tables in the EXCEPT clause for this publication */
 				addQueryComment(&buf, "Get tables excluded by this publication");
@@ -6979,7 +6979,7 @@ describeSubscriptions(const char *pattern, bool verbose)
 		false, false, false, false, false, false, false, false, false, false,
 	false, false, false, false, false, false, false};
 
-	if (pset.sversion < 100000)
+	if (pset.sversion_pg < 100000)
 	{
 		char		sverbuf[32];
 
@@ -7005,13 +7005,13 @@ describeSubscriptions(const char *pattern, bool verbose)
 	if (verbose)
 	{
 		/* Binary mode and streaming are only supported in v14 and higher */
-		if (pset.sversion >= 140000)
+		if (pset.sversion_pg >= 140000)
 		{
 			appendPQExpBuffer(&buf,
 							  ", subbinary AS \"%s\"\n",
 							  gettext_noop("Binary"));
 
-			if (pset.sversion >= 160000)
+			if (pset.sversion_pg >= 160000)
 				appendPQExpBuffer(&buf,
 								  ", (CASE substream\n"
 								  "    WHEN " CppAsString2(LOGICALREP_STREAM_OFF) " THEN 'off'\n"
@@ -7026,14 +7026,14 @@ describeSubscriptions(const char *pattern, bool verbose)
 		}
 
 		/* Two_phase and disable_on_error are only supported in v15 and higher */
-		if (pset.sversion >= 150000)
+		if (pset.sversion_pg >= 150000)
 			appendPQExpBuffer(&buf,
 							  ", subtwophasestate AS \"%s\"\n"
 							  ", subdisableonerr AS \"%s\"\n",
 							  gettext_noop("Two-phase commit"),
 							  gettext_noop("Disable on error"));
 
-		if (pset.sversion >= 160000)
+		if (pset.sversion_pg >= 160000)
 			appendPQExpBuffer(&buf,
 							  ", suborigin AS \"%s\"\n"
 							  ", subpasswordrequired AS \"%s\"\n"
@@ -7042,11 +7042,11 @@ describeSubscriptions(const char *pattern, bool verbose)
 							  gettext_noop("Password required"),
 							  gettext_noop("Run as owner?"));
 
-		if (pset.sversion >= 170000)
+		if (pset.sversion_pg >= 170000)
 			appendPQExpBuffer(&buf,
 							  ", subfailover AS \"%s\"\n",
 							  gettext_noop("Failover"));
-		if (pset.sversion >= 190000)
+		if (pset.sversion_pg >= 190000)
 		{
 			appendPQExpBuffer(&buf,
 							  ", (select srvname from pg_catalog.pg_foreign_server where oid=subserver) AS \"%s\"\n",
@@ -7071,13 +7071,13 @@ describeSubscriptions(const char *pattern, bool verbose)
 						  gettext_noop("Synchronous commit"),
 						  gettext_noop("Conninfo"));
 
-		if (pset.sversion >= 190000)
+		if (pset.sversion_pg >= 190000)
 			appendPQExpBuffer(&buf,
 							  ", subwalrcvtimeout AS \"%s\"\n",
 							  gettext_noop("Receiver timeout"));
 
 		/* Skip LSN is only supported in v15 and higher */
-		if (pset.sversion >= 150000)
+		if (pset.sversion_pg >= 150000)
 			appendPQExpBuffer(&buf,
 							  ", subskiplsn AS \"%s\"\n",
 							  gettext_noop("Skip LSN"));

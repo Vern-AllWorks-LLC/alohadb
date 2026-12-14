@@ -9,6 +9,8 @@
 
 #include "postgres_fe.h"
 
+#include "common/alohadb_version.h"
+
 #include "access/multixact.h"
 #include "access/transam.h"
 #include "catalog/pg_am_d.h"
@@ -901,7 +903,7 @@ check_cluster_versions(void)
 				 "9.2");
 
 	/* Only current PG version is supported as a target */
-	if (GET_MAJOR_VERSION(new_cluster.major_version) != GET_MAJOR_VERSION(PG_VERSION_NUM))
+	if (GET_MAJOR_VERSION(new_cluster.major_version) != PG_MAJORVERSION_NUM * 100)
 		pg_fatal("This utility can only upgrade to PostgreSQL version %s.",
 				 PG_MAJORVERSION);
 
@@ -920,6 +922,16 @@ check_cluster_versions(void)
 	if (GET_MAJOR_VERSION(new_cluster.major_version) !=
 		GET_MAJOR_VERSION(new_cluster.bin_version))
 		pg_fatal("New cluster data and binary directories are from different major versions.");
+
+	/*
+	 * AlohaDB: from here on, compare clusters by the PostgreSQL version they
+	 * are based on (AlohaDB 21 is PostgreSQL 18), which is what the
+	 * version-dependent checks and catalog queries below are written for.
+	 */
+	old_cluster.major_version = alohadb_upstream_version_num(old_cluster.major_version);
+	old_cluster.bin_version = alohadb_upstream_version_num(old_cluster.bin_version);
+	new_cluster.major_version = alohadb_upstream_version_num(new_cluster.major_version);
+	new_cluster.bin_version = alohadb_upstream_version_num(new_cluster.bin_version);
 
 	/*
 	 * Since from version 18, newly created database clusters always have

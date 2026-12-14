@@ -22,6 +22,7 @@
 #include "connectdb.h"
 #include "parallel.h"
 #include "pg_backup_archiver.h"
+#include "common/alohadb_version.h"
 #include "pg_backup_db.h"
 #include "pg_backup_utils.h"
 
@@ -41,7 +42,8 @@ _check_database_version(ArchiveHandle *AH)
 		pg_fatal("could not get \"server_version\" from libpq");
 
 	AH->public.remoteVersionStr = pg_strdup(remoteversion_str);
-	AH->public.remoteVersion = remoteversion;
+	/* AlohaDB: compare catalogs by the PostgreSQL version underneath */
+	AH->public.remoteVersion = alohadb_upstream_version_num(remoteversion);
 	if (!AH->archiveRemoteVersion)
 		AH->archiveRemoteVersion = AH->public.remoteVersionStr;
 

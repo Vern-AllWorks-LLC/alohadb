@@ -811,7 +811,14 @@ copy_xact_xlog_xid(void)
 	/* Copy or convert pg_multixact files */
 	Assert(new_cluster.controldata.cat_ver >= MULTIXACT_FORMATCHANGE_CAT_VER);
 	Assert(new_cluster.controldata.cat_ver >= MULTIXACTOFFSET_FORMATCHANGE_CAT_VER);
-	if (old_cluster.controldata.cat_ver >= MULTIXACTOFFSET_FORMATCHANGE_CAT_VER)
+	/*
+	 * AlohaDB: catalog versions of AlohaDB releases based on PostgreSQL 18
+	 * are newer than MULTIXACTOFFSET_FORMATCHANGE_CAT_VER, but their
+	 * multixact files are in the old format, so also check the PostgreSQL
+	 * major version the old cluster is based on.
+	 */
+	if (GET_MAJOR_VERSION(old_cluster.major_version) >= 1900 &&
+		old_cluster.controldata.cat_ver >= MULTIXACTOFFSET_FORMATCHANGE_CAT_VER)
 	{
 		/* No change in multixact format, just copy the files */
 		MultiXactId new_nxtmulti = old_cluster.controldata.chkpnt_nxtmulti;

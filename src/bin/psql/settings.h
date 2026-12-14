@@ -139,6 +139,7 @@ typedef struct _psqlSettings
 								 * loop */
 	bool		cur_cmd_interactive;
 	int			sversion;		/* backend server version */
+	int			sversion_pg;	/* PostgreSQL version it is based on */
 	const char *progname;		/* in case you renamed psql */
 	char	   *inputfile;		/* file being currently processed, if any */
 	uint64		lineno;			/* also for error reporting */

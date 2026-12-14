@@ -7,7 +7,7 @@
  *		extension/<file>			control and SQL script files
  *		lib/<platform>/<file>		shared libraries, one directory per platform
  *		doc/<file>					optional documentation
- * The manifest names the package, its version and its ABI ("alohadb-21"
+ * The manifest names the package, its version and its ABI ("alohadb-22"
  * for libraries built against AlohaDB, "postgresql-19" for libraries built
  * against stock PostgreSQL 19, which the server loads only when
  * extension_abi_compat = 'pg19'), and the SHA-256 of every file.
