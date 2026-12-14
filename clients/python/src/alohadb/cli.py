@@ -716,6 +716,11 @@ def functions_deploy(args: argparse.Namespace) -> int:
         try:
             with conn.transaction():
                 conn.execute(sql)
+                if args.grant:
+                    # only the listed roles may call it (PostgreSQL grants
+                    # EXECUTE on new functions to PUBLIC by default)
+                    conn.execute(f"REVOKE EXECUTE ON FUNCTION {_qi(args.schema)}."
+                                 f"{_qi(_function_ident(name))}(jsonb) FROM PUBLIC")
                 for role in args.grant or []:
                     conn.execute(f"GRANT USAGE ON SCHEMA {_qi(args.schema)} TO {_qi(role)}")
                     conn.execute(f"GRANT EXECUTE ON FUNCTION {_qi(args.schema)}."
@@ -861,7 +866,8 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "deploy":
             p.add_argument("names", nargs="*", help="functions to deploy (default: all)")
             p.add_argument("--grant", action="append", metavar="ROLE",
-                           help="also grant USAGE on the schema and EXECUTE on the function (repeatable)")
+                           help="only this role may call the function: revokes EXECUTE from PUBLIC, grants USAGE on "
+                                "the schema and EXECUTE on the function (repeatable)")
         if name == "invoke":
             p.add_argument("--data", help="request body (JSON, or text)")
             p.add_argument("--method", help="HTTP method (default: POST with --data, else GET)")
