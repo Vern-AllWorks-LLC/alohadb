@@ -6,7 +6,7 @@
 # Creates a throwaway cluster in WORKDIR (listening on 127.0.0.1:$TEST_PORT,
 # default 55950) and changes the installation that BINDIR belongs to: run it
 # against a scratch installation only.  Everything it installs is deleted
-# again and removed built-ins are restored.  PG18_PG_CONFIG, if given, is a
+# again and removed built-ins are restored.  PG19_PG_CONFIG, if given, is a
 # stock PostgreSQL 19 pg_config used to build a PostgreSQL 19 library for the
 # extension_abi_compat tests.  The C test extension is built with PGXS, so
 # make and a C compiler must be available (set SKIP_BUILD=1 to skip it).

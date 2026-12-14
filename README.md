@@ -1730,7 +1730,7 @@ ninja -C builddir install
 ### Windows
 
 ```sql
-:: Visual Studio 2022 + Meson + Ninja (PG18 supports MSVC via Meson)
+:: Visual Studio 2022 + Meson + Ninja (PG19 supports MSVC via Meson)
 git clone https://github.com/Vern-AllWorks-LLC/alohadb.git
 cd alohadb\alohadb-20.0
 meson setup builddir --prefix=C:\alohadb

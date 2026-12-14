@@ -10,7 +10,7 @@
  * type (halfvec/sparsevec/bit opclasses removed), GUCs defined in
  * guc_tables.c, parallel build entry points registered in parallel.c, and a
  * built-in LWLock tranche.  Version-conditional code resolved for the
- * PostgreSQL 18 code base.
+ * PostgreSQL 19 code base.
  */
 #ifndef HNSW_H
 #define HNSW_H

@@ -2500,7 +2500,7 @@ build_package(const char *srcdir, const char *pg_config, const char *name,
 		pg_fatal("unexpected output from \"%s --version\": %s", cfg, line);
 	if (major == PG_VERSION_NUM / 10000)
 		abi = ABI_ALOHADB;
-	else if (major == 18)
+	else if (major == 19)
 		abi = ABI_PG19;
 	else
 		pg_fatal("\"%s\" is for PostgreSQL %d; packages can be built for AlohaDB %s or PostgreSQL 19",
