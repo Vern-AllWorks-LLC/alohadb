@@ -282,7 +282,7 @@ clean_stack(char *stack)
 /*
  * Raise the pending JavaScript exception of e as a SQL error.
  */
-static pg_noreturn void
+pg_noreturn static void
 report_exception(PgJsEntry *e)
 {
 	JSContext  *ctx = e->ctx;

@@ -101,10 +101,14 @@ jobs:
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install meson ninja pkg-config \
-            readline openssl zstd lz4 icu4c curl \
-            libxml2 libpng jpeg-turbo webp \
-            bison flex dylibbundler
+          PKGS="meson ninja pkg-config readline openssl zstd lz4 icu4c curl
+                libxml2 libpng jpeg-turbo webp bison flex dylibbundler"
+          # A dependency (e.g. python@3.15) can fail to link over the runner
+          # image's preinstalled copy; overwrite those links and retry once.
+          if ! brew install $PKGS; then
+            for f in $(brew list --formula); do brew link --overwrite "$f" >/dev/null 2>&1 || true; done
+            brew install $PKGS
+          fi
           # Brew bison/flex are newer than the system versions; put them first
           echo "$(brew --prefix bison)/bin" >> $GITHUB_PATH
           echo "$(brew --prefix flex)/bin"  >> $GITHUB_PATH
