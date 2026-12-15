@@ -757,6 +757,13 @@ decide_file_action(file_entry_t *entry, XLogSegNo last_common_segno)
 	if (strcmp(path, XLOG_CONTROL_FILE) == 0)
 		return FILE_ACTION_NONE;
 
+	/*
+	 * The Raft term and vote belong to the target node: neither copy nor
+	 * remove them (a node's term must never go back).
+	 */
+	if (strcmp(path, "raft.state") == 0 || strcmp(path, "raft.rejoin") == 0)
+		return FILE_ACTION_NONE;
+
 	/* Skip macOS system files */
 	if (strstr(path, ".DS_Store") != NULL)
 		return FILE_ACTION_NONE;

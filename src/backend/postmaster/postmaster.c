@@ -107,6 +107,7 @@
 #include "postmaster/syslogger.h"
 #include "postmaster/walsummarizer.h"
 #include "replication/logicallauncher.h"
+#include "replication/raft.h"
 #include "replication/slotsync.h"
 #include "replication/walsender.h"
 #include "storage/aio_subsys.h"
@@ -396,6 +397,13 @@ static volatile sig_atomic_t pending_pm_shutdown_request;
 static volatile sig_atomic_t pending_pm_fast_shutdown_request;
 static volatile sig_atomic_t pending_pm_immediate_shutdown_request;
 
+/*
+ * Raft: a shutdown that restarts the server as a standby (see
+ * RaftRequestRejoin()).  A shutdown request from outside cancels the restart.
+ */
+static bool RaftRejoinPending = false;
+static volatile sig_atomic_t raft_rejoin_cancel = false;
+
 /* event multiplexing object */
 static WaitEventSet *pm_wait_set;
 
@@ -435,6 +443,7 @@ static void HandleFatalError(QuitSignalReason reason, bool consider_sigabrt);
 static void LogChildExit(int lev, const char *procname,
 						 int pid, int exitstatus);
 static void PostmasterStateMachine(void);
+static void PostmasterReinitialize(void);
 static void UpdatePMState(PMState newState);
 
 pg_noreturn static void ExitPostmaster(int status);
@@ -933,6 +942,9 @@ PostmasterMain(int argc, char *argv[])
 	 * before any modules had a chance to take the background worker slots.
 	 */
 	ApplyLauncherRegister();
+
+	/* With replication_mode = 'raft', the Raft worker. */
+	RaftRegisterWorker();
 
 	/*
 	 * Register the shared memory needs of all core subsystems.
@@ -2084,6 +2096,7 @@ process_pm_reload_request(void)
 static void
 handle_pm_shutdown_request_signal(SIGNAL_ARGS)
 {
+	raft_rejoin_cancel = true;
 	switch (postgres_signal_arg)
 	{
 		case SIGTERM:
@@ -2114,6 +2127,12 @@ process_pm_shutdown_request(void)
 			(errmsg_internal("postmaster received shutdown request signal")));
 
 	pending_pm_shutdown_request = false;
+
+	if (raft_rejoin_cancel)
+	{
+		raft_rejoin_cancel = false;
+		RaftRejoinPending = false;
+	}
 
 	/*
 	 * If more than one shutdown request signal arrived since the last server
@@ -2193,7 +2212,8 @@ process_pm_shutdown_request(void)
 			/* Report status */
 			AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STOPPING);
 #ifdef USE_SYSTEMD
-			sd_notify(0, "STOPPING=1");
+			if (!RaftRejoinPending)
+				sd_notify(0, "STOPPING=1");
 #endif
 
 			if (pmState == PM_STARTUP || pmState == PM_RECOVERY)
@@ -3205,6 +3225,20 @@ PostmasterStateMachine(void)
 	 * EOF on its input pipe, which happens when there are no more upstream
 	 * processes.
 	 */
+	if (RaftRejoinPending && Shutdown > NoShutdown &&
+		Shutdown < ImmediateShutdown && pmState == PM_NO_CHILDREN)
+	{
+		/* Raft: rewind (after a clean shutdown only) and start again */
+		RaftRejoinPending = false;
+		if (!FatalError)
+			RaftPostmasterRejoin();
+		Shutdown = NoShutdown;
+		connsAllowed = true;
+		AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STARTING);
+		PostmasterReinitialize();
+		return;
+	}
+
 	if (Shutdown > NoShutdown && pmState == PM_NO_CHILDREN)
 	{
 		if (FatalError)
@@ -3251,46 +3285,54 @@ PostmasterStateMachine(void)
 	 * to exit, then reset shmem and start the startup process.
 	 */
 	if (FatalError && pmState == PM_NO_CHILDREN)
-	{
-		ereport(LOG,
-				(errmsg("all server processes terminated; reinitializing")));
+		PostmasterReinitialize();
+}
 
-		/* remove leftover temporary files after a crash */
-		if (remove_temp_files_after_crash)
-			RemovePgTempFiles();
+/*
+ * All children are gone: reset shared memory and start the startup process.
+ * Used after a crash, and by Raft to restart the server as a standby.
+ */
+static void
+PostmasterReinitialize(void)
+{
+	ereport(LOG,
+			(errmsg("all server processes terminated; reinitializing")));
 
-		/* allow background workers to immediately restart */
-		ResetBackgroundWorkerCrashTimes();
+	/* remove leftover temporary files after a crash */
+	if (FatalError && remove_temp_files_after_crash)
+		RemovePgTempFiles();
 
-		shmem_exit(1);
+	/* allow background workers to immediately restart */
+	ResetBackgroundWorkerCrashTimes();
 
-		/* re-read control file into local memory */
-		LocalProcessControlFile(true);
+	shmem_exit(1);
 
-		/*
-		 * Re-initialize shared memory and semaphores.  Note: We don't call
-		 * RegisterBuiltinShmemCallbacks(), we keep the old registrations.  In
-		 * order to re-register structs in extensions, we'd need to reload
-		 * shared preload libraries, and we don't want to do that.
-		 */
-		ResetShmemAllocator();
-		ShmemCallRequestCallbacks();
-		CreateSharedMemoryAndSemaphores();
+	/* re-read control file into local memory */
+	LocalProcessControlFile(true);
 
-		UpdatePMState(PM_STARTUP);
+	/*
+	 * Re-initialize shared memory and semaphores.  Note: We don't call
+	 * RegisterBuiltinShmemCallbacks(), we keep the old registrations.  In
+	 * order to re-register structs in extensions, we'd need to reload
+	 * shared preload libraries, and we don't want to do that.
+	 */
+	ResetShmemAllocator();
+	ShmemCallRequestCallbacks();
+	CreateSharedMemoryAndSemaphores();
 
-		/* Make sure we can perform I/O while starting up. */
-		maybe_start_io_workers();
+	UpdatePMState(PM_STARTUP);
 
-		StartupPMChild = StartChildProcess(B_STARTUP);
-		Assert(StartupPMChild != NULL);
-		StartupStatus = STARTUP_RUNNING;
-		/* crash recovery started, reset SIGKILL flag */
-		AbortStartTime = 0;
+	/* Make sure we can perform I/O while starting up. */
+	maybe_start_io_workers();
 
-		/* start accepting server socket connection events again */
-		ConfigurePostmasterWaitSet(true);
-	}
+	StartupPMChild = StartChildProcess(B_STARTUP);
+	Assert(StartupPMChild != NULL);
+	StartupStatus = STARTUP_RUNNING;
+	/* crash recovery started, reset SIGKILL flag */
+	AbortStartTime = 0;
+
+	/* start accepting server socket connection events again */
+	ConfigurePostmasterWaitSet(true);
 }
 
 static const char *
@@ -3946,6 +3988,18 @@ process_pm_pmsignal(void)
 	if (request_state_update)
 	{
 		PostmasterStateMachine();
+	}
+
+	/* Raft: restart as a standby (fast shutdown, rewind, start again) */
+	if (CheckPostmasterSignal(PMSIGNAL_RAFT_REJOIN) &&
+		Shutdown == NoShutdown && !FatalError && RaftRejoinRequested() &&
+		(pmState == PM_RUN || pmState == PM_HOT_STANDBY ||
+		 pmState == PM_RECOVERY || pmState == PM_STARTUP))
+	{
+		RaftRejoinPending = true;
+		pending_pm_fast_shutdown_request = true;
+		pending_pm_shutdown_request = true;
+		SetLatch(MyLatch);
 	}
 
 	if (StartupPMChild != NULL &&

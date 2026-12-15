@@ -1,17 +1,27 @@
 /*-------------------------------------------------------------------------
  *
  * raft.h
- *	  Raft consensus protocol for synchronous WAL replication.
+ *	  Raft consensus for WAL streaming replication.
  *
- * This module implements Raft-based synchronous replication on top of
- * PostgreSQL's existing WAL infrastructure.  WAL records serve as the
- * Raft log entries; commitment requires a majority of cluster members
- * to have flushed a given LSN before the leader acknowledges the write.
+ * With replication_mode = 'raft', the nodes listed in raft_members elect a
+ * leader with the Raft protocol.  The leader is the only primary; every other
+ * node is a hot standby that streams WAL from it.  The WAL is the Raft log:
+ * the "term" of a WAL position is its timeline ID (a leader elected in term T
+ * promotes to timeline T), and a commit is acknowledged only after a majority
+ * of the nodes have flushed it (quorum synchronous replication).  A node whose
+ * WAL diverged from the leader's history, or a leader that lost its majority,
+ * restarts itself as a standby, rewinding its data directory first when
+ * needed.
  *
- * Portions Copyright (c) 2025, PostgreSQL Global Development Group
+ * The election and heartbeat traffic is carried by the RAFT_RPC replication
+ * command; the per-node worker that sends it lives in the pg_raft module
+ * (it needs libpq).  This file declares the core side: shared state, the
+ * persistent term/vote, the RPC handler, and the hooks used by recovery,
+ * synchronous replication and the postmaster.
  *
- * IDENTIFICATION
- *		src/include/replication/raft.h
+ * Portions Copyright (c) 2025-2026, AlohaDB
+ *
+ * src/include/replication/raft.h
  *
  *-------------------------------------------------------------------------
  */
@@ -19,38 +29,34 @@
 #define _RAFT_H
 
 #include "access/xlogdefs.h"
-#include "storage/condition_variable.h"
+#include "datatype/timestamp.h"
+#include "replication/syncrep.h"
 #include "storage/lwlock.h"
-#include "storage/shmem.h"
+#include "storage/procnumber.h"
 #include "storage/spin.h"
 #include "utils/guc.h"
-#include "utils/timestamp.h"
 
-/*
- * Maximum number of nodes in a Raft cluster.
- * This sets an upper bound on the shared-memory array dimensions.
- */
-#define RAFT_MAX_NODES			7
-
-/*
- * Maximum length of a host string in a Raft node configuration.
- */
+#define RAFT_MAX_NODES			9
 #define RAFT_MAX_HOST_LEN		256
 
-/*
- * Raft RPC message types, sent as the first byte in a CopyData message
- * when replication_mode = 'raft'.
- */
-#define RAFT_MSG_APPEND_ENTRIES		'A'
-#define RAFT_MSG_APPEND_ENTRIES_REPLY	'a'
-#define RAFT_MSG_REQUEST_VOTE		'V'
-#define RAFT_MSG_REQUEST_VOTE_REPLY	'v'
-#define RAFT_MSG_HEARTBEAT			'H'
+/* term and vote, in the data directory (not copied by base backups) */
+#define RAFT_STATE_FILE			"raft.state"
 
-/* ----------------------------------------------------------------
- *		Raft role enumeration
- * ----------------------------------------------------------------
+/* physical replication slot (and application_name) of each node */
+#define RAFT_NODE_NAME_PREFIX	"raft_node_"
+
+/*
+ * On followers: keeps the WAL that the members still need (per the leader),
+ * so that whichever node is elected next can still serve it.
  */
+#define RAFT_RETAIN_SLOT		"raft_retain"
+
+typedef enum ReplicationMode
+{
+	REPLICATION_MODE_STREAMING = 0,
+	REPLICATION_MODE_RAFT
+} ReplicationMode;
+
 typedef enum RaftRole
 {
 	RAFT_ROLE_FOLLOWER = 0,
@@ -58,193 +64,129 @@ typedef enum RaftRole
 	RAFT_ROLE_LEADER
 } RaftRole;
 
-/* ----------------------------------------------------------------
- *		Replication mode enumeration (for the GUC)
- * ----------------------------------------------------------------
- */
-typedef enum ReplicationMode
+typedef struct RaftMember
 {
-	REPLICATION_MODE_STREAMING = 0,
-	REPLICATION_MODE_RAFT
-} ReplicationMode;
+	int			id;
+	char		host[RAFT_MAX_HOST_LEN];
+	int			port;
+} RaftMember;
 
-/* ----------------------------------------------------------------
- *		Per-node configuration
- * ----------------------------------------------------------------
- */
-typedef struct RaftNodeConfig
+/* What the worker last learned about a peer (for monitoring) */
+typedef struct RaftPeerStatus
 {
-	int			node_id;					/* unique node identifier (1-based) */
-	char		host[RAFT_MAX_HOST_LEN];	/* hostname or IP */
-	int			port;						/* port number */
-} RaftNodeConfig;
+	TimestampTz last_contact;	/* last successful RPC reply */
+	TimeLineID	tli;			/* peer's last WAL position, as reported */
+	XLogRecPtr	lsn;
+	bool		reachable;
+	char		last_error[128];
+} RaftPeerStatus;
 
-/* ----------------------------------------------------------------
- *		Per-peer tracking (leader-side)
- *
- * The leader maintains one of these for each peer.  nextIndex and
- * matchIndex follow the Raft paper exactly.
- * ----------------------------------------------------------------
- */
-typedef struct RaftPeerState
+typedef struct RaftShared
 {
-	XLogRecPtr	nextIndex;		/* next log entry to send to this peer */
-	XLogRecPtr	matchIndex;		/* highest LSN known replicated on peer */
-	bool		voteGranted;	/* did this peer grant us its vote? */
-} RaftPeerState;
+	/*
+	 * "lock" serializes changes of term/voted_for together with the write of
+	 * the state file; "mutex" protects every field for short reads/writes.
+	 */
+	LWLock		lock;
+	slock_t		mutex;
 
-/* ----------------------------------------------------------------
- *		Raft shared-memory state
- *
- * One instance in shared memory, protected by RaftLock (an LWLock)
- * and the embedded spinlock for hot-path fields.
- * ----------------------------------------------------------------
- */
-typedef struct RaftState
-{
-	/* ------- persistent state (on all servers) ------- */
-	uint64		currentTerm;		/* latest term this server has seen */
-	int			votedFor;			/* node_id voted for in current term,
-									 * or -1 if none */
+	uint64		term;			/* persistent */
+	int			voted_for;		/* persistent; 0 = none */
 
-	/* ------- volatile state (on all servers) ------- */
-	XLogRecPtr	commitIndex;		/* highest LSN known to be committed */
-	XLogRecPtr	lastApplied;		/* highest LSN applied to state machine */
-	RaftRole	role;				/* current role */
-	int			leaderId;			/* node_id of current leader, or -1 */
+	RaftRole	role;
+	int			leader_id;		/* 0 = unknown */
+	uint64		leader_gen;		/* bumped when leader_id changes */
+	TimestampTz leader_contact; /* last heartbeat from a valid leader */
+	TimestampTz started_at;
 
-	/* ------- volatile state (on leaders) ------- */
-	RaftPeerState peers[RAFT_MAX_NODES];
+	/* set by the heartbeat handler, acted on by the worker */
+	bool		diverged;		/* our WAL is not on the leader's history */
+	bool		stale_primary;	/* we are a primary but another node leads */
 
-	/* ------- cluster membership ------- */
-	int			selfNodeId;			/* this node's id */
-	int			numNodes;			/* number of nodes in cluster */
-	RaftNodeConfig nodes[RAFT_MAX_NODES];
+	/* oldest WAL some member still needs, from the leader's heartbeats */
+	XLogRecPtr	retain_lsn;
+	XLogRecPtr	leader_lsn;		/* the leader's flushed WAL, ditto */
 
-	/* ------- election timer ------- */
-	TimestampTz lastHeartbeat;		/* last time we received a heartbeat or
-									 * granted a vote */
-	int			electionTimeoutMs;	/* randomised election timeout */
+	/* leader: the term we won and promote to (timeline = term) */
+	uint64		promote_term;
+	TimeLineID	promoted_tli;	/* set by the startup process */
 
-	/* ------- synchronisation primitives ------- */
-	slock_t		mutex;				/* protects hot-path fields */
-	ConditionVariable commitCV;		/* signalled when commitIndex advances */
+	/* rejoin request for the postmaster */
+	bool		rejoin_requested;
+	int			rejoin_source;	/* node to rewind from, 0 = none */
+	char		rejoin_reason[128];
 
-	/* ------- state flags ------- */
-	bool		initialized;		/* set after first-time init */
-} RaftState;
+	ProcNumber	worker_procno;	/* to wake the worker, or INVALID */
+	pid_t		worker_pid;
 
-/* ----------------------------------------------------------------
- *		Global pointer (set during shmem init)
- * ----------------------------------------------------------------
- */
-extern PGDLLIMPORT RaftState *RaftCtl;
+	RaftPeerStatus peers[RAFT_MAX_NODES];	/* by position in raft_members */
+} RaftShared;
 
-/* ----------------------------------------------------------------
- *		GUC variables
- * ----------------------------------------------------------------
- */
+extern PGDLLIMPORT RaftShared *RaftCtl;
+
+/* GUCs */
 extern PGDLLIMPORT int replication_mode;
+extern PGDLLIMPORT int raft_node_id;
 extern PGDLLIMPORT char *raft_members;
+extern PGDLLIMPORT char *raft_conninfo;
 extern PGDLLIMPORT int raft_election_timeout_ms;
 extern PGDLLIMPORT int raft_heartbeat_interval_ms;
 
-/* ----------------------------------------------------------------
- *		raft.c  --  core state machine
- * ----------------------------------------------------------------
- */
-extern void RaftInit(void);
-extern void RaftBecomeFollower(uint64 term, int leaderId);
-extern void RaftBecomeCandidate(void);
-extern void RaftBecomeLeader(void);
-extern bool RaftIsLeader(void);
-extern void RaftAdvanceCommitIndex(void);
-extern int	RaftQuorumSize(void);
-extern void RaftResetElectionTimer(void);
-extern bool RaftElectionTimedOut(void);
-extern void RaftTick(void);
+#define RaftEnabled() (replication_mode == REPLICATION_MODE_RAFT)
 
-/* ----------------------------------------------------------------
- *		raft_log.c  --  Raft log backed by WAL
- * ----------------------------------------------------------------
- */
-extern XLogRecPtr RaftLogGetLastLSN(void);
-extern uint64 RaftLogGetTermForLSN(XLogRecPtr lsn);
-extern void RaftLogRecordTermStart(XLogRecPtr lsn, uint64 term);
-extern bool RaftLogIsCommitted(XLogRecPtr lsn);
-extern void RaftLogMarkCommitted(XLogRecPtr lsn);
-extern void RaftLogUpdateMatchIndex(int peerId, XLogRecPtr lsn);
-extern XLogRecPtr RaftLogGetMatchIndex(int peerId);
+/* membership (from raft_members) */
+extern int	RaftNumMembers(void);
+extern const RaftMember *RaftMemberAt(int index);
+extern const RaftMember *RaftMemberById(int id);
+extern int	RaftMemberIndex(int id);
+extern int	RaftQuorum(void);
+extern char *RaftNodeConnInfo(int id, bool for_rewind);
 
-/* ----------------------------------------------------------------
- *		raft_rpc.c  --  Raft RPC message handling
- * ----------------------------------------------------------------
- */
+/* persistent state */
+extern void RaftSetTerm(uint64 term, int voted_for);
+extern bool RaftStartElection(uint64 *term);
 
-/*
- * AppendEntries RPC (leader -> follower)
- */
-typedef struct RaftAppendEntriesMsg
-{
-	uint64		term;			/* leader's term */
-	int			leaderId;		/* so follower can redirect clients */
-	XLogRecPtr	prevLogLSN;		/* LSN of log entry immediately preceding
-								 * new ones */
-	uint64		prevLogTerm;	/* term of prevLogLSN entry */
-	XLogRecPtr	leaderCommit;	/* leader's commitIndex */
-	XLogRecPtr	entriesEndLSN;	/* end LSN of WAL data included */
-} RaftAppendEntriesMsg;
+/* WAL position as a Raft log position */
+extern void RaftGetLastLog(TimeLineID *tli, XLogRecPtr *lsn);
+extern int	RaftLogCompare(TimeLineID tli1, XLogRecPtr lsn1,
+						   TimeLineID tli2, XLogRecPtr lsn2);
+extern char *RaftHistoryString(void);
+extern bool RaftDivergedFrom(const char *history, TimeLineID tli,
+							 XLogRecPtr lsn);
 
-/*
- * AppendEntries RPC reply (follower -> leader)
- */
-typedef struct RaftAppendEntriesReply
-{
-	uint64		term;			/* follower's currentTerm */
-	bool		success;		/* true if follower contained entry matching
-								 * prevLogLSN and prevLogTerm */
-	XLogRecPtr	matchIndex;		/* highest LSN stored by follower */
-} RaftAppendEntriesReply;
+/* RPC handler (walsender, RAFT_RPC command) */
+extern char *RaftHandleRpc(const char *request);
+extern void RaftSetLeaderHint(int leader);
 
-/*
- * RequestVote RPC (candidate -> all)
- */
-typedef struct RaftRequestVoteMsg
-{
-	uint64		term;			/* candidate's term */
-	int			candidateId;	/* candidate requesting vote */
-	XLogRecPtr	lastLogLSN;		/* LSN of candidate's last log entry */
-	uint64		lastLogTerm;	/* term of candidate's last log entry */
-} RaftRequestVoteMsg;
+/* recovery hooks */
+extern char *RaftLeaderConnInfo(void);
+extern const char *RaftSlotName(void);
+extern void RaftCheckLeaderChange(void);
+extern bool RaftPromotionAllowed(TimeLineID newestTLI);
+extern TimeLineID RaftPromotionTLI(void);
 
-/*
- * RequestVote RPC reply
- */
-typedef struct RaftRequestVoteReply
-{
-	uint64		term;			/* voter's currentTerm */
-	bool		voteGranted;	/* true if candidate received vote */
-} RaftRequestVoteReply;
+/* leader-side replication slots */
+extern void RaftEnsureLeaderSlots(void);
+extern void RaftDropNodeSlots(void);
+extern XLogRecPtr RaftLeaderRetainLSN(void);
+extern void RaftUpdateRetainSlot(XLogRecPtr lsn);
+extern void RaftDropRetainSlot(void);
 
-extern void RaftSendAppendEntries(int peerId);
-extern void RaftSendRequestVote(int peerId);
-extern void RaftHandleAppendEntries(RaftAppendEntriesMsg *msg);
-extern void RaftHandleAppendEntriesReply(int peerId,
-										 RaftAppendEntriesReply *reply);
-extern void RaftHandleRequestVote(RaftRequestVoteMsg *msg);
-extern void RaftHandleRequestVoteReply(int peerId,
-									   RaftRequestVoteReply *reply);
-extern void RaftProcessMessage(const char *buf, int len);
-extern void RaftBroadcastHeartbeat(void);
+/* synchronous replication: quorum of the members */
+extern SyncRepConfigData *RaftSyncRepConfig(void);
 
-/* ----------------------------------------------------------------
- *		raft_config.c  --  cluster membership
- * ----------------------------------------------------------------
- */
-extern void RaftParseMembers(const char *memberstr);
+/* restart as a standby */
+extern void RaftRequestRejoin(int source, bool clone, const char *reason);
+extern bool RaftRejoinRequested(void);
+extern void RaftPostmasterRejoin(void);
+
+/* worker */
+extern void RaftRegisterWorker(void);
+pg_noreturn extern void RaftWorkerMain(Datum main_arg);
+extern void RaftWakeWorker(void);
+
+/* GUC hooks */
 extern bool RaftCheckMembersGUC(char **newval, void **extra, GucSource source);
 extern void RaftAssignMembersGUC(const char *newval, void *extra);
-extern int	RaftGetNodeId(void);
-extern const RaftNodeConfig *RaftGetNodeConfig(int nodeId);
 
 #endif							/* _RAFT_H */

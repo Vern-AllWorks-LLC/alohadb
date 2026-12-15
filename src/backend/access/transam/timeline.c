@@ -40,6 +40,7 @@
 #include "access/xlogarchive.h"
 #include "access/xlogdefs.h"
 #include "pgstat.h"
+#include "replication/raft.h"
 #include "storage/fd.h"
 #include "utils/wait_event.h"
 
@@ -284,6 +285,28 @@ findNewestTimeLine(TimeLineID startTLI)
 			/* doesn't exist, assume we're done */
 			break;
 		}
+	}
+
+	/*
+	 * With Raft, timeline IDs are terms and need not be consecutive: also
+	 * look for newer history files in pg_wal.
+	 */
+	if (RaftEnabled())
+	{
+		DIR		   *dir = AllocateDir(XLOGDIR);
+		struct dirent *de;
+
+		while ((de = ReadDir(dir, XLOGDIR)) != NULL)
+		{
+			unsigned int tli;
+			char		tail[16];
+
+			if (strlen(de->d_name) == 16 &&
+				sscanf(de->d_name, "%08X%15s", &tli, tail) == 2 &&
+				strcmp(tail, ".history") == 0 && tli > newestTLI)
+				newestTLI = tli;
+		}
+		FreeDir(dir);
 	}
 
 	return newestTLI;

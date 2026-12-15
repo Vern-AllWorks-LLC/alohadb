@@ -258,4 +258,94 @@ Start one standby and the `INSERT` returns at once.
 
 Functions and programs used: `pg_create_physical_replication_slot(name)`, `pg_drop_replication_slot(name)`, `pg_promote()`, `pg_is_in_recovery()`, `pg_reload_conf()`, the views `pg_stat_replication`, `pg_replication_slots` and `pg_stat_activity`, and `bin/pg_basebackup`, `bin/pg_rewind`, `bin/pg_ctl`.
 
-About `replication_mode = 'raft'` and the `raft_*` settings: they are accepted by AlohaDB 22.1, but in this release they do not change replication behaviour. There is no leader election, no automatic failover and no Raft commit quorum; commits wait only as set by `synchronous_standby_names`. Leave `replication_mode` at its default, `streaming`, and use the setup above.
+## Automatic failover with Raft
+
+The setup above fails over by hand. With `replication_mode = 'raft'` the servers do it themselves:
+
+- they elect a leader (the primary) with the Raft protocol;
+- a commit waits until a majority of them has flushed it;
+- when the leader fails, the others elect and promote a new one;
+- a former leader comes back as a standby, rewinding itself first if it has WAL the new leader does not.
+
+Use three servers to survive one failure, five to survive two (at most 9).
+
+### Set it up
+
+1. On the first server (`db1`), create a role for the members to use. Allow it in `pg_hba.conf` on all servers for `replication` and for the `postgres` database:
+
+   ```sql
+   CREATE ROLE raft LOGIN REPLICATION PASSWORD '...';
+   -- what pg_rewind needs on the source
+   GRANT EXECUTE ON FUNCTION pg_ls_dir(text, boolean, boolean) TO raft;
+   GRANT EXECUTE ON FUNCTION pg_stat_file(text, boolean) TO raft;
+   GRANT EXECUTE ON FUNCTION pg_read_binary_file(text) TO raft;
+   GRANT EXECUTE ON FUNCTION pg_read_binary_file(text, bigint, bigint, boolean) TO raft;
+   ```
+
+   Put the password in the `.pgpass` file of the operating-system user that runs the server, not in `raft_conninfo`: `raft_conninfo` appears in the command lines of `pg_rewind` and `pg_basebackup`.
+
+2. Add to `postgresql.conf` on `db1`:
+
+   ```
+   replication_mode = raft
+   raft_members = '1=db1:5432,2=db2:5432,3=db3:5432'
+   raft_node_id = 1
+   raft_conninfo = 'user=raft sslmode=verify-full'
+   max_slot_wal_keep_size = 10GB     # optional, see below
+   ```
+
+   Restart it. With Raft every server starts as a standby, so `db1` waits read-only until there is a majority.
+
+3. Clone the other servers from it and give each its own `raft_node_id`:
+
+   ```sh
+   pg_basebackup -h db1 -U raft -D /var/lib/alohadb/data -X stream -c fast
+   sed -i 's/^raft_node_id = .*/raft_node_id = 2/' /var/lib/alohadb/data/postgresql.conf
+   pg_ctl -D /var/lib/alohadb/data start
+   ```
+
+   Do not use `-R`: a Raft server finds its leader itself.
+
+Within a few election timeouts one server is elected and promoted. Check with the optional `pg_raft` extension (create it on the leader; it replicates):
+
+```sql
+CREATE EXTENSION pg_raft;
+SELECT * FROM pg_raft_status();
+--  node_id | role   | term | leader_id | voted_for | timeline | wal_lsn    | members
+--        1 | leader |    2 |         1 |         1 |        2 | 0/3000148  |       3
+SELECT node_id, is_leader, reachable, timeline, wal_lsn, last_error FROM pg_raft_members;
+```
+
+Clients find the leader with a multi-host connection string:
+
+```
+host=db1,db2,db3 target_session_attrs=read-write
+```
+
+### What happens when
+
+- **The leader stops or is cut off.** The followers stop hearing its heartbeats (sent every `raft_heartbeat_interval_ms`). After a random wait of one to two `raft_election_timeout_ms`, one of them asks the others for their votes. It gets a vote only from members whose WAL is not more recent than its own, so the new leader has every acknowledged commit. It is promoted to a new timeline whose number is its term. The other followers switch to it.
+- **The old leader is still running but cut off from the others.** It has heard from no majority for `raft_election_timeout_ms`, so it restarts itself as a standby. Commits that were waiting for the majority are not reported as successful: their sessions end with "The transaction has already committed locally, but might not have been replicated". Treat those as unknown, as with any failover.
+- **A former leader comes back.** If its WAL is still on the new leader's timeline history, it simply follows. If not (it had commits no one else got), it shuts down, rewinds its data directory against the leader with `pg_rewind`, and starts again as a follower. If the rewind is impossible (for example because its own older WAL is already recycled), it copies the leader's data directory with `pg_basebackup` instead. Its own `postgresql.conf`, `pg_hba.conf` and other top-level files are kept. The copy needs no tablespaces; with tablespaces, rebuild the node yourself.
+- **A follower is far behind.** The leader keeps a replication slot for every follower (`raft_node_<id>`). Every follower keeps a slot `raft_retain` at the oldest position any member still needs, so a newly elected leader still has that WAL. A follower that makes no progress for two minutes while the leader is ahead copies the leader's data directory.
+- **A majority is down.** No leader can be elected, and the remaining servers stay read-only standbys. Nothing is lost: when enough members are back, they elect a leader.
+
+### Things to know
+
+- `synchronous_standby_names`, `standby.signal`, `primary_conninfo` and `primary_slot_name` are not used. The commit quorum is fixed at a majority of `raft_members`. A transaction may ask for less (`SET synchronous_commit = local`); such commits can be lost in a failover.
+- `pg_promote()` and `pg_ctl promote` are refused: only an elected leader is promoted.
+- Each member keeps a replication connection to every other member for elections and heartbeats (application name `raft_rpc_<id>`). With *n* members, allow `max_wal_senders` of at least 2 × (*n* − 1) plus what else you use.
+- Slots keep WAL for members that are down. Set `max_slot_wal_keep_size` so that a long-dead member cannot fill the disk. A member whose slot was invalidated copies the leader's data directory when it comes back.
+- Reads on a leader that has just been cut off can be up to one election timeout stale; writes are never acknowledged without a majority.
+- `raft_members` and `raft_node_id` need a restart. To replace a member, change the setting on one server at a time and restart it, waiting for a leader after each. Never change two members at once.
+- Timeline numbers are terms, so they can skip numbers (2, 3, 5, ...). Each election adds a timeline history file in `pg_wal`.
+- The term and vote are in `raft.state` in the data directory. Base backups and `pg_rewind` leave it alone; do not copy it between servers.
+
+| Setting | Default | Change needs | Meaning |
+|---|---|---|---|
+| `replication_mode` | `streaming` | restart | `raft` turns all of this on |
+| `raft_members` | `''` | restart | `id=host:port,...` of every member, the same everywhere |
+| `raft_node_id` | `0` | restart | this server's id in `raft_members` |
+| `raft_conninfo` | `''` | reload | connection options to reach the other members (`user`, `sslmode`, ...) |
+| `raft_election_timeout_ms` | `5000` | reload | how long without a leader before an election (randomized up to twice this) |
+| `raft_heartbeat_interval_ms` | `500` | reload | leader heartbeat interval |

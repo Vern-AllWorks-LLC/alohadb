@@ -23,5 +23,5 @@ Step-by-step setup for the AlohaDB 22 features that need more than a database co
 
 ## Operations and security
 
-- [High availability with streaming replication](replication.md): standbys, commit quorum, failover.
+- [High availability with streaming replication](replication.md): standbys, commit quorum, failover by hand or automatic with Raft.
 - [TLS, audit logging and secrets](security-tls-audit-vault.md): post-quantum TLS, `pg_postquantum`, `pg_audit`, `pg_vault`, xxHash3 checksums.

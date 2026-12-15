@@ -585,15 +585,6 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 					XLogWalRcvSendReply(false, false, false);
 
 					/*
-					 * If Raft mode is enabled, drive the Raft state
-					 * machine on the follower side.  This checks the
-					 * election timeout and processes any pending state
-					 * transitions.
-					 */
-					if (replication_mode == REPLICATION_MODE_RAFT)
-						RaftTick();
-
-					/*
 					 * If we've written some records, flush them to disk and
 					 * let the startup process and primary server know about
 					 * them.
@@ -833,56 +824,82 @@ WalRcvWaitForStartPosition(XLogRecPtr *startpoint, TimeLineID *startpointTLI)
  * (inclusive) from the server.
  */
 static void
+WalRcvFetchTimeLineHistoryFile(TimeLineID tli)
+{
+	/* there's no history file for timeline 1 */
+	if (tli != 1 && !existsTimeLineHistory(tli))
+	{
+		char	   *fname;
+		char	   *content;
+		int			len;
+		char		expectedfname[MAXFNAMELEN];
+
+		ereport(LOG,
+				(errmsg("fetching timeline history file for timeline %u from primary server",
+						tli)));
+
+		walrcv_readtimelinehistoryfile(wrconn, tli, &fname, &content, &len);
+
+		/*
+		 * Check that the filename on the primary matches what we
+		 * calculated ourselves. This is just a sanity check, it should
+		 * always match.
+		 */
+		TLHistoryFileName(expectedfname, tli);
+		if (strcmp(fname, expectedfname) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROTOCOL_VIOLATION),
+					 errmsg_internal("primary reported unexpected file name for timeline history file of timeline %u",
+									 tli)));
+
+		/*
+		 * Write the file to pg_wal.
+		 */
+		writeTimeLineHistoryFile(tli, content, len);
+
+		/*
+		 * Mark the streamed history file as ready for archiving if
+		 * archive_mode is always.
+		 */
+		if (XLogArchiveMode != ARCHIVE_MODE_ALWAYS)
+			XLogArchiveForceDone(fname);
+		else
+			XLogArchiveNotify(fname);
+
+		pfree(fname);
+		pfree(content);
+	}
+}
+
+static void
 WalRcvFetchTimeLineHistoryFiles(TimeLineID first, TimeLineID last)
 {
 	TimeLineID	tli;
 
-	for (tli = first; tli <= last; tli++)
+	/*
+	 * With Raft, timeline IDs are terms and may have gaps: fetch the
+	 * primary's history and then only the timelines it lists.
+	 */
+	if (RaftEnabled())
 	{
-		/* there's no history file for timeline 1 */
-		if (tli != 1 && !existsTimeLineHistory(tli))
+		List	   *hist;
+		ListCell   *lc;
+
+		WalRcvFetchTimeLineHistoryFile(last);
+		hist = readTimeLineHistory(last);
+		foreach(lc, hist)
 		{
-			char	   *fname;
-			char	   *content;
-			int			len;
-			char		expectedfname[MAXFNAMELEN];
+			TimeLineHistoryEntry *e = lfirst(lc);
 
-			ereport(LOG,
-					(errmsg("fetching timeline history file for timeline %u from primary server",
-							tli)));
-
-			walrcv_readtimelinehistoryfile(wrconn, tli, &fname, &content, &len);
-
-			/*
-			 * Check that the filename on the primary matches what we
-			 * calculated ourselves. This is just a sanity check, it should
-			 * always match.
-			 */
-			TLHistoryFileName(expectedfname, tli);
-			if (strcmp(fname, expectedfname) != 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_PROTOCOL_VIOLATION),
-						 errmsg_internal("primary reported unexpected file name for timeline history file of timeline %u",
-										 tli)));
-
-			/*
-			 * Write the file to pg_wal.
-			 */
-			writeTimeLineHistoryFile(tli, content, len);
-
-			/*
-			 * Mark the streamed history file as ready for archiving if
-			 * archive_mode is always.
-			 */
-			if (XLogArchiveMode != ARCHIVE_MODE_ALWAYS)
-				XLogArchiveForceDone(fname);
-			else
-				XLogArchiveNotify(fname);
-
-			pfree(fname);
-			pfree(content);
+			if (e->tli >= first && e->tli < last)
+				WalRcvFetchTimeLineHistoryFile(e->tli);
 		}
+		list_free_deep(hist);
+		return;
 	}
+
+	for (tli = first; tli <= last; tli++)
+		WalRcvFetchTimeLineHistoryFile(tli);
 }
 
 /*
@@ -987,40 +1004,6 @@ XLogWalRcvProcessMsg(unsigned char type, char *buf, Size len, TimeLineID tli)
 					XLogWalRcvSendReply(true, false, false);
 				break;
 			}
-		/*
-		 * Raft protocol messages.  When running in Raft mode, the leader
-		 * (walsender) may send AppendEntries, RequestVote, or Heartbeat
-		 * messages interleaved with normal WAL data.
-		 */
-		case RAFT_MSG_APPEND_ENTRIES:
-		case RAFT_MSG_APPEND_ENTRIES_REPLY:
-		case RAFT_MSG_REQUEST_VOTE:
-		case RAFT_MSG_REQUEST_VOTE_REPLY:
-		case RAFT_MSG_HEARTBEAT:
-			if (replication_mode == REPLICATION_MODE_RAFT)
-			{
-				/*
-				 * Reconstruct the full Raft message with the type byte
-				 * included, then hand it off to the dispatcher.
-				 */
-				char	   *raftbuf = palloc(len + 1);
-
-				raftbuf[0] = (char) type;
-				if (len > 0)
-					memcpy(raftbuf + 1, buf, len);
-
-				RaftProcessMessage(raftbuf, len + 1);
-				pfree(raftbuf);
-			}
-			else
-			{
-				ereport(ERROR,
-						(errcode(ERRCODE_PROTOCOL_VIOLATION),
-						 errmsg_internal("received Raft message type %d but replication_mode is not 'raft'",
-										 type)));
-			}
-			break;
-
 		default:
 			ereport(ERROR,
 					(errcode(ERRCODE_PROTOCOL_VIOLATION),

@@ -78,6 +78,7 @@
 #include "common/int.h"
 #include "miscadmin.h"
 #include "pgstat.h"
+#include "replication/raft.h"
 #include "replication/syncrep.h"
 #include "replication/walsender.h"
 #include "replication/walsender_private.h"
@@ -91,7 +92,12 @@
 char	   *SyncRepStandbyNames;
 
 #define SyncStandbysDefined() \
-	(SyncRepStandbyNames != NULL && SyncRepStandbyNames[0] != '\0')
+	(RaftEnabled() ? RaftSyncRepConfig() != NULL : \
+	 (SyncRepStandbyNames != NULL && SyncRepStandbyNames[0] != '\0'))
+
+/* with replication_mode = 'raft', a majority of the members */
+#define ActiveSyncRepConfig \
+	(RaftEnabled() ? RaftSyncRepConfig() : SyncRepConfig)
 
 static bool announce_next_takeover = true;
 
@@ -533,7 +539,7 @@ SyncRepReleaseWaiters(void)
 	{
 		announce_next_takeover = false;
 
-		if (SyncRepConfig->syncrep_method == SYNC_REP_PRIORITY)
+		if (ActiveSyncRepConfig->syncrep_method == SYNC_REP_PRIORITY)
 			ereport(LOG,
 					(errmsg("standby \"%s\" is now a synchronous standby with priority %d",
 							application_name, MyWalSnd->sync_standby_priority)));
@@ -607,7 +613,7 @@ SyncRepGetSyncRecPtr(XLogRecPtr *writePtr, XLogRecPtr *flushPtr,
 	*am_sync = false;
 
 	/* Quick out if not even configured to be synchronous */
-	if (SyncRepConfig == NULL)
+	if (ActiveSyncRepConfig == NULL)
 		return false;
 
 	/* Get standbys that are considered as synchronous at this moment */
@@ -628,7 +634,7 @@ SyncRepGetSyncRecPtr(XLogRecPtr *writePtr, XLogRecPtr *flushPtr,
 	 * not enough synchronous standbys.
 	 */
 	if (!(*am_sync) ||
-		num_standbys < SyncRepConfig->num_sync)
+		num_standbys < ActiveSyncRepConfig->num_sync)
 	{
 		pfree(sync_standbys);
 		return false;
@@ -647,7 +653,7 @@ SyncRepGetSyncRecPtr(XLogRecPtr *writePtr, XLogRecPtr *flushPtr,
 	 * we can use SyncRepGetOldestSyncRecPtr() to calculate the synced
 	 * positions even in a quorum-based sync replication.
 	 */
-	if (SyncRepConfig->syncrep_method == SYNC_REP_PRIORITY)
+	if (ActiveSyncRepConfig->syncrep_method == SYNC_REP_PRIORITY)
 	{
 		SyncRepGetOldestSyncRecPtr(writePtr, flushPtr, applyPtr,
 								   sync_standbys, num_standbys);
@@ -656,7 +662,7 @@ SyncRepGetSyncRecPtr(XLogRecPtr *writePtr, XLogRecPtr *flushPtr,
 	{
 		SyncRepGetNthLatestSyncRecPtr(writePtr, flushPtr, applyPtr,
 									  sync_standbys, num_standbys,
-									  SyncRepConfig->num_sync);
+									  ActiveSyncRepConfig->num_sync);
 	}
 
 	pfree(sync_standbys);
@@ -770,7 +776,7 @@ SyncRepGetCandidateStandbys(SyncRepStandbyData **standbys)
 	*standbys = palloc_array(SyncRepStandbyData, max_wal_senders);
 
 	/* Quick exit if sync replication is not requested */
-	if (SyncRepConfig == NULL)
+	if (ActiveSyncRepConfig == NULL)
 		return 0;
 
 	/* Collect raw data from shared memory */
@@ -822,14 +828,14 @@ SyncRepGetCandidateStandbys(SyncRepStandbyData **standbys)
 	 * have too many candidates then return only the num_sync ones of highest
 	 * priority.
 	 */
-	if (SyncRepConfig->syncrep_method == SYNC_REP_PRIORITY &&
-		n > SyncRepConfig->num_sync)
+	if (ActiveSyncRepConfig->syncrep_method == SYNC_REP_PRIORITY &&
+		n > ActiveSyncRepConfig->num_sync)
 	{
 		/* Sort by priority ... */
 		qsort(*standbys, n, sizeof(SyncRepStandbyData),
 			  standby_priority_comparator);
 		/* ... then report just the first num_sync ones */
-		n = SyncRepConfig->num_sync;
+		n = ActiveSyncRepConfig->num_sync;
 	}
 
 	return n;
@@ -879,11 +885,11 @@ SyncRepGetStandbyPriority(void)
 	if (am_cascading_walsender)
 		return 0;
 
-	if (!SyncStandbysDefined() || SyncRepConfig == NULL)
+	if (!SyncStandbysDefined() || ActiveSyncRepConfig == NULL)
 		return 0;
 
-	standby_name = SyncRepConfig->member_names;
-	for (priority = 1; priority <= SyncRepConfig->nmembers; priority++)
+	standby_name = ActiveSyncRepConfig->member_names;
+	for (priority = 1; priority <= ActiveSyncRepConfig->nmembers; priority++)
 	{
 		if (pg_strcasecmp(standby_name, application_name) == 0 ||
 			strcmp(standby_name, "*") == 0)
@@ -901,7 +907,7 @@ SyncRepGetStandbyPriority(void)
 	 * In quorum-based sync replication, all the standbys in the list have the
 	 * same priority, one.
 	 */
-	return (SyncRepConfig->syncrep_method == SYNC_REP_PRIORITY) ? priority : 1;
+	return (ActiveSyncRepConfig->syncrep_method == SYNC_REP_PRIORITY) ? priority : 1;
 }
 
 /*

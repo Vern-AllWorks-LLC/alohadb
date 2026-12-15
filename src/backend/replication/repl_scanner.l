@@ -126,6 +126,7 @@ identifier		{ident_start}{ident_cont}*
 BASE_BACKUP			{ return K_BASE_BACKUP; }
 IDENTIFY_SYSTEM		{ return K_IDENTIFY_SYSTEM; }
 READ_REPLICATION_SLOT	{ return K_READ_REPLICATION_SLOT; }
+RAFT_RPC			{ return K_RAFT_RPC; }
 SHOW		{ return K_SHOW; }
 TIMELINE			{ return K_TIMELINE; }
 START_REPLICATION	{ return K_START_REPLICATION; }
@@ -314,6 +315,7 @@ replication_scanner_is_replication_command(yyscan_t yyscanner)
 		case K_DROP_REPLICATION_SLOT:
 		case K_ALTER_REPLICATION_SLOT:
 		case K_READ_REPLICATION_SLOT:
+		case K_RAFT_RPC:
 		case K_TIMELINE_HISTORY:
 		case K_UPLOAD_MANIFEST:
 		case K_SHOW:

@@ -49,6 +49,7 @@
 #include "pgstat.h"
 #include "postmaster/bgwriter.h"
 #include "postmaster/startup.h"
+#include "replication/raft.h"
 #include "replication/slot.h"
 #include "replication/slotsync.h"
 #include "replication/walreceiver.h"
@@ -1060,6 +1061,16 @@ readRecoverySignalFile(void)
 		StandbyModeRequested = false;
 		ArchiveRecoveryRequested = true;
 	}
+	else if (RaftEnabled() && IsUnderPostmaster)
+	{
+		/*
+		 * With Raft every node starts as a standby; only an elected leader
+		 * is promoted.  (No standby.signal is involved, so promotion has no
+		 * file to remove.)
+		 */
+		StandbyModeRequested = true;
+		ArchiveRecoveryRequested = true;
+	}
 	else
 		return;
 
@@ -1084,7 +1095,8 @@ validateRecoveryParameters(void)
 	 */
 	if (StandbyModeRequested)
 	{
-		if ((PrimaryConnInfo == NULL || strcmp(PrimaryConnInfo, "") == 0) &&
+		if (!RaftEnabled() &&
+			(PrimaryConnInfo == NULL || strcmp(PrimaryConnInfo, "") == 0) &&
 			(recoveryRestoreCommand == NULL || strcmp(recoveryRestoreCommand, "") == 0))
 			ereport(WARNING,
 					(errmsg("specified neither \"primary_conninfo\" nor \"restore_command\""),
@@ -3811,6 +3823,8 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 			case XLOG_FROM_STREAM:
 				{
 					bool		havedata;
+					const char *streamConnInfo = NULL;
+					const char *streamSlotName = NULL;
 
 					/*
 					 * We should be able to move to XLOG_FROM_STREAM only in
@@ -3848,8 +3862,27 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 					 * that when we later jump backwards to start redo at
 					 * RedoStartLSN, we will have the logs streamed already.
 					 */
+					if (startWalReceiver)
+					{
+						if (RaftEnabled())
+						{
+							/* stream from the current leader, if known */
+							static char raftConnInfo[MAXCONNINFO];
+							char	   *ci = RaftLeaderConnInfo();
+
+							strlcpy(raftConnInfo, ci, sizeof(raftConnInfo));
+							pfree(ci);
+							streamConnInfo = raftConnInfo;
+							streamSlotName = RaftSlotName();
+						}
+						else
+						{
+							streamConnInfo = PrimaryConnInfo;
+							streamSlotName = PrimarySlotName;
+						}
+					}
 					if (startWalReceiver &&
-						PrimaryConnInfo && strcmp(PrimaryConnInfo, "") != 0)
+						streamConnInfo && strcmp(streamConnInfo, "") != 0)
 					{
 						XLogRecPtr	ptr;
 						TimeLineID	tli;
@@ -3876,9 +3909,10 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 						}
 						curFileTLI = tli;
 						SetInstallXLogFileSegmentActive();
-						RequestXLogStreaming(tli, ptr, PrimaryConnInfo,
-											 PrimarySlotName,
-											 wal_receiver_create_temp_slot);
+						RequestXLogStreaming(tli, ptr, streamConnInfo,
+											 streamSlotName,
+											 wal_receiver_create_temp_slot &&
+											 !RaftEnabled());
 						flushedUpto = InvalidXLogRecPtr;
 					}
 
@@ -4463,6 +4497,13 @@ CheckForStandbyTrigger(void)
 
 	if (IsPromoteSignaled() && CheckPromoteSignal())
 	{
+		if (RaftEnabled() &&
+			!RaftPromotionAllowed(findNewestTimeLine(recoveryTargetTLI)))
+		{
+			RemovePromoteSignalFiles();
+			ResetPromoteSignaled();
+			return false;
+		}
 		ereport(LOG, (errmsg("received promote request")));
 		RemovePromoteSignalFiles();
 		ResetPromoteSignaled();

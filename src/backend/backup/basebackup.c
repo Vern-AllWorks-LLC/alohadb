@@ -229,6 +229,11 @@ static const struct exclude_list_item excludeFiles[] =
 	{"postmaster.pid", false},
 	{"postmaster.opts", false},
 
+	/* Raft term/vote and restart request belong to this node */
+	{"raft.state", false},
+	{"raft.state.tmp", false},
+	{"raft.rejoin", false},
+
 	/* end of list */
 	{NULL, false}
 };

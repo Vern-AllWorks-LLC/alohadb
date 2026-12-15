@@ -62,6 +62,7 @@
 %token K_BASE_BACKUP
 %token K_IDENTIFY_SYSTEM
 %token K_READ_REPLICATION_SLOT
+%token K_RAFT_RPC
 %token K_SHOW
 %token K_START_REPLICATION
 %token K_CREATE_REPLICATION_SLOT
@@ -85,6 +86,7 @@
 %type <node>	base_backup start_replication start_logical_replication
 				create_replication_slot drop_replication_slot
 				alter_replication_slot identify_system read_replication_slot
+				raft_rpc
 				timeline_history show upload_manifest
 %type <list>	generic_option_list
 %type <defelt>	generic_option
@@ -120,6 +122,7 @@ command:
 			| drop_replication_slot
 			| alter_replication_slot
 			| read_replication_slot
+			| raft_rpc
 			| timeline_history
 			| show
 			| upload_manifest
@@ -143,6 +146,18 @@ read_replication_slot:
 				{
 					ReadReplicationSlotCmd *n = makeNode(ReadReplicationSlotCmd);
 					n->slotname = $2;
+					$$ = (Node *) n;
+				}
+			;
+
+/*
+ * RAFT_RPC 'request'
+ */
+raft_rpc:
+			K_RAFT_RPC SCONST
+				{
+					RaftRpcCmd *n = makeNode(RaftRpcCmd);
+					n->request = $2;
 					$$ = (Node *) n;
 				}
 			;
@@ -425,6 +440,7 @@ ident_or_keyword:
 			IDENT							{ $$ = $1; }
 			| K_BASE_BACKUP					{ $$ = "base_backup"; }
 			| K_IDENTIFY_SYSTEM				{ $$ = "identify_system"; }
+			| K_RAFT_RPC					{ $$ = "raft_rpc"; }
 			| K_SHOW						{ $$ = "show"; }
 			| K_START_REPLICATION			{ $$ = "start_replication"; }
 			| K_CREATE_REPLICATION_SLOT	{ $$ = "create_replication_slot"; }

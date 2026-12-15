@@ -111,6 +111,22 @@ typedef struct ReadReplicationSlotCmd
 
 
 /* ----------------------
+ *		RAFT_RPC command (replication_mode = 'raft')
+ *
+ * A fixed tag number keeps the numbers of all other node tags unchanged
+ * (ABI for compiled extensions).
+ * ----------------------
+ */
+typedef struct RaftRpcCmd
+{
+	pg_node_attr(nodetag_number(4001))
+
+	NodeTag		type;
+	char	   *request;
+} RaftRpcCmd;
+
+
+/* ----------------------
  *		TIMELINE_HISTORY command
  * ----------------------
  */

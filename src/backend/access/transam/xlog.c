@@ -79,6 +79,7 @@
 #include "postmaster/walsummarizer.h"
 #include "postmaster/walwriter.h"
 #include "replication/origin.h"
+#include "replication/raft.h"
 #include "replication/slot.h"
 #include "replication/slotsync.h"
 #include "replication/snapbuild.h"
@@ -6313,6 +6314,14 @@ StartupXLOG(void)
 	if (ArchiveRecoveryRequested)
 	{
 		newTLI = findNewestTimeLine(recoveryTargetTLI) + 1;
+
+		/*
+		 * With Raft, the new timeline is the term the leader was elected in
+		 * (RaftPromotionAllowed() checked that it is newer than any known
+		 * timeline), so that a WAL position's timeline is its Raft term.
+		 */
+		if (RaftEnabled() && RaftPromotionTLI() > newTLI)
+			newTLI = RaftPromotionTLI();
 		ereport(LOG,
 				(errmsg("selected new timeline ID: %u", newTLI)));
 

@@ -297,6 +297,7 @@ static void UploadManifest(void);
 static bool HandleUploadManifestPacket(StringInfo buf, off_t *offset,
 									   IncrementalBackupInfo *ib);
 static void ReadReplicationSlot(ReadReplicationSlotCmd *cmd);
+static void RaftRpc(RaftRpcCmd *cmd);
 static void CreateReplicationSlot(CreateReplicationSlotCmd *cmd);
 static void DropReplicationSlot(DropReplicationSlotCmd *cmd);
 static void StartReplication(StartReplicationCmd *cmd);
@@ -507,6 +508,29 @@ IdentifySystem(void)
 	/* send it to dest */
 	do_tup_output(tstate, values, nulls);
 
+	end_tup_output(tstate);
+}
+
+/* Handle RAFT_RPC command: one Raft request, a one-row reply */
+static void
+RaftRpc(RaftRpcCmd *cmd)
+{
+	DestReceiver *dest;
+	TupOutputState *tstate;
+	TupleDesc	tupdesc;
+	Datum		values[1];
+	bool		nulls[1] = {false};
+	char	   *reply;
+
+	reply = RaftHandleRpc(cmd->request);
+
+	dest = CreateDestReceiver(DestRemoteSimple);
+	tupdesc = CreateTemplateTupleDesc(1);
+	TupleDescInitBuiltinEntry(tupdesc, (AttrNumber) 1, "reply", TEXTOID, -1, 0);
+	TupleDescFinalize(tupdesc);
+	tstate = begin_tup_output_tupdesc(dest, tupdesc, &TTSOpsVirtual);
+	values[0] = CStringGetTextDatum(reply);
+	do_tup_output(tstate, values, nulls);
 	end_tup_output(tstate);
 }
 
@@ -2246,6 +2270,13 @@ exec_replication_command(const char *cmd_string)
 			EndReplicationCommand(cmdtag);
 			break;
 
+		case T_RaftRpcCmd:
+			cmdtag = "RAFT_RPC";
+			set_ps_display(cmdtag);
+			RaftRpc((RaftRpcCmd *) cmd_node);
+			EndReplicationCommand(cmdtag);
+			break;
+
 		case T_BaseBackupCmd:
 			cmdtag = "BASE_BACKUP";
 			set_ps_display(cmdtag);
@@ -2486,43 +2517,6 @@ ProcessStandbyMessage(void)
 
 		case PqReplMsg_HotStandbyFeedback:
 			ProcessStandbyHSFeedbackMessage();
-			break;
-
-		/*
-		 * Raft protocol messages.  When replication_mode = 'raft', standby
-		 * nodes send Raft RPCs wrapped in CopyData messages.  The first
-		 * byte of the inner payload identifies the Raft message type.
-		 */
-		case RAFT_MSG_APPEND_ENTRIES:
-		case RAFT_MSG_APPEND_ENTRIES_REPLY:
-		case RAFT_MSG_REQUEST_VOTE:
-		case RAFT_MSG_REQUEST_VOTE_REPLY:
-		case RAFT_MSG_HEARTBEAT:
-			if (replication_mode == REPLICATION_MODE_RAFT)
-			{
-				/*
-				 * Reconstruct the full message: prepend the type byte
-				 * that we already consumed, then hand it to the Raft
-				 * message dispatcher.
-				 */
-				StringInfoData raftmsg;
-
-				initStringInfo(&raftmsg);
-				appendStringInfoChar(&raftmsg, msgtype);
-				appendBinaryStringInfo(&raftmsg,
-									   pq_getmsgbytes(&reply_message,
-													   reply_message.len - reply_message.cursor),
-									   reply_message.len - reply_message.cursor);
-				RaftProcessMessage(raftmsg.data, raftmsg.len);
-				pfree(raftmsg.data);
-			}
-			else
-			{
-				ereport(COMMERROR,
-						(errcode(ERRCODE_PROTOCOL_VIOLATION),
-						 errmsg("received Raft message but replication_mode is not 'raft'")));
-				proc_exit(0);
-			}
 			break;
 
 		case PqReplMsg_PrimaryStatusRequest:
@@ -3127,14 +3121,6 @@ WalSndLoop(WalSndSendDataCallback send_data)
 
 		/* Check for input from the client */
 		ProcessRepliesIfAny();
-
-		/*
-		 * If Raft mode is enabled, drive the Raft state machine.
-		 * This handles heartbeats (leader), election timeouts
-		 * (follower/candidate), and commit index advancement.
-		 */
-		if (replication_mode == REPLICATION_MODE_RAFT)
-			RaftTick();
 
 		/*
 		 * If we have received CopyDone from the client, sent CopyDone
@@ -4489,7 +4475,7 @@ pg_stat_get_wal_senders(PG_FUNCTION_ARGS)
 			if (priority == 0)
 				values[10] = CStringGetTextDatum("async");
 			else if (is_sync_standby)
-				values[10] = SyncRepConfig->syncrep_method == SYNC_REP_PRIORITY ?
+				values[10] = (RaftEnabled() ? RaftSyncRepConfig() : SyncRepConfig)->syncrep_method == SYNC_REP_PRIORITY ?
 					CStringGetTextDatum("sync") : CStringGetTextDatum("quorum");
 			else
 				values[10] = CStringGetTextDatum("potential");

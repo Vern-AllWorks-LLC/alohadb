@@ -380,6 +380,19 @@
 #synchronized_standby_slots = ''        # streaming replication standby server slot
                                 # names that logical walsender processes will wait for
 
+# - Raft Consensus -
+
+#replication_mode = streaming          # streaming or raft
+                                # (change requires restart)
+#raft_members = ''              # id=host:port,... of every node
+                                # (change requires restart)
+#raft_node_id = 0               # this node's id in raft_members
+                                # (change requires restart)
+#raft_conninfo = ''             # options to reach the other nodes,
+                                # e.g. 'user=raft sslmode=verify-full'
+#raft_election_timeout_ms = 5000ms     # randomized between this and twice this
+#raft_heartbeat_interval_ms = 500ms
+
 # - Standby Servers -
 
 # These settings are ignored on a primary server.

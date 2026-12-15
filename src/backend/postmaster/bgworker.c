@@ -22,6 +22,7 @@
 #include "postmaster/postmaster.h"
 #include "replication/logicallauncher.h"
 #include "replication/logicalworker.h"
+#include "replication/raft.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/lwlock.h"
@@ -145,6 +146,10 @@ static const struct
 	{
 		.fn_name = "ParallelWorkerMain",
 		.fn_addr = ParallelWorkerMain
+	},
+	{
+		.fn_name = "RaftWorkerMain",
+		.fn_addr = RaftWorkerMain
 	},
 	{
 		.fn_name = "RepackWorkerMain",

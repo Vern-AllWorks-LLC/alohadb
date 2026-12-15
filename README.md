@@ -1380,6 +1380,33 @@ SELECT pool_reset('app/web');
 
 **Use case:** Serve thousands of short-lived or idle client connections (web workers, serverless functions) with a few dozen server connections, without running a separate pooler.
 
+### `pg_raft` — Raft consensus replication (automatic failover)
+
+With `replication_mode = 'raft'`, three or more servers elect a leader among themselves with the Raft protocol. The leader is the primary, and the others are hot standbys streaming WAL from it. A commit is acknowledged only once a majority of the servers have it on disk. When the leader fails or is cut off, the others elect a new one and promote it, typically within two election timeouts. No external coordinator or witness is needed.
+
+```
+# postgresql.conf, the same on every node except raft_node_id
+replication_mode = raft
+raft_members = '1=db1:5432,2=db2:5432,3=db3:5432'
+raft_node_id = 1
+raft_conninfo = 'user=raft sslmode=verify-full'
+```
+
+```sql
+CREATE EXTENSION pg_raft;          -- optional: status functions
+SELECT * FROM pg_raft_status();    -- node_id, role, term, leader_id, ...
+SELECT * FROM pg_raft_members;     -- every member as this node sees it
+```
+
+How it maps onto PostgreSQL:
+- **The WAL is the Raft log.** A leader elected in term *T* promotes to timeline *T*, so a server's (timeline, flushed WAL position) is its Raft (last term, last index). A server votes at most once per term (kept in `raft.state` in the data directory). It votes only for a candidate whose WAL is at least as recent as its own.
+- **Pre-vote and leader stickiness.** A server that still hears from a leader refuses to vote, so a returning node cannot depose a healthy leader.
+- **Commits** wait for `ANY (majority − 1)` of the other members through synchronous replication. `synchronous_standby_names` is ignored. A transaction can still choose less with `synchronous_commit = local` or `off`.
+- **Step-down and repair.** A leader that hears from no majority for `raft_election_timeout_ms`, or that learns of a newer term, restarts itself as a standby. Its client sessions end, and commits it never got acknowledged are not reported as successful. A server whose WAL went past the point where the leader's timeline history forked rewinds itself (`pg_rewind`) and rejoins. If the rewind is impossible, it copies the leader's data directory with `pg_basebackup`. In both cases the server keeps its own configuration files. A follower that cannot get the WAL it needs for two minutes does the same copy.
+- **WAL for the followers.** The leader keeps a slot `raft_node_<id>` for each follower. Every follower keeps a slot `raft_retain` at the oldest position any member still needs, so the next leader can serve it. Limit what slots may hold with `max_slot_wal_keep_size`.
+
+Every node starts as a standby, so `standby.signal`, `primary_conninfo` and `primary_slot_name` are not used, and `pg_promote()` is refused. Requirements: `hot_standby = on`, data checksums (the `initdb` default) or `wal_log_hints = on`, and a role (`raft_conninfo`) that may connect for replication and run `pg_rewind` and `pg_basebackup` on every node. Membership is fixed at startup: `raft_members` and `raft_node_id` need a restart. Change the members one node at a time. Setup, failure behaviour and limits: [replication how-to guide](docs/howto/replication.md#automatic-failover-with-raft).
+
 ### `pg_scale` — Scale-to-zero management
 
 Scale-to-zero management that suspends an idle instance and tracks connection activity. A background worker (`shared_preload_libraries = 'pg_scale'`, connected to `pg_scale.database`, default `postgres`, restart) samples client connections every `pg_scale.check_interval` (default 10 s); running queries and sessions started since the last sample count as activity. With `pg_scale.auto_suspend = on`, after `pg_scale.suspend_after` without activity it suspends: it writes the marker file `pg_scale.marker_file` (default `pg_suspended` in the data directory; superuser-only setting, empty for none; never written through a symbolic link) and runs `pg_scale.suspend_command`, if set. New activity after a suspend clears the suspended state and removes the marker, and a stale marker is removed when the server starts. Values set with `scale_configure()` stay until the server restarts or the same setting changes in the configuration. See the [pooling and scale-to-zero guide](docs/howto/pooling-and-scale-to-zero.md).

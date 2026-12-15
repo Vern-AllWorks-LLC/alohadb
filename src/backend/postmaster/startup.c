@@ -26,6 +26,7 @@
 #include "miscadmin.h"
 #include "postmaster/auxprocess.h"
 #include "postmaster/startup.h"
+#include "replication/raft.h"
 #include "storage/ipc.h"
 #include "storage/pmsignal.h"
 #include "storage/procsignal.h"
@@ -165,6 +166,10 @@ ProcessStartupProcInterrupts(void)
 		got_SIGHUP = false;
 		StartupRereadConfig();
 	}
+
+	/* Raft: stream from the new leader */
+	if (RaftEnabled())
+		RaftCheckLeaderChange();
 
 	/*
 	 * Check if we were requested to exit without finishing recovery.
