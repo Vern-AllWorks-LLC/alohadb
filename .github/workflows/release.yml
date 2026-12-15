@@ -141,7 +141,8 @@ jobs:
             mingw-w64-x86_64-libpng
             mingw-w64-x86_64-libjpeg-turbo
             mingw-w64-x86_64-libwebp
-            mingw-w64-x86_64-librdkafka
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-zlib
             mingw-w64-x86_64-python
             bison
             perl
@@ -149,6 +150,31 @@ jobs:
             zip
             unzip
             curl
+
+      # MSYS2 packages the Kafka client library only for its UCRT64 and
+      # Clang toolchains, so build it here for MINGW64 (same options as the
+      # MSYS2 recipe, without plugins: pg_kafka refuses plugin paths).
+      - name: Build Kafka client library (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          RDKAFKA_VERSION: 2.16.0
+          RDKAFKA_SHA256: e6b61de61d3282879a88e4ee3d9f634a8b05bf78a9198dfc25c4820c0c9ed231
+        run: |
+          set -euo pipefail
+          cd "$(cygpath -u "$RUNNER_TEMP")"
+          curl -fsSL -o rdkafka.tar.gz "https://github.com/confluentinc/librdkafka/archive/v${RDKAFKA_VERSION}.tar.gz"
+          echo "$RDKAFKA_SHA256  rdkafka.tar.gz" | sha256sum -c -
+          tar -xzf rdkafka.tar.gz
+          cmake -Wno-dev -G Ninja \
+            -S "librdkafka-${RDKAFKA_VERSION}" -B rdkafka-build \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$(cygpath -m /mingw64)" \
+            -DRDKAFKA_BUILD_STATIC=OFF -DRDKAFKA_BUILD_EXAMPLES=OFF -DRDKAFKA_BUILD_TESTS=OFF \
+            -DWITHOUT_WIN32_CONFIG=OFF -DWITH_CURL=ON -DWITH_PLUGINS=OFF \
+            -DWITH_SASL=ON -DWITH_SSL=ON -DWITH_ZLIB=ON -DWITH_ZSTD=ON
+          cmake --build rdkafka-build
+          cmake --install rdkafka-build
+          pkg-config --modversion rdkafka
 
       # ---- Bundled Python: Xue ---------------------------------------------
       - name: Fetch Xue runtime

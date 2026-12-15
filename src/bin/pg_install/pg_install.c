@@ -958,6 +958,12 @@ find_unit(const char *name, bool removed)
 	for (int i = 0; i < nunits; i++)
 		if (units[i].removed == removed && strcmp(units[i].name, name) == 0)
 			return &units[i];
+	/* a removed group can also be named by any of its extensions */
+	if (removed)
+		for (int i = 0; i < nunits; i++)
+			if (units[i].removed && !units[i].is_package &&
+				simple_string_list_member(&units[i].exts, name))
+				return &units[i];
 	return NULL;
 }
 
@@ -986,6 +992,12 @@ static int
 unit_cmp(const void *a, const void *b)
 {
 	return strcmp(((const Unit *) a)->name, ((const Unit *) b)->name);
+}
+
+static int
+control_cmp(const void *a, const void *b)
+{
+	return strcmp(((const Control *) a)->name, ((const Control *) b)->name);
 }
 
 static void
@@ -1026,6 +1038,8 @@ load_inventory(void)
 		load_control(name, &controls[ncontrols++]);
 	}
 	closedir(d);
+	/* directory order varies between file systems; keep groups stable */
+	qsort(controls, ncontrols, sizeof(Control), control_cmp);
 
 	/*
 	 * Extensions not installed by a package are built-ins.  Built-ins that
