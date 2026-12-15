@@ -21,12 +21,16 @@
 
 #include "postgres.h"
 
+#include <ctype.h>
+
 #include "executor/spi.h"
+#include "mb/pg_wchar.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
+#include "utils/json.h"
 #include "utils/jsonb.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
@@ -36,7 +40,7 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_objectstore",
-					.version = "1.0"
+					.version = "1.1"
 );
 
 PG_FUNCTION_INFO_V1(objectstore_get);
@@ -85,8 +89,16 @@ fetch_credential_config(const char *label, char *out_provider, int provider_len)
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 				 errmsg("objectstore: credential \"%s\" has null config", label)));
 
-	/* Copy out of SPI memory */
-	return pstrdup(config_json);
+	/*
+	 * Copy into the caller's memory: SPI_finish() frees the SPI context,
+	 * so pstrdup() here returned memory that was freed before use.
+	 */
+	{
+		char	   *copy = SPI_palloc(strlen(config_json) + 1);
+
+		strcpy(copy, config_json);
+		return copy;
+	}
 }
 
 /* ----------------------------------------------------------------
@@ -192,8 +204,20 @@ objectstore_get_text(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("objectstore: unknown provider \"%s\"", provider)));
 
+	/* Log the operation (as objectstore_get does) */
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	log_operation("GET", uri,
+				  raw ? (int64) VARSIZE_ANY_EXHDR(raw) : 0,
+				  0.0, raw != NULL, NULL);
+	PopActiveSnapshot();
+	SPI_finish();
+
 	if (!raw)
 		PG_RETURN_NULL();
+
+	/* text must be valid in the database encoding */
+	(void) pg_verifymbstr(VARDATA_ANY(raw), VARSIZE_ANY_EXHDR(raw), false);
 
 	result = cstring_to_text_with_len(VARDATA_ANY(raw),
 									  VARSIZE_ANY_EXHDR(raw));
@@ -383,4 +407,182 @@ objectstore_delete(PG_FUNCTION_ARGS)
 				 errmsg("objectstore: DELETE \"%s\" failed", uri)));
 
 	PG_RETURN_VOID();
+}
+
+/* ----------------------------------------------------------------
+ * objectstore_parse_csv(content text, delimiter text, has_header bool)
+ *   RETURNS SETOF jsonb
+ *
+ * CSV (RFC 4180 quoting: "..." with "" for a quote, fields may span
+ * lines) parsed in memory into one jsonb object per row: header names as
+ * keys (col1, col2, ... without a header), empty fields as null, JSON
+ * numbers and true/false as such, everything else as strings (the same
+ * convention as pg_parquetio's read_csv).
+ * ---------------------------------------------------------------- */
+PG_FUNCTION_INFO_V1(objectstore_parse_csv);
+
+static bool
+csv_is_json_number(const char *s)
+{
+	const char *p = s;
+
+	if (*p == '-')
+		p++;
+	if (!isdigit((unsigned char) *p))
+		return false;
+	if (*p == '0' && isdigit((unsigned char) p[1]))
+		return false;			/* no leading zeros in JSON */
+	while (isdigit((unsigned char) *p))
+		p++;
+	if (*p == '.')
+	{
+		p++;
+		if (!isdigit((unsigned char) *p))
+			return false;
+		while (isdigit((unsigned char) *p))
+			p++;
+	}
+	if (*p == 'e' || *p == 'E')
+	{
+		p++;
+		if (*p == '+' || *p == '-')
+			p++;
+		if (!isdigit((unsigned char) *p))
+			return false;
+		while (isdigit((unsigned char) *p))
+			p++;
+	}
+	return *p == '\0';
+}
+
+/* Parse one record starting at *pos; returns false at end of input */
+static bool
+csv_next_record(const char *buf, size_t len, size_t *pos, char delim,
+				List **fields)
+{
+	StringInfoData f;
+	bool		in_quotes = false;
+	size_t		i = *pos;
+
+	*fields = NIL;
+	if (i >= len)
+		return false;
+
+	initStringInfo(&f);
+	while (i < len)
+	{
+		char		c = buf[i];
+
+		if (in_quotes)
+		{
+			if (c == '"')
+			{
+				if (i + 1 < len && buf[i + 1] == '"')
+				{
+					appendStringInfoChar(&f, '"');
+					i += 2;
+					continue;
+				}
+				in_quotes = false;
+				i++;
+				continue;
+			}
+			appendStringInfoChar(&f, c);
+			i++;
+			continue;
+		}
+		if (c == '"' && f.len == 0)
+		{
+			in_quotes = true;
+			i++;
+			continue;
+		}
+		if (c == delim)
+		{
+			*fields = lappend(*fields, pstrdup(f.data));
+			resetStringInfo(&f);
+			i++;
+			continue;
+		}
+		if (c == '\r' || c == '\n')
+		{
+			i++;
+			if (c == '\r' && i < len && buf[i] == '\n')
+				i++;
+			break;
+		}
+		appendStringInfoChar(&f, c);
+		i++;
+	}
+	*fields = lappend(*fields, pstrdup(f.data));
+	*pos = i;
+	return true;
+}
+
+Datum
+objectstore_parse_csv(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	text	   *content = PG_GETARG_TEXT_PP(0);
+	char	   *delim_s = PG_ARGISNULL(1) ? "," : text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		has_header = PG_ARGISNULL(2) ? true : PG_GETARG_BOOL(2);
+	const char *buf = VARDATA_ANY(content);
+	size_t		len = VARSIZE_ANY_EXHDR(content);
+	size_t		pos = 0;
+	List	   *headers = NIL;
+	List	   *fields;
+
+	if (strlen(delim_s) != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("delimiter must be a single character")));
+
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+
+	if (has_header && csv_next_record(buf, len, &pos, delim_s[0], &fields))
+		headers = fields;
+
+	while (csv_next_record(buf, len, &pos, delim_s[0], &fields))
+	{
+		StringInfoData js;
+		ListCell   *lc;
+		int			i = 0;
+		Datum		value;
+		bool		isnull = false;
+
+		/* skip blank lines */
+		if (list_length(fields) == 1 && ((char *) linitial(fields))[0] == '\0')
+			continue;
+
+		initStringInfo(&js);
+		appendStringInfoChar(&js, '{');
+		foreach(lc, fields)
+		{
+			char	   *v = (char *) lfirst(lc);
+			char	   *k;
+
+			if (i > 0)
+				appendStringInfoString(&js, ", ");
+			k = (headers != NIL && i < list_length(headers))
+				? (char *) list_nth(headers, i)
+				: psprintf("col%d", i + 1);
+			escape_json(&js, k);
+			appendStringInfoString(&js, ": ");
+			if (v[0] == '\0')
+				appendStringInfoString(&js, "null");
+			else if (csv_is_json_number(v) ||
+					 strcmp(v, "true") == 0 || strcmp(v, "false") == 0)
+				appendStringInfoString(&js, v);
+			else
+				escape_json(&js, v);
+			i++;
+		}
+		appendStringInfoChar(&js, '}');
+
+		value = DirectFunctionCall1(jsonb_in, CStringGetDatum(js.data));
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, &value, &isnull);
+		pfree(js.data);
+	}
+
+	return (Datum) 0;
 }

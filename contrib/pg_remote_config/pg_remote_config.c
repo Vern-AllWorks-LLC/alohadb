@@ -475,7 +475,7 @@ _PG_init(void)
 							   &remote_password,
 							   "",
 							   PGC_POSTMASTER,
-							   GUC_SUPERUSER_ONLY,
+							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 							   NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("pg_remote_config");

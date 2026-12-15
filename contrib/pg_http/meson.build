@@ -11,10 +11,18 @@ if host_system == 'windows'
     '--FILEDESC', 'pg_http - HTTP client extension',])
 endif
 
+# https:// URLs go through libcurl when the server is built with it
+pg_http_mod_args = contrib_mod_args
+if libcurl.found()
+  pg_http_mod_args = contrib_mod_args + {
+    'dependencies': [libcurl, contrib_mod_args['dependencies']],
+  }
+endif
+
 pg_http = shared_module('pg_http',
   pg_http_sources,
   c_pch: pch_postgres_h,
-  kwargs: contrib_mod_args,
+  kwargs: pg_http_mod_args,
 )
 contrib_targets += pg_http
 

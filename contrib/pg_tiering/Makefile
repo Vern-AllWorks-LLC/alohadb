@@ -6,7 +6,7 @@ OBJS = \
 	pg_tiering.o
 
 EXTENSION = pg_tiering
-DATA = pg_tiering--1.0.sql
+DATA = pg_tiering--1.0.sql pg_tiering--1.0--1.1.sql
 PGFILEDESC = "pg_tiering - automatic storage tiering for partitioned tables"
 
 ifdef USE_PGXS

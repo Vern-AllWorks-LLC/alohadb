@@ -20,5 +20,6 @@ contrib_targets += pg_tiering
 install_data(
   'pg_tiering.control',
   'pg_tiering--1.0.sql',
+  'pg_tiering--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )

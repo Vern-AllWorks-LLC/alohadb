@@ -10,8 +10,7 @@ test_simulation = shared_module('test_simulation',
 )
 test_install_libs += test_simulation
 
-install_data(
+test_install_data += files(
   'test_simulation.control',
   'test_simulation--1.0.sql',
-  kwargs: contrib_data_args,
 )

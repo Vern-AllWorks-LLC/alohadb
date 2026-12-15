@@ -25,6 +25,7 @@
 #include "access/xact.h"
 #include "executor/spi.h"
 #include "fmgr.h"
+#include "utils/elog.h"
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
@@ -45,6 +46,36 @@ PG_FUNCTION_INFO_V1(pg_vault_fetch);
 PG_FUNCTION_INFO_V1(pg_vault_delete);
 PG_FUNCTION_INFO_V1(pg_vault_list);
 PG_FUNCTION_INFO_V1(pg_vault_rotate_key);
+
+/*
+ * AlohaDB: these functions take secrets (keys, passphrases, secret values)
+ * as arguments.  If one of them fails, PostgreSQL would log the failing
+ * statement, secret included (log_min_error_statement).  Re-throw the error
+ * with the statement hidden.
+ */
+static Datum
+call_hiding_statement(PGFunction fn, FunctionCallInfo fcinfo)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+	Datum		result = (Datum) 0;
+
+	PG_TRY();
+	{
+		result = fn(fcinfo);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+		edata->hide_stmt = true;
+		ReThrowError(edata);
+	}
+	PG_END_TRY();
+	return result;
+}
 
 /* ----------------------------------------------------------------
  * GUC variables
@@ -106,7 +137,7 @@ _PG_init(void)
 							   &vault_passphrase,
 							   "",
 							   PGC_SUSET,
-							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
+							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 							   NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved(VAULT_GUC_PREFIX);
@@ -120,8 +151,16 @@ _PG_init(void)
  *
  * Args: key text, value text, description text DEFAULT NULL
  * ---------------------------------------------------------------- */
+static Datum pg_vault_store_impl(PG_FUNCTION_ARGS);
+
 Datum
 pg_vault_store(PG_FUNCTION_ARGS)
+{
+	return call_hiding_statement(pg_vault_store_impl, fcinfo);
+}
+
+static Datum
+pg_vault_store_impl(PG_FUNCTION_ARGS)
 {
 	text	   *key_text = PG_GETARG_TEXT_PP(0);
 	text	   *value_text = PG_GETARG_TEXT_PP(1);
@@ -344,8 +383,16 @@ pg_vault_list(PG_FUNCTION_ARGS)
  * Args: old_passphrase text, new_passphrase text
  * Returns: int (count of rotated secrets)
  * ---------------------------------------------------------------- */
+static Datum pg_vault_rotate_key_impl(PG_FUNCTION_ARGS);
+
 Datum
 pg_vault_rotate_key(PG_FUNCTION_ARGS)
+{
+	return call_hiding_statement(pg_vault_rotate_key_impl, fcinfo);
+}
+
+static Datum
+pg_vault_rotate_key_impl(PG_FUNCTION_ARGS)
 {
 	text	   *old_pass_text = PG_GETARG_TEXT_PP(0);
 	text	   *new_pass_text = PG_GETARG_TEXT_PP(1);

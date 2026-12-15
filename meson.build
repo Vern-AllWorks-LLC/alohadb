@@ -8,7 +8,7 @@
 
 project('alohadb',
   ['c'],
-  version: '22.0',
+  version: '22.1',
   license: 'PostgreSQL',
 
   # We want < 0.62 for python 3.6 compatibility on old platforms.

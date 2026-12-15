@@ -20,5 +20,6 @@ contrib_targets += pg_queue
 install_data(
   'pg_queue.control',
   'pg_queue--1.0.sql',
+  'pg_queue--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )

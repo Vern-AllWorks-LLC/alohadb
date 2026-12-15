@@ -28,5 +28,6 @@ contrib_targets += pg_objectstore
 install_data(
   'pg_objectstore.control',
   'pg_objectstore--1.0.sql',
+  'pg_objectstore--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )

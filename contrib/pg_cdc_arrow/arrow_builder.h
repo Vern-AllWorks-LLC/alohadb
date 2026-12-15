@@ -69,7 +69,8 @@ typedef struct ArrowColumnBuffer
 typedef struct ArrowBatchBuilder
 {
 	MemoryContext mcxt;				/* memory context for allocations */
-	int			ncols;				/* number of columns */
+	int			ncols;				/* number of columns (incl. metadata) */
+	int			nmeta;				/* leading metadata columns (0 or ARROW_NMETA) */
 	int			nrows;				/* current row count */
 	ArrowColumnBuffer *columns;		/* per-column buffers */
 	char	  **col_names;			/* column names (copied from TupleDesc) */
@@ -77,8 +78,14 @@ typedef struct ArrowBatchBuilder
 } ArrowBatchBuilder;
 
 /* arrow_builder.c functions */
+/* _op, _table, _lsn, _xid */
+#define ARROW_NMETA 4
+
 extern ArrowBatchBuilder *arrow_builder_init(TupleDesc tupdesc,
-											 MemoryContext mcxt);
+											 MemoryContext mcxt,
+											 bool with_meta);
+extern void arrow_builder_add_meta(ArrowBatchBuilder *builder, const char *op,
+								   const char *table, int64 lsn, int64 xid);
 extern void arrow_builder_add_row(ArrowBatchBuilder *builder,
 								  HeapTuple tuple,
 								  TupleDesc tupdesc);
@@ -91,5 +98,9 @@ extern void arrow_ipc_write_schema(StringInfo buf,
 								   ArrowBatchBuilder *builder);
 extern void arrow_ipc_write_batch(StringInfo buf,
 								  ArrowBatchBuilder *builder);
+
+/* arrow_stream.c: standard Arrow IPC stream (schema + batch + EOS) */
+extern void arrow_ipc_write_stream(StringInfo buf,
+								   ArrowBatchBuilder *builder);
 
 #endif							/* ARROW_BUILDER_H */

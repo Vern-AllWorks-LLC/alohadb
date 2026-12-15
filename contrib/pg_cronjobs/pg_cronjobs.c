@@ -5,8 +5,13 @@
  *
  *	  Implements job scheduling with standard cron syntax.  A background
  *	  worker periodically scans the pg_cronjobs_jobs table, parses
- *	  each job's cron schedule, and executes due jobs via SPI.
+ *	  each job's cron schedule, and runs each due job in a short-lived
+ *	  background worker that connects to the job's database as the job's
+ *	  role (the same privileges as a normal login of that role).
  *	  Results are logged to pg_cronjobs_job_run_details.
+ *
+ *	  Prior art: the Unix cron daemon (Version 7 Unix, 1979) runs each
+ *	  user's entries with that user's privileges.
  *
  * Copyright (c) 2025, AlohaDB
  *
@@ -22,6 +27,7 @@
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
+#include "storage/dsm.h"
 #include "storage/latch.h"
 
 /* SPI and transaction management */
@@ -43,7 +49,7 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_cronjobs",
-					.version = "1.0"
+					.version = "1.1"
 );
 
 /* SQL-callable function declarations */
@@ -97,89 +103,199 @@ cron_table_exists(void)
 }
 
 /* ----------------------------------------------------------------
- * cron_execute_job
+ * Job runner
  *
- * Execute a single job command via SPI within a PG_TRY/PG_CATCH
- * block, recording the result in pg_cronjobs_job_run_details.
- *
- * This is called while already inside an SPI session and
- * transaction (from cron_check_jobs).
+ * The scheduler passes one job to a dynamic background worker through a
+ * DSM segment and waits for it to finish.  The runner connects to the job's
+ * database as the job's role, so the command has exactly that role's
+ * privileges (and the role needs LOGIN and CONNECT on the database).
  * ---------------------------------------------------------------- */
+typedef struct CronJobShared
+{
+	int			jobid;
+	bool		finished;		/* runner reached the end (success or error) */
+	bool		succeeded;
+	uint64		rows;
+	char		database[NAMEDATALEN];
+	char		username[NAMEDATALEN];
+	char		message[1024];
+	char		command[FLEXIBLE_ARRAY_MEMBER];
+} CronJobShared;
+
+PGDLLEXPORT void pg_cronjobs_job_main(Datum main_arg);
+
+/*
+ * Run one job in a background worker and record the result.  Called by the
+ * scheduler outside any transaction.
+ */
 static void
 cron_execute_job(int jobid, const char *command,
 				 const char *database, const char *username)
 {
-	StringInfoData	insert_sql;
-	TimestampTz		start_time;
-	TimestampTz		end_time;
-	const char	   *status;
-	const char	   *return_message;
+	dsm_segment *seg;
+	CronJobShared *shared;
+	Size		size;
+	BackgroundWorker worker;
+	BackgroundWorkerHandle *handle;
+	pid_t		pid;
+	TimestampTz start_time;
+	TimestampTz end_time;
+	const char *status;
+	char		message[1024];
+	StringInfoData insert_sql;
 
 	start_time = GetCurrentTimestamp();
-	status = "succeeded";
-	return_message = "OK";
 
-	PG_TRY();
+	size = add_size(offsetof(CronJobShared, command), strlen(command) + 1);
+	seg = dsm_create(size, 0);
+	shared = (CronJobShared *) dsm_segment_address(seg);
+	memset(shared, 0, offsetof(CronJobShared, command));
+	shared->jobid = jobid;
+	strlcpy(shared->database, database, NAMEDATALEN);
+	strlcpy(shared->username, username, NAMEDATALEN);
+	strcpy(shared->command, command);
+
+	memset(&worker, 0, sizeof(worker));
+	worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
+		BGWORKER_BACKEND_DATABASE_CONNECTION;
+	worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	worker.bgw_restart_time = BGW_NEVER_RESTART;
+	snprintf(worker.bgw_library_name, MAXPGPATH, "pg_cronjobs");
+	snprintf(worker.bgw_function_name, BGW_MAXLEN, "pg_cronjobs_job_main");
+	snprintf(worker.bgw_name, BGW_MAXLEN, "pg_cronjobs job %d", jobid);
+	snprintf(worker.bgw_type, BGW_MAXLEN, "pg_cronjobs job");
+	worker.bgw_main_arg = UInt32GetDatum(dsm_segment_handle(seg));
+	worker.bgw_notify_pid = MyProcPid;
+
+	if (!RegisterDynamicBackgroundWorker(&worker, &handle))
 	{
-		int		ret;
+		status = "failed";
+		strlcpy(message,
+				"could not start a background worker for the job "
+				"(increase max_worker_processes)", sizeof(message));
+	}
+	else
+	{
+		if (WaitForBackgroundWorkerStartup(handle, &pid) == BGWH_STARTED)
+			(void) WaitForBackgroundWorkerShutdown(handle);
 
-		pgstat_report_activity(STATE_RUNNING, command);
-		ret = SPI_execute(command, false, 0);
-
-		if (ret < 0)
+		if (shared->finished)
 		{
-			status = "failed";
-			return_message = "SPI_execute returned error";
+			status = shared->succeeded ? "succeeded" : "failed";
+			strlcpy(message, shared->message, sizeof(message));
 		}
 		else
 		{
-			/*
-			 * Build a return message with the number of rows processed.
-			 */
-			StringInfoData msg;
-
-			initStringInfo(&msg);
-			appendStringInfo(&msg, "OK: %" PRIu64 " row(s) affected",
-							 SPI_processed);
-			return_message = msg.data;
+			status = "failed";
+			snprintf(message, sizeof(message),
+					 "could not run the job in database \"%s\" as role \"%s\" "
+					 "(the role needs LOGIN and CONNECT; see the server log)",
+					 database, username);
 		}
+	}
+	dsm_detach(seg);
+
+	if (strcmp(status, "failed") == 0)
+		elog(WARNING, "pg_cronjobs: job %d failed: %s", jobid, message);
+
+	end_time = GetCurrentTimestamp();
+
+	/* Record the run details in the scheduler's database */
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+
+	initStringInfo(&insert_sql);
+	appendStringInfo(&insert_sql,
+					 "INSERT INTO public.pg_cronjobs_job_run_details "
+					 "(jobid, status, return_message, start_time, end_time) "
+					 "VALUES (%d, %s, %s, %s, %s)",
+					 jobid,
+					 quote_literal_cstr(status),
+					 quote_literal_cstr(message),
+					 quote_literal_cstr(timestamptz_to_str(start_time)),
+					 quote_literal_cstr(timestamptz_to_str(end_time)));
+	SPI_execute(insert_sql.data, false, 0);
+	pfree(insert_sql.data);
+
+	PopActiveSnapshot();
+	SPI_finish();
+	CommitTransactionCommand();
+}
+
+/*
+ * Entry point of the job runner.
+ */
+void
+pg_cronjobs_job_main(Datum main_arg)
+{
+	dsm_segment *seg;
+	CronJobShared *shared;
+
+	pqsignal(SIGTERM, die);
+	BackgroundWorkerUnblockSignals();
+
+	seg = dsm_attach(DatumGetUInt32(main_arg));
+	if (seg == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pg_cronjobs: could not map the job's shared memory")));
+	shared = (CronJobShared *) dsm_segment_address(seg);
+
+	/* Fails (FATAL) if the database or role is missing or not allowed */
+	BackgroundWorkerInitializeConnection(shared->database, shared->username, 0);
+
+	pgstat_report_appname("pg_cronjobs");
+
+	PG_TRY();
+	{
+		int			ret;
+
+		SetCurrentStatementStartTimestamp();
+		StartTransactionCommand();
+		SPI_connect();
+		PushActiveSnapshot(GetTransactionSnapshot());
+		pgstat_report_activity(STATE_RUNNING, shared->command);
+
+		ret = SPI_execute(shared->command, false, 0);
+		shared->rows = SPI_processed;
+
+		PopActiveSnapshot();
+		SPI_finish();
+		CommitTransactionCommand();
+		pgstat_report_activity(STATE_IDLE, NULL);
+
+		if (ret < 0)
+		{
+			shared->succeeded = false;
+			snprintf(shared->message, sizeof(shared->message),
+					 "SPI_execute returned error %d", ret);
+		}
+		else
+		{
+			shared->succeeded = true;
+			snprintf(shared->message, sizeof(shared->message),
+					 "OK: %" PRIu64 " row(s) affected", shared->rows);
+		}
+		shared->finished = true;
 	}
 	PG_CATCH();
 	{
 		ErrorData  *edata;
 
-		/* Save error info */
-		MemoryContextSwitchTo(CurTransactionContext);
+		MemoryContextSwitchTo(TopMemoryContext);
 		edata = CopyErrorData();
-		FlushErrorState();
-
-		status = "failed";
-		return_message = edata->message ? edata->message : "unknown error";
-
-		elog(WARNING, "pg_cronjobs: job %d failed: %s", jobid, return_message);
+		shared->succeeded = false;
+		strlcpy(shared->message,
+				edata->message ? edata->message : "unknown error",
+				sizeof(shared->message));
+		shared->finished = true;
+		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
-	end_time = GetCurrentTimestamp();
-
-	/*
-	 * Record the run details.  We use SPI_execute_with_args to safely
-	 * pass parameter values.
-	 */
-	initStringInfo(&insert_sql);
-	appendStringInfo(&insert_sql,
-		"INSERT INTO public.pg_cronjobs_job_run_details "
-		"(jobid, status, return_message, start_time, end_time) "
-		"VALUES (%d, %s, %s, %s, %s)",
-		jobid,
-		quote_literal_cstr(status),
-		quote_literal_cstr(return_message),
-		quote_literal_cstr(timestamptz_to_str(start_time)),
-		quote_literal_cstr(timestamptz_to_str(end_time)));
-
-	SPI_execute(insert_sql.data, false, 0);
-
-	pfree(insert_sql.data);
+	dsm_detach(seg);
 }
 
 /* ----------------------------------------------------------------
@@ -280,7 +396,10 @@ cron_check_jobs(void)
 
 			val = SPI_getvalue(SPI_tuptable->vals[i],
 							   SPI_tuptable->tupdesc, 4);
-			strlcpy(jobs[i].database, val ? val : "", NAMEDATALEN);
+			strlcpy(jobs[i].database,
+					(val && val[0]) ? val :
+					(cron_database ? cron_database : "postgres"),
+					NAMEDATALEN);
 
 			val = SPI_getvalue(SPI_tuptable->vals[i],
 							   SPI_tuptable->tupdesc, 5);
@@ -325,20 +444,12 @@ cron_check_jobs(void)
 			/* Job is due if its next_run <= now */
 			if (timestamptz_cmp_internal(next_run, now) <= 0)
 			{
-				SetCurrentStatementStartTimestamp();
-				StartTransactionCommand();
-				SPI_connect();
-				PushActiveSnapshot(GetTransactionSnapshot());
-
-				elog(LOG, "pg_cronjobs: executing job %d: %.128s",
-					 jobs[i].jobid, jobs[i].command);
+				elog(LOG, "pg_cronjobs: executing job %d as role \"%s\" in database \"%s\": %.128s",
+					 jobs[i].jobid, jobs[i].username, jobs[i].database,
+					 jobs[i].command);
 
 				cron_execute_job(jobs[i].jobid, jobs[i].command,
-								jobs[i].database, jobs[i].username);
-
-				PopActiveSnapshot();
-				SPI_finish();
-				CommitTransactionCommand();
+								 jobs[i].database, jobs[i].username);
 			}
 		}
 		pfree(jobs);
@@ -449,7 +560,7 @@ _PG_init(void)
 							   NULL,
 							   &cron_database,
 							   "postgres",
-							   PGC_SIGHUP,
+							   process_shared_preload_libraries_in_progress ? PGC_POSTMASTER : PGC_SIGHUP,
 							   0,
 							   NULL, NULL, NULL);
 

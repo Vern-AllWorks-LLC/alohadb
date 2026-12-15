@@ -1,6 +1,6 @@
 # AlohaDB how-to guides
 
-Step-by-step setup for the AlohaDB 22 features that need more than a database connection: server settings, preloaded libraries, background workers, HTTP services, LLM endpoints and licence files. Each guide was checked step by step on AlohaDB 22.0. The same guides are published at <https://vernallworks.com/docs-alohadb-howto.php>. The reference for every extension is in the [main README](../../README.md).
+Step-by-step setup for the AlohaDB 22 features that need more than a database connection: server settings, preloaded libraries, background workers, HTTP services, LLM endpoints and licence files. Each guide was checked step by step on AlohaDB 22.0 and updated for the fixes in 22.1. The same guides are published at <https://vernallworks.com/docs-alohadb-howto.php>. The reference for every extension is in the [main README](../../README.md).
 
 ## AI and LLMs
 
@@ -18,8 +18,8 @@ Step-by-step setup for the AlohaDB 22 features that need more than a database co
 
 ## Data pipelines and storage
 
-- [Scheduled jobs, queues and change streams](jobs-queues-streaming.md): `pg_cronjobs`, `pg_queue`, `pg_cdc_arrow`.
-- [Object storage, Parquet files and storage tiering](object-storage-and-tiering.md): Parquet, CSV and JSON from files, HTTP and S3, `pg_tiering`.
+- [Scheduled jobs, queues and change streams](jobs-queues-streaming.md): `pg_cronjobs`, `pg_queue`, `pg_cdc_arrow` (standard Arrow IPC).
+- [Object storage, Parquet files and storage tiering](object-storage-and-tiering.md): Parquet, CSV and JSON from files, HTTP and S3, `pg_objectstore`, `pg_tiering`.
 
 ## Operations and security
 

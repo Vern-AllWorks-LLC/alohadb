@@ -4,7 +4,7 @@ Write HTTP handlers in JavaScript, deploy them into the database with one comman
 
 ## What you need
 
-- AlohaDB 22.0 in `/opt/alohadb` with the HTTP server running: `pg_restapi` in `shared_preload_libraries`, `pg_restapi.jwt_secret` set and, for signed-in users, `pg_auth` installed. The guide *Serve a REST API, authentication, file storage and realtime* walks through that setup; this guide uses its `notes` table, anon key and user token.
+- AlohaDB 22.1 in `/opt/alohadb` with the HTTP server running: `pg_restapi` in `shared_preload_libraries`, `pg_restapi.jwt_secret` set and, for signed-in users, `pg_auth` installed. The guide *Serve a REST API, authentication, file storage and realtime* walks through that setup; this guide uses its `notes` table, anon key and user token.
 - A superuser for the one-time setup (`CREATE EXTENSION pg_js`, server settings).
 - Python 3.9+ for the `alohadb` command (`pip install "alohadb[cli]"`). You can also deploy with plain SQL.
 - Outbound network access only if your functions call external HTTP APIs with `fetch()`.
@@ -16,7 +16,7 @@ How it works: an edge function is a SQL function `functions.<name>(request jsonb
 ```sql
 CREATE EXTENSION pg_js;
 CREATE SCHEMA functions;
-SELECT pg_js_engine_version();   -- 0.18.0 in the 22.0 release
+SELECT pg_js_engine_version();   -- 0.18.0 in the 22.1 release
 ```
 
 In `/opt/alohadb/data/postgresql.conf`:

@@ -77,6 +77,7 @@
 #include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
+#include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
@@ -185,6 +186,10 @@ static void forbidden_in_wal_sender(char firstchar);
 static bool check_log_statement(List *stmt_list);
 static int	errdetail_execute(List *raw_parsetree_list);
 static int	errdetail_params(ParamListInfo params);
+
+/* AlohaDB: statements naming a secret are logged without their text */
+#define LOGGABLE_QUERY(q) \
+	(alohadb_text_mentions_secret(q) ? "<hidden: the statement contains a secret>" : (q))
 static void bind_param_error_callback(void *arg);
 static void start_xact_command(void);
 static void finish_xact_command(void);
@@ -1085,7 +1090,7 @@ exec_simple_query(const char *query_string)
 	if (check_log_statement(parsetree_list))
 	{
 		ereport(LOG,
-				(errmsg("statement: %s", query_string),
+				(errmsg("statement: %s", LOGGABLE_QUERY(query_string)),
 				 errhidestmt(true),
 				 errdetail_execute(parsetree_list)));
 		was_logged = true;
@@ -1383,7 +1388,7 @@ exec_simple_query(const char *query_string)
 		case 2:
 			ereport(LOG,
 					(errmsg("duration: %s ms  statement: %s",
-							msec_str, query_string),
+							msec_str, LOGGABLE_QUERY(query_string)),
 					 errhidestmt(true),
 					 errdetail_execute(parsetree_list)));
 			break;
@@ -1433,7 +1438,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	ereport(DEBUG2,
 			(errmsg_internal("parse %s: %s",
 							 *stmt_name ? stmt_name : "<unnamed>",
-							 query_string)));
+							 LOGGABLE_QUERY(query_string))));
 
 	/*
 	 * Start up a transaction command so we can run parse analysis etc. (Note
@@ -1620,7 +1625,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
 					(errmsg("duration: %s ms  parse %s: %s",
 							msec_str,
 							*stmt_name ? stmt_name : "<unnamed>",
-							query_string),
+							LOGGABLE_QUERY(query_string)),
 					 errhidestmt(true)));
 			break;
 	}
@@ -2103,8 +2108,9 @@ exec_bind_message(StringInfo input_message)
 							*stmt_name ? stmt_name : "<unnamed>",
 							*portal_name ? "/" : "",
 							*portal_name ? portal_name : "",
-							psrc->query_string),
+							LOGGABLE_QUERY(psrc->query_string)),
 					 errhidestmt(true),
+					 alohadb_text_mentions_secret(psrc->query_string) ? 0 :
 					 errdetail_params(params)));
 			break;
 	}
@@ -2253,8 +2259,9 @@ exec_execute_message(const char *portal_name, long max_rows)
 						prepStmtName,
 						*portal_name ? "/" : "",
 						*portal_name ? portal_name : "",
-						sourceText),
+						LOGGABLE_QUERY(sourceText)),
 				 errhidestmt(true),
+				 alohadb_text_mentions_secret(sourceText) ? 0 :
 				 errdetail_params(portalParams)));
 		was_logged = true;
 	}
@@ -2377,8 +2384,9 @@ exec_execute_message(const char *portal_name, long max_rows)
 							prepStmtName,
 							*portal_name ? "/" : "",
 							*portal_name ? portal_name : "",
-							sourceText),
+							LOGGABLE_QUERY(sourceText)),
 					 errhidestmt(true),
+					 alohadb_text_mentions_secret(sourceText) ? 0 :
 					 errdetail_params(portalParams)));
 			break;
 	}

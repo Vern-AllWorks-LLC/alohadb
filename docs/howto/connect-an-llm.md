@@ -4,7 +4,7 @@ Configure one LLM endpoint for the whole server, then call the model from SQL wi
 
 ## What you need
 
-- AlohaDB 22.0 unpacked in `/opt/alohadb`, with a data directory in `/opt/alohadb/data` and a database `app`.
+- AlohaDB 22.1 unpacked in `/opt/alohadb`, with a data directory in `/opt/alohadb/data` and a database `app`.
 - **AlohaDB Pro**, the licensed add-on that contains `pg_nl2sql` (with `pg_llm_complete()`), `pg_docextract` and `pg_agentmem`. You need the Pro package for your platform from https://vernallworks.com/pro.php and a licence key from Vern AllWorks (info@vernallworks.com). The embeddings part (Step 7) uses only the public extensions.
 - A superuser connection (`/opt/alohadb/bin/psql -p 5432 -d app`), and permission to edit `postgresql.conf` and reload the server.
 - An LLM endpoint the database server can reach over HTTPS, and an API key for it. Two API shapes are supported: the **Anthropic Messages API** and an **OpenAI-compatible chat completions API** (many self-hosted model servers offer the second one). A third, "generic" shape is a plain JSON POST.
@@ -23,7 +23,7 @@ alohadb-pro-<version>-linux-x86_64/install.sh /opt/alohadb
 AlohaDB Pro installed into /opt/alohadb
 ```
 
-The installer refuses an AlohaDB of another major version (`this AlohaDB Pro package is for AlohaDB 22, not PostgreSQL 21.11`). Databases that already have `pg_nl2sql` from an earlier release: run `ALTER EXTENSION pg_nl2sql UPDATE;` in each of them after installing.
+The installer refuses an AlohaDB of another major version (`this AlohaDB Pro package is for AlohaDB 22, not PostgreSQL 21.11`). Databases that already have `pg_nl2sql` or `pg_agentmem` from an earlier release: run `ALTER EXTENSION pg_nl2sql UPDATE;` (and `ALTER EXTENSION pg_agentmem UPDATE;`) in each of them after installing. AlohaDB Pro 22.1 has `pg_nl2sql` 1.4 and `pg_agentmem` 1.4.
 
 Save the licence key as `alohadb_pro.license` in the data directory, readable only by the operating-system user that runs the server:
 
@@ -161,9 +161,7 @@ Another model for one call: `model => 'claude-haiku-5-5'`.
 Documents and images (Anthropic endpoints only): `pg_llm_complete_content()` sends content blocks before the prompt. A PDF read from the server's file system (`pg_read_binary_file` needs superuser or `pg_read_server_files`):
 
 ```sql
--- the SQL wrapper calls pg_llm_complete_content_c(), so grant both
-GRANT EXECUTE ON FUNCTION pg_llm_complete_content(jsonb, text, text, int, text, jsonb, text),
-                          pg_llm_complete_content_c(text, text, int, text, jsonb, text, jsonb) TO app_user;
+GRANT EXECUTE ON FUNCTION pg_llm_complete_content(jsonb, text, text, int, text, jsonb, text) TO app_user;
 
 SELECT pg_llm_complete_content(
   jsonb_build_array(jsonb_build_object('type', 'document', 'source', jsonb_build_object(
@@ -171,6 +169,8 @@ SELECT pg_llm_complete_content(
     'data', translate(encode(pg_read_binary_file('/data/in/INV-1002.pdf'), 'base64'), E'\n', '')))),
   'What is the invoice total?');
 ```
+
+Since `pg_nl2sql` 1.4 this one grant is enough (1.2 and 1.3 also needed a grant on `pg_llm_complete_content_c`, which still exists, so existing grants keep working). Documents are sent base64-encoded, so a request is about a third larger than the file; requests are limited by `pg_nl2sql.max_request_size` (Step 6).
 
 For images use `'type', 'image'` and `media_type` `image/png`, `image/jpeg`, `image/gif` or `image/webp`. To turn whole documents into table rows, use `pg_docextract` instead (see [Ingest files and extract data into tables](ingest-documents.md)).
 
@@ -241,14 +241,14 @@ SELECT pg_explain_query('SELECT count(*) FROM orders WHERE shipped_on = current_
 - `statement_timeout` and `pg_cancel_backend()` interrupt a call that is waiting for the model.
 - `max_tokens` (default 16000) caps the output of each call; pick a smaller value for short answers.
 - `effort => 'low'` (Anthropic endpoints) makes the model think less; `model =>` picks a cheaper model per call. `pg_nl2sql.model` can also be set per role: `ALTER ROLE app_user SET pg_nl2sql.model = 'claude-haiku-5-5';`.
-- Requests are limited to 8 MB and replies to 4 MB.
+- Requests are limited by `pg_nl2sql.max_request_size` (default 64 MB; superuser setting, 1 MB to 512 MB) and replies to 4 MB. A larger request fails with `LLM request of N bytes exceeds pg_nl2sql.max_request_size (65536 kB)`.
 - Grant the LLM functions only to roles that should spend money; for HTTP clients, give each API key a role with only those grants.
 
 ## Step 7 — Produce embeddings
 
 Vector search needs an embedding for each row and query. `pg_nl2sql` does not create embeddings; the public extensions do it through any SQL function `fn(text) RETURNS vector` that you register with `pg_embeddings`.
 
-**From an embeddings service over plain HTTP** (on the same host or internal network) with `pg_http`. `pg_http` speaks only `http://` (an `https://` URL raises `HTTPS is not supported without libcurl`), and it is off until a superuser enables it:
+**From an embeddings service over HTTP or HTTPS** with `pg_http`. `https://` URLs go through libcurl, with certificate and host name checks against the system CA bundle; redirects are not followed. `pg_http` is off until a superuser enables it:
 
 ```ini
 pg_http.enabled = on        # postgresql.conf, then SELECT pg_reload_conf();
@@ -280,7 +280,9 @@ REVOKE EXECUTE ON FUNCTION http_get(text, jsonb, int), http_post(text, text, jso
 ALTER FUNCTION embed_text(text) SECURITY DEFINER SET search_path = public;
 ```
 
-**From an HTTPS endpoint** with PL/Python (bundled with the prebuilt packages). The key comes from the server's environment, so it never appears in SQL:
+An API key passed in the headers of `http_post()` is part of the SQL text. To keep it in a table that only superusers can read, use the `rag_embed()` function from Step 3 of the [RAG guide](rag.md).
+
+**With PL/Python** (bundled with the prebuilt packages), the key can come from the server's environment instead, so it never appears in SQL or in a table:
 
 ```sql
 CREATE EXTENSION plpython3u;
@@ -334,7 +336,9 @@ SELECT pg_nl2sql('how many tables are there');
 | `LLM reply was cut off at max_tokens` | Pass a larger `max_tokens`. |
 | `LLM declined the request (stop_reason "refusal" ...)` | The model refused; rephrase the prompt. |
 | `document and image content needs an Anthropic endpoint (pg_nl2sql.api_format)` | `pg_llm_complete_content()` only works with the `anthropic` shape. |
-| `permission denied for function pg_llm_complete` (or `pg_nl2sql`, `pg_nl2sql_execute`) | Grant `EXECUTE` to the role (Steps 4 and 5). |
+| `LLM request of N bytes exceeds pg_nl2sql.max_request_size (65536 kB)` | A large document. A superuser can raise `pg_nl2sql.max_request_size`; for `pg_docextract`, `method => 'text'` sends much less. |
+| `could not connect to "host:port"` (http) or `HTTPS request failed: ...` (https) from `http_post()` | The embeddings service is unreachable, or, for `https://`, its certificate does not verify against the system CA bundle (for example `HTTPS request failed: SSL certificate problem: self-signed certificate`). |
+| `permission denied for function pg_llm_complete` (or `pg_llm_complete_content`, `pg_nl2sql`, `pg_nl2sql_execute`) | Grant `EXECUTE` to the role (Steps 4 and 5). A `permission denied for function pg_llm_complete_content_c` means the database still has `pg_nl2sql` 1.3 or older: `ALTER EXTENSION pg_nl2sql UPDATE;`. |
 | `function return row and query-specified return row do not match` | The `AS t(...)` column list of `pg_nl2sql_execute()` does not match the generated query; check the `NOTICE` with the SQL. |
 | `permission denied to set parameter "pg_nl2sql.endpoint"` | Endpoint, key, API shape and `anthropic_version` are superuser settings. |
 
@@ -350,6 +354,7 @@ SELECT pg_nl2sql('how many tables are there');
 | `pg_nl2sql.model` | `claude-opus-5-5` | any session | default model |
 | `pg_nl2sql.timeout` | `300` (s) | any session | timeout of one HTTP call (1-3600 s); connecting is limited to 30 s |
 | `pg_nl2sql.anthropic_version` | `2026-10-21` | reload (superuser) | `anthropic-version` header |
+| `pg_nl2sql.max_request_size` | `64MB` | superuser `SET` or reload | largest LLM request body (1 MB to 512 MB); documents count base64-encoded |
 | `alohadb_pro.license_key` | empty | reload (superuser-only; hidden from other roles) | licence key text; when empty the file `alohadb_pro.license` in the data directory is read |
 | `pg_http.enabled` | `off` | reload (superuser) | allow `pg_http` requests |
 
@@ -358,7 +363,7 @@ SELECT pg_nl2sql('how many tables are there');
 | Function | Returns | Notes |
 |---|---|---|
 | `pg_llm_complete(prompt, system, max_tokens DEFAULT 16000, model, json_schema, effort)` | `text` | not granted to `PUBLIC`; NULL prompt returns NULL |
-| `pg_llm_complete_content(content jsonb, prompt, system, max_tokens, model, json_schema, effort)` | `text` | content blocks (documents, images) before the prompt; Anthropic shape only |
+| `pg_llm_complete_content(content jsonb, prompt, system, max_tokens, model, json_schema, effort)` | `text` | content blocks (documents, images) before the prompt; Anthropic shape only; not granted to `PUBLIC` (one grant is enough since 1.4) |
 | `pg_nl2sql(question)` | `text` | generated SQL; not granted to `PUBLIC` (also `pg_nl2sql_execute`, `pg_explain_query`) |
 | `pg_nl2sql_execute(question)` | `SETOF record` | runs the SQL read-only; needs `AS t(...)` |
 | `pg_explain_query(sql)` | `text` | plain-English explanation |

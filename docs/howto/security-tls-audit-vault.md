@@ -4,7 +4,7 @@ Encrypt client connections with hybrid post-quantum TLS, encrypt stored data wit
 
 ## What you need
 
-- AlohaDB 22.0 unpacked in `/opt/alohadb`, data directory `/opt/alohadb/data`, a database `app`. The release packages bundle OpenSSL 3.5 or later, which the post-quantum parts need.
+- AlohaDB 22.1 unpacked in `/opt/alohadb`, data directory `/opt/alohadb/data`, a database `app`. The release packages bundle OpenSSL 3.5 or later, which the post-quantum parts need.
 - Permission to edit `postgresql.conf` and restart the server (`pg_audit` is loaded at server start).
 - A TLS certificate and key in PEM format, or `openssl` to make a self-signed pair for testing.
 - For decrypting audit logs outside the database (optional): Python 3 with `pip install cryptography`.
@@ -109,7 +109,7 @@ Keeping a private key in a plain table is only for the demonstration. Decrypt in
 
 `pg_vault` stores secrets encrypted with AES-256 (OpenPGP symmetric encryption from `pgcrypto`) under a server-wide passphrase, `pg_vault.passphrase`.
 
-1. Create a passphrase file and a configuration file that sets it, both readable only by the server user, and include the latter from `postgresql.conf`. Do not use `ALTER SYSTEM` for it: the statement text would land in the audit log (Step 5) and in any statement logging.
+1. Create a passphrase file and a configuration file that sets it, both readable only by the server user, and include the latter from `postgresql.conf`. Avoid `ALTER SYSTEM` for it: the server log and the audit log (Step 5) hide the value, but it stays in your `psql` history.
 
    ```sh
    cd /opt/alohadb
@@ -130,9 +130,9 @@ Keeping a private key in a plain table is only for the demonstration. Decrypt in
    bin/pg_ctl -D /opt/alohadb/data -l /opt/alohadb/data/server.log restart
    ```
 
-   Only superusers and members of `pg_read_all_settings` may read the passphrase; other roles get `permission denied to examine "pg_vault.passphrase"`. That check exists once the `pg_vault` library is loaded. Without the preload, a session that has not yet called a vault function can still read the value from the configuration file with `SHOW pg_vault.passphrase`.
+   Only superusers and members of `pg_read_all_settings` may read the passphrase; other roles get `permission denied to examine "pg_vault.passphrase"`, also in sessions that have not loaded the `pg_vault` library yet.
 
-   Back up `vault.pass` separately from the database: without it, the secrets cannot be decrypted. Use a restart, not a reload, whenever you change this file: on a reload the server writes `parameter "pg_vault.passphrase" changed to "..."` with the new value into the server log.
+   Back up `vault.pass` separately from the database: without it, the secrets cannot be decrypted. A reload applies a changed file. The server log then shows only `parameter "pg_vault.passphrase" changed`, never the value.
 
 2. Create the extension (it installs `pgcrypto` and a role `vault_admin`) and store a secret:
 
@@ -157,7 +157,7 @@ Keeping a private key in a plain table is only for the demonstration. Decrypt in
    SELECT operation, key_name, performed_by, performed_at FROM pg_vault_audit ORDER BY id;
    ```
 
-4. Rotate the passphrase: write the new one into `vault.conf`, re-encrypt every secret, then restart. Read both passphrases from files so they stay out of your history, and stop a failed call from copying them into the server log:
+4. Rotate the passphrase: write the new one into `vault.conf`, re-encrypt every secret, then reload. Read both passphrases from files so they stay out of your history. The server does not log statements that call `pg_vault_store()` or `pg_vault_rotate_key()`, also when they fail (`statement: <hidden: the statement contains a secret>`), so the passphrases do not reach the server log:
 
    ```sh
    cd /opt/alohadb
@@ -166,13 +166,12 @@ Keeping a private key in a plain table is only for the demonstration. Decrypt in
    ```
 
    ```sql
-   SET log_min_error_statement = panic;
    \set old_pass `cat /opt/alohadb/vault.pass`
    \set new_pass `cat /opt/alohadb/vault.pass.new`
    SELECT pg_vault_rotate_key(:'old_pass', :'new_pass');   -- number of secrets re-encrypted
    ```
 
-   Restart the server, check `pg_vault_fetch`, then `mv vault.pass.new vault.pass`. Between the rotation and the restart, `pg_vault_fetch` fails with `Wrong key or corrupt data`. A wrong old passphrase fails the whole rotation with the same error and changes nothing.
+   Reload (`SELECT pg_reload_conf();`), check `pg_vault_fetch`, then `mv vault.pass.new vault.pass`. Between the rotation and the reload, `pg_vault_fetch` fails with `Wrong key or corrupt data`. A wrong old passphrase fails the whole rotation with the same error and changes nothing.
 
 ## Step 5 — Write an encrypted audit log (`pg_audit`)
 
@@ -195,12 +194,12 @@ Keeping a private key in a plain table is only for the demonstration. Decrypt in
    pg_audit.log_directory = '/opt/alohadb/audit'
    pg_audit.log_format = json                 # or csv (default)
    #pg_audit.databases = '*'                  # or a list: 'app, billing'
-   #pg_audit.operations = 'insert,update,delete,create_role,alter_role,drop_role,grant,alter_system'
+   #pg_audit.operations = 'insert,update,delete,merge,truncate,copy_from,create_role,alter_role,drop_role,grant,alter_system'
    #pg_audit.log_query_text = on
    include 'audit_key.conf'
    ```
 
-   As with the vault passphrase, use a restart for key changes: a reload logs the new key in the server log.
+   A later key change takes effect with a reload; as with the vault passphrase, the server log shows only that the setting changed, not the key.
 
 3. Create the SQL functions and check the status:
 
@@ -215,16 +214,17 @@ Keeping a private key in a plain table is only for the demonstration. Decrypt in
     t       | json       | t
    ```
 
-   The key must be empty or exactly 64 hex digits. An invalid value in a configuration file is ignored with `WARNING:  invalid value for parameter "pg_audit.encryption_key": "..."` in the server log at startup. The key then stays empty, `encryption_active` shows `f`, and entries go unencrypted to `audit-*.log`, so check `encryption_active` after every key change. `ALTER SYSTEM SET pg_audit.encryption_key` refuses an invalid value with `The key must be 64 hexadecimal digits (256 bits), e.g. from "openssl rand -hex 32".`
+   The key must be empty or exactly 64 hex digits. An invalid value in a configuration file is ignored with `WARNING:  invalid value for parameter "pg_audit.encryption_key"` in the server log (the value itself is not logged). The key then stays empty, `encryption_active` shows `f`, and entries go unencrypted to `audit-*.log`, so check `encryption_active` after every key change. `ALTER SYSTEM SET pg_audit.encryption_key` refuses an invalid value with `The key must be 64 hexadecimal digits (256 bits), e.g. from "openssl rand -hex 32".`
 
-What is recorded: top-level `INSERT`, `UPDATE` and `DELETE` statements (with the table and row count) and the role, `GRANT`/`REVOKE`, database and `ALTER SYSTEM` statements listed in `pg_audit.operations` (`grant_role`, `create_database`, `alter_database`, `drop_database` are not in the default list). Each entry has the time, database, user, client, operation, table, rows, query text, transaction id and process id. A statement is recorded when it finishes, also if its transaction later rolls back. `SELECT`, `MERGE`, `COPY` and `TRUNCATE` are not recorded. Query text is written as sent, passwords included; with encryption on, `audit_decrypt_log` masks them when reading.
+What is recorded: `INSERT`, `UPDATE`, `DELETE` and `MERGE` statements (with the table and row count; also those run inside functions), `TRUNCATE`, `COPY ... FROM` (operations `truncate` and `copy_from`), and the role, `GRANT`/`REVOKE`, database and `ALTER SYSTEM` statements listed in `pg_audit.operations` (`grant_role`, `create_database`, `alter_database`, `drop_database` are not in the default list). Each entry has the time, database, user, client, operation, table, rows, query text, transaction id and process id. The query text is that of the one statement, also when the client sent several in one string. A statement is recorded when it finishes, also if its transaction later rolls back. `SELECT` and `COPY ... TO` are not recorded.
+
+Secrets are removed before an entry is written: passwords in role statements become `'***'`, and in statements that set a secret setting (such as `pg_vault.passphrase` or `pg_audit.encryption_key`) or call `pg_vault_store()`, `pg_vault_rotate_key()` or `audit_decrypt_log()`, every quoted literal becomes `'***'`. The files therefore hold no passwords, encrypted or not.
 
 ### Read and verify the log
 
-A superuser can decrypt in SQL. `audit_decrypt_log(line, key, redact)` checks each line's GCM tag, so a modified line or a wrong key fails with `decryption failed — invalid key or corrupted data`; `redact` (default `true`) replaces passwords with `***`:
+A superuser can decrypt in SQL. `audit_decrypt_log(line, key, redact)` checks each line's GCM tag, so a modified line or a wrong key fails with `decryption failed — invalid key or corrupted data`; `redact` (default `true`) also masks passwords when reading, for entries written by releases before 22.1. Statements that call `audit_decrypt_log()` are not written to the server log, so the key stays out of it:
 
 ```sql
-SET log_min_error_statement = panic;     -- keep the key out of the server log if a line fails
 \set audit_key `cat /opt/alohadb/audit.key`
 SELECT audit_decrypt_log(line, :'audit_key') AS entry
 FROM regexp_split_to_table(pg_read_file('/opt/alohadb/audit/audit-2026-12-14.enc.log'), E'\n') AS line
@@ -264,7 +264,7 @@ sys.exit(1 if bad else 0)
 python3 decrypt_audit.py /opt/alohadb/audit.key /opt/alohadb/audit/*.enc.log
 ```
 
-It prints the entries as written, passwords unmasked, and exits with 1 if any line fails. The tag protects each line on its own: removed lines are not detected, so ship the files to write-once storage as well.
+It prints the entries as written (passwords already masked since 22.1), and exits with 1 if any line fails. The tag protects each line on its own: removed lines are not detected, so ship the files to write-once storage as well.
 
 ## Step 6 — Protect data pages with xxHash3 checksums
 
@@ -298,10 +298,11 @@ Version `1` is FNV-1a, `2` is xxHash3. For a cluster created with `--no-data-che
 - `could not accept SSL connection: no suitable key share`: the client offers none of the groups in `ssl_groups` (for example, an older client while `ssl_groups = 'X25519MLKEM768'`).
 - `root certificate file "..." does not exist`: the `sslrootcert` path is wrong; with `sslmode=verify-full` the client must have the CA (here: `server.crt`).
 - `pq_decrypt: wrong key or corrupted data`: wrong private key or a modified envelope. `private key for ML-DSA-65 must be 4032 bytes, not 2432`: a KEM key was passed to a signature function.
-- `pg_vault.passphrase is not set`: `vault.conf` is not included or the server was not restarted. `Wrong key or corrupt data` from `pg_vault_fetch`: the active passphrase is not the one the secrets were encrypted with (for example, between a rotation and the restart).
+- `pg_vault.passphrase is not set`: `vault.conf` is not included, or the configuration was not reloaded. `Wrong key or corrupt data` from `pg_vault_fetch`: the active passphrase is not the one the secrets were encrypted with (for example, between a rotation and the reload).
+- `statement: <hidden: the statement contains a secret>` in the server log: expected for statements that name a secret setting or call `pg_vault_store()`, `pg_vault_rotate_key()` or `audit_decrypt_log()`. The match is on the text, so a statement that only mentions such a name (for example in a comment) is hidden too.
 - `permission denied for table pg_vault_secrets`: the role is not a member of `vault_admin`.
 - No audit file appears: check `pg_audit` is in `shared_preload_libraries` (`audit_log_status()` shows the active settings), the directory is writable by the server user, and the operation is in `pg_audit.operations`. Write problems are reported as `pg_audit: could not open "..."` warnings.
-- `encryption_active` is `f` although a key is configured, and the server log has `invalid value for parameter "pg_audit.encryption_key"`: the key is not 64 hex digits. Fix `audit_key.conf` and restart.
+- `encryption_active` is `f` although a key is configured, and the server log has `invalid value for parameter "pg_audit.encryption_key"` (`DETAIL:  The key must be 64 hexadecimal digits ...`): the key is not 64 hex digits. Fix `audit_key.conf` and reload.
 - `key must be a 64-character hex string (256-bit)`: the key passed to `audit_decrypt_log` is not 64 hex characters.
 - `permission denied to examine "pg_vault.passphrase"`: expected for roles that are not superusers or members of `pg_read_all_settings`.
 - `option --algorithm can only be used with --enable or --upgrade-algorithm`: `--check` detects the algorithm by itself. `cluster must be shut down`: stop the server first.
@@ -312,14 +313,14 @@ Version `1` is FNV-1a, `2` is xxHash3. For a cluster created with `--no-data-che
 |---|---|---|---|
 | `ssl` | `off` | reload | accept TLS connections |
 | `ssl_groups` | `X25519MLKEM768:X25519:prime256v1` | reload | key exchange groups, preferred first (classical groups only with OpenSSL older than 3.5) |
-| `pg_vault.passphrase` | `''` | superuser `SET`, or config file + restart | passphrase for the vault's AES-256 encryption; readable only by superusers and `pg_read_all_settings` once `pg_vault` is loaded |
+| `pg_vault.passphrase` | `''` | superuser `SET`, or config file + reload | passphrase for the vault's AES-256 encryption; readable only by superusers and `pg_read_all_settings` once `pg_vault` is loaded |
 | `pg_audit.enabled` | `off` | reload | write audit entries (library must be in `shared_preload_libraries`, restart) |
 | `pg_audit.log_directory` | `/var/log/alohadb/audit` | reload | directory for the daily files |
 | `pg_audit.log_format` | `csv` | reload | `csv` or `json` |
 | `pg_audit.databases` | `*` | reload | databases to audit, comma-separated, `*` = all |
-| `pg_audit.operations` | `insert,update,delete,create_role,alter_role,drop_role,grant,alter_system` | reload | also `grant_role`, `create_database`, `alter_database`, `drop_database` |
+| `pg_audit.operations` | `insert,update,delete,merge,truncate,copy_from,create_role,alter_role,drop_role,grant,alter_system` | reload | also `grant_role`, `create_database`, `alter_database`, `drop_database` |
 | `pg_audit.log_query_text` | `on` | reload | include the statement text |
-| `pg_audit.encryption_key` | `''` | reload (use a restart) | empty (plaintext) or 64 hex digits (AES-256-GCM key); invalid values are rejected; superusers only |
+| `pg_audit.encryption_key` | `''` | reload | empty (plaintext) or 64 hex digits (AES-256-GCM key); invalid values are rejected; superusers only |
 
 Functions:
 

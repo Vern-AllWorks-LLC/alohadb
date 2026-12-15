@@ -4,7 +4,7 @@ Have an LLM read invoices, forms and reports (PDF, Word, Excel, PowerPoint, lega
 
 ## What you need
 
-- AlohaDB 22.0 unpacked in `/opt/alohadb`, with a data directory in `/opt/alohadb/data` and a database `app`.
+- AlohaDB 22.1 unpacked in `/opt/alohadb`, with a data directory in `/opt/alohadb/data` and a database `app`.
 - **AlohaDB Pro** with a licence that includes the feature `docextract`. `pg_docextract` is part of the licensed add-on: get the package at https://vernallworks.com/pro.php and a licence key from Vern AllWorks (info@vernallworks.com).
 - An LLM endpoint configured in `pg_nl2sql` (endpoint, API key, model). Follow Steps 1 to 3 of [Connect AlohaDB to an LLM](connect-an-llm.md) first.
 - PL/Python (`plpython3u`): the prebuilt AlohaDB packages include it with their own Python runtime.
@@ -161,7 +161,7 @@ SELECT docextract_into('{invoices,invoice_lines}', pg_read_binary_file('/data/in
 
 `source_column` names a column that receives the file name, so you can find a document's rows later. All rows of one document are inserted in one go: if the table rejects a value (a malformed date, a duplicate key), the call raises the error and nothing from that document is inserted.
 
-**Methods.** `method => 'auto'` (the default) sends PDFs and images (PNG, JPEG, GIF, WebP) to the model as files when the endpoint uses the Anthropic shape, and everything else as text. `'text'` always converts to text (PDFs through `pdftotext`). `'native'` always sends the file (PDF and images only). The `method` field of the result shows what was used.
+**Methods.** `method => 'auto'` (the default) sends PDFs of up to 30 MB and images (PNG, JPEG, GIF, WebP) to the model as files when the endpoint uses the Anthropic shape, and everything else as text. `'text'` always converts to text (PDFs through `pdftotext`). `'native'` always sends the file (PDF and images only). The `method` field of the result shows what was used.
 
 **Archive.** Files in the archive are never overwritten. The same document again reuses its archived file, and a different document with the same name is stored as `name (2).pdf`. If the archive cannot be written, the extraction still succeeds with a warning. `SET docextract.archive = off;` turns archiving off for a session. The file is written when `docextract_into` finishes, so if the calling transaction rolls back, the archived copy stays.
 
@@ -198,7 +198,7 @@ SELECT cron_schedule_named('docextract_queue', '* * * * *',
 SELECT jobname, last_run, last_status FROM cron_job_status();
 ```
 
-Scheduled commands run in the database named by `pg_cronjobs.database` with superuser rights, so this one job processes the documents queued by every role (each job still runs as the role that queued it).
+A scheduled command runs as the role that scheduled it, in the database it was scheduled in. Scheduled by a superuser, as here, this one job processes the documents queued by every role (each document job still runs as the role that queued it).
 
 Job status and housekeeping:
 
@@ -256,7 +256,7 @@ SET docextract.max_chunk_chars = 60000;     -- smaller parts, for models with a 
 SET docextract.max_tokens = 32000;          -- output cap per call (default 16000)
 ```
 
-A PDF sent as a file (`native`) is never split. Requests are limited to 8 MB, so for PDFs larger than about 6 MB use `method => 'text'`.
+A PDF sent as a file (`native`) is never split. The request is limited by `pg_nl2sql.max_request_size` (default 64 MB). The file is sent base64-encoded, a third larger than the file, so the default fits PDFs up to about 45 MB. For larger PDFs a superuser can raise the setting (up to 512 MB, if your endpoint accepts that much), or use `method => 'text'`.
 
 ## Step 10 — Check runs and re-process a document
 
@@ -329,7 +329,7 @@ SELECT count(*) FROM docextract_jobs WHERE status = 'pending';
 | `duplicate key value violates unique constraint "invoices_invoice_no_key"` | The document was already extracted; nothing was inserted. Re-process as in Step 10. |
 | `invalid input syntax for type date: "20 Nov"` | The model returned a value the column rejects; add `instructions` or a column comment. |
 | `WARNING: could not archive "n.txt": ...` with `HINT: Check docextract.archive_dir` | The archive directory is missing or not writable by the server user; the rows were inserted anyway. |
-| `LLM request exceeds 8388608 bytes` | A large PDF was sent as a file: use `method => 'text'`. |
+| `LLM request of N bytes exceeds pg_nl2sql.max_request_size (65536 kB)` | A large PDF was sent as a file: raise `pg_nl2sql.max_request_size` (superuser) or use `method => 'text'`. |
 | `method native is for PDF and image files` | Use `auto` or `text` for other formats. |
 | Queue error `invalid input syntax for type json` | The model's reply was not JSON (for example an endpoint without structured output). Check the endpoint and model. |
 | `file path "/etc/passwd" is not in allowed directories` | Add the directory to `pg_parquetio.allowed_paths`. |

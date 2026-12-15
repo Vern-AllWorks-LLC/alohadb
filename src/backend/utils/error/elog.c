@@ -84,6 +84,7 @@
 #include "storage/ipc.h"
 #include "storage/proc.h"
 #include "tcop/tcopprot.h"
+#include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/memutils.h"
 #include "utils/pg_locale.h"
@@ -3211,6 +3212,10 @@ check_log_of_query(ErrorData *edata)
 
 	/* query string available? */
 	if (debug_query_string == NULL)
+		return false;
+
+	/* AlohaDB: never log a statement that carries a secret */
+	if (alohadb_text_mentions_secret(debug_query_string))
 		return false;
 
 	return true;

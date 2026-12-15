@@ -5,8 +5,9 @@
  *
  *	  Provides a background worker that monitors database connection
  *	  activity and can auto-suspend the database when idle.  An external
- *	  orchestrator reads the suspend marker file and performs the actual
- *	  shutdown.  SQL functions expose status, manual suspend, configuration,
+ *	  orchestrator reads the suspend marker file (pg_scale.marker_file,
+ *	  default "pg_suspended" in the data directory) and performs the actual
+ *	  shutdown.  New activity clears the suspended state and the marker.  SQL functions expose status, manual suspend, configuration,
  *	  and activity queries.
  *
  * Copyright (c) 2025, AlohaDB
@@ -39,11 +40,16 @@
 #include "lib/stringinfo.h"
 #include "utils/tuplestore.h"
 
+#include <fcntl.h>
 #include <unistd.h>
+
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0			/* Windows */
+#endif
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_scale",
-					.version = "1.0"
+					.version = "1.1"
 );
 
 /* SQL-callable function declarations -- must be in same file as implementation */
@@ -66,6 +72,7 @@ typedef struct ScaleSharedState
 	int			current_connections;
 	int			active_connections;
 	bool		suspended;
+	TimestampTz suspended_at;
 } ScaleSharedState;
 
 static ScaleSharedState *scale_shared = NULL;
@@ -82,9 +89,44 @@ static int	scale_suspend_after_guc = 3600;		/* seconds, default 1 hour */
 static int	scale_min_connections_guc = 0;
 static bool scale_auto_suspend_guc = false;
 static char *scale_suspend_command_guc = NULL;
+static char *scale_marker_file_guc = NULL;
+static char *scale_database_guc = NULL;
+static int	scale_check_interval_guc = 10;	/* seconds */
 
-/* Marker file path for external orchestrators */
-#define SUSPEND_MARKER_FILE "/tmp/pg_suspended"
+/*
+ * Write the suspend marker: the orchestrator watches for this file.  A
+ * relative path is relative to the data directory.  O_NOFOLLOW: never
+ * write through a symlink.
+ */
+static bool
+scale_write_marker(void)
+{
+	int			fd;
+	bool		ok;
+
+	if (scale_marker_file_guc == NULL || scale_marker_file_guc[0] == '\0')
+		return true;
+	fd = open(scale_marker_file_guc,
+			  O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | PG_BINARY, 0600);
+	if (fd < 0)
+	{
+		elog(WARNING, "pg_scale: could not write suspend marker file \"%s\": %m",
+			 scale_marker_file_guc);
+		return false;
+	}
+	ok = write(fd, "suspended\n", 10) == 10;
+	close(fd);
+	return ok;
+}
+
+static void
+scale_remove_marker(void)
+{
+	if (scale_marker_file_guc && scale_marker_file_guc[0] != '\0' &&
+		unlink(scale_marker_file_guc) != 0 && errno != ENOENT)
+		elog(WARNING, "pg_scale: could not remove suspend marker file \"%s\": %m",
+			 scale_marker_file_guc);
+}
 
 /* ----------------------------------------------------------------
  * scale_shmem_size
@@ -156,13 +198,23 @@ scale_main(Datum main_arg)
 
 	BackgroundWorkerUnblockSignals();
 
-	/* Connect to the default database for SPI queries */
-	BackgroundWorkerInitializeConnection("postgres", NULL, 0);
+	/* Connect to the configured database for SPI queries */
+	BackgroundWorkerInitializeConnection(scale_database_guc, NULL, 0);
+
+	/* A marker left from before a restart is stale */
+	scale_remove_marker();
 
 	elog(LOG, "pg_scale: background worker started "
 		 "(suspend_after=%ds, auto_suspend=%s)",
 		 scale_suspend_after_guc,
 		 scale_auto_suspend_guc ? "on" : "off");
+
+	{
+	/* the settings last applied, so a reload only overrides what changed */
+	int			applied_suspend_after = scale_suspend_after_guc;
+	int			applied_min_connections = scale_min_connections_guc;
+	bool		applied_auto_suspend = scale_auto_suspend_guc;
+	int64		last_sessions = -1;
 
 	for (;;)
 	{
@@ -170,11 +222,12 @@ scale_main(Datum main_arg)
 		int		total_conns = 0;
 		int		active_conns = 0;
 		TimestampTz last_active = 0;
+		int64	sessions = -1;
 		int		ret;
 
 		rc = WaitLatch(MyLatch,
 					   WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,
-					   10000L,		/* 10 second timeout */
+					   scale_check_interval_guc * 1000L,
 					   PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 
@@ -189,13 +242,20 @@ scale_main(Datum main_arg)
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
 
-			/* Push reloaded GUC values into shared memory */
+			/*
+			 * Push changed settings into shared memory.  Values set with
+			 * scale_configure() stay unless the same setting changed in the
+			 * configuration.
+			 */
 			if (scale_shared)
 			{
 				LWLockAcquire(scale_shared->lock, LW_EXCLUSIVE);
-				scale_shared->auto_suspend_enabled = scale_auto_suspend_guc;
-				scale_shared->suspend_after_secs = scale_suspend_after_guc;
-				scale_shared->min_connections = scale_min_connections_guc;
+				if (scale_auto_suspend_guc != applied_auto_suspend)
+					scale_shared->auto_suspend_enabled = applied_auto_suspend = scale_auto_suspend_guc;
+				if (scale_suspend_after_guc != applied_suspend_after)
+					scale_shared->suspend_after_secs = applied_suspend_after = scale_suspend_after_guc;
+				if (scale_min_connections_guc != applied_min_connections)
+					scale_shared->min_connections = applied_min_connections = scale_min_connections_guc;
 				LWLockRelease(scale_shared->lock);
 			}
 
@@ -210,10 +270,17 @@ scale_main(Datum main_arg)
 		SPI_connect();
 		PushActiveSnapshot(GetTransactionSnapshot());
 
+		/*
+		 * Connections and their states, plus the number of sessions ever
+		 * started (pg_stat_database.sessions): a growing count means a
+		 * client connected since the last sample, even if it has already
+		 * gone again.
+		 */
 		ret = SPI_execute(
 			"SELECT count(*)::int, "
 			"count(*) FILTER (WHERE state = 'active')::int, "
-			"max(CASE WHEN state != 'idle' THEN state_change END) "
+			"max(CASE WHEN state != 'idle' THEN state_change END), "
+			"(SELECT sum(sessions)::int8 FROM pg_stat_database) "
 			"FROM pg_stat_activity "
 			"WHERE backend_type = 'client backend'",
 			true, 0);
@@ -234,12 +301,17 @@ scale_main(Datum main_arg)
 			if (isnull)
 				active_conns = 0;
 
-			if (!isnull)
 			{
 				Datum	d = SPI_getbinval(SPI_tuptable->vals[0],
 										  SPI_tuptable->tupdesc, 3, &isnull);
 				if (!isnull)
 					last_active = DatumGetTimestampTz(d);
+			}
+			{
+				Datum	d = SPI_getbinval(SPI_tuptable->vals[0],
+										  SPI_tuptable->tupdesc, 4, &isnull);
+				if (!isnull)
+					sessions = DatumGetInt64(d);
 			}
 		}
 
@@ -253,10 +325,27 @@ scale_main(Datum main_arg)
 			LWLockAcquire(scale_shared->lock, LW_EXCLUSIVE);
 			scale_shared->current_connections = total_conns;
 			scale_shared->active_connections = active_conns;
-			if (last_active != 0)
+			if (last_active != 0 && last_active > scale_shared->last_activity)
 				scale_shared->last_activity = last_active;
-			else if (active_conns > 0)
+			if (active_conns > 0 ||
+				(sessions >= 0 && last_sessions >= 0 && sessions > last_sessions))
 				scale_shared->last_activity = GetCurrentTimestamp();
+			if (sessions >= 0)
+				last_sessions = sessions;
+
+			/*
+			 * Activity after a suspend (the server was not stopped, or it
+			 * was started again): clear the suspended state and the marker.
+			 */
+			if (scale_shared->suspended &&
+				scale_shared->last_activity > scale_shared->suspended_at)
+			{
+				scale_shared->suspended = false;
+				LWLockRelease(scale_shared->lock);
+				scale_remove_marker();
+				elog(LOG, "pg_scale: activity after suspend, resumed");
+				LWLockAcquire(scale_shared->lock, LW_EXCLUSIVE);
+			}
 
 			/*
 			 * Check auto-suspend conditions: auto_suspend enabled, not
@@ -276,6 +365,7 @@ scale_main(Datum main_arg)
 				if (idle_secs >= scale_shared->suspend_after_secs)
 				{
 					scale_shared->suspended = true;
+					scale_shared->suspended_at = now;
 					LWLockRelease(scale_shared->lock);
 
 					elog(LOG, "pg_scale: auto-suspending database "
@@ -283,18 +373,7 @@ scale_main(Datum main_arg)
 						 idle_secs, total_conns);
 
 					/* Write marker file for external orchestrator */
-					{
-						FILE   *fp = fopen(SUSPEND_MARKER_FILE, "w");
-						if (fp)
-						{
-							fprintf(fp, "suspended\n");
-							fclose(fp);
-						}
-						else
-							elog(WARNING,
-								 "pg_scale: could not write suspend "
-								 "marker file: %m");
-					}
+					(void) scale_write_marker();
 
 					/* Run external suspend command if configured */
 					if (scale_suspend_command_guc &&
@@ -316,6 +395,7 @@ scale_main(Datum main_arg)
 
 			LWLockRelease(scale_shared->lock);
 		}
+	}
 	}
 }
 
@@ -372,6 +452,40 @@ _PG_init(void)
 							   &scale_suspend_command_guc,
 							   "",
 							   PGC_SIGHUP,
+							   0,
+							   NULL, NULL, NULL);
+
+	/* ---- GUC: pg_scale.marker_file ---- */
+	DefineCustomStringVariable("pg_scale.marker_file",
+							   "File written when the server is suspended.",
+							   "A relative path is relative to the data directory; "
+							   "empty means no marker file.  It is removed when "
+							   "activity resumes.",
+							   &scale_marker_file_guc,
+							   "pg_suspended",
+							   PGC_SIGHUP,
+							   GUC_SUPERUSER_ONLY,
+							   NULL, NULL, NULL);
+
+	/* ---- GUC: pg_scale.check_interval ---- */
+	DefineCustomIntVariable("pg_scale.check_interval",
+							"How often the worker samples activity.",
+							NULL,
+							&scale_check_interval_guc,
+							10,
+							1,
+							3600,
+							PGC_SIGHUP,
+							GUC_UNIT_S,
+							NULL, NULL, NULL);
+
+	/* ---- GUC: pg_scale.database ---- */
+	DefineCustomStringVariable("pg_scale.database",
+							   "Database the pg_scale worker connects to.",
+							   NULL,
+							   &scale_database_guc,
+							   "postgres",
+							   PGC_POSTMASTER,
 							   0,
 							   NULL, NULL, NULL);
 
@@ -516,7 +630,6 @@ Datum
 scale_suspend(PG_FUNCTION_ARGS)
 {
 	StringInfoData result;
-	FILE	   *fp;
 
 	if (!scale_shared)
 	{
@@ -529,22 +642,18 @@ scale_suspend(PG_FUNCTION_ARGS)
 	initStringInfo(&result);
 
 	/* Write marker file */
-	fp = fopen(SUSPEND_MARKER_FILE, "w");
-	if (fp)
-	{
-		fprintf(fp, "suspended\n");
-		fclose(fp);
+	if (scale_marker_file_guc == NULL || scale_marker_file_guc[0] == '\0')
+		appendStringInfoString(&result, "No marker file configured. ");
+	else if (scale_write_marker())
 		appendStringInfo(&result, "Marker file written to %s. ",
-						 SUSPEND_MARKER_FILE);
-	}
+						 scale_marker_file_guc);
 	else
-	{
-		appendStringInfo(&result, "WARNING: Could not write marker file. ");
-	}
+		appendStringInfoString(&result, "WARNING: Could not write marker file. ");
 
 	/* Mark as suspended in shared memory */
 	LWLockAcquire(scale_shared->lock, LW_EXCLUSIVE);
 	scale_shared->suspended = true;
+	scale_shared->suspended_at = GetCurrentTimestamp();
 	LWLockRelease(scale_shared->lock);
 
 	/* Run external suspend command if configured */
