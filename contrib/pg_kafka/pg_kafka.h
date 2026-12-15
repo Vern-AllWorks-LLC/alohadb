@@ -1,25 +1,74 @@
+/*-------------------------------------------------------------------------
+ *
+ * pg_kafka.h
+ *	  Inbound streaming consumers (Kafka protocol and Kinesis API).
+ *
+ * Copyright (c) 2025-2026, AlohaDB
+ *
+ * IDENTIFICATION
+ *	  contrib/pg_kafka/pg_kafka.h
+ *
+ *-------------------------------------------------------------------------
+ */
 #ifndef ALOHADB_KAFKA_H
 #define ALOHADB_KAFKA_H
 
 #include "postgres.h"
 #include "fmgr.h"
+#include "lib/stringinfo.h"
 
 extern int	kafka_poll_interval_ms;
 extern char *kafka_database;
 
-pg_noreturn void		pg_kafka_worker_main(Datum main_arg);
+/*
+ * One configured consumer as read from pg_kafka_consumers, plus the
+ * connection state the worker keeps for it between polls.  Lives in the
+ * worker's long-lived memory context.
+ */
+typedef struct KafkaConsumer
+{
+	int64		consumer_id;
+	char	   *name;
+	char	   *type;			/* "kafka" or "kinesis" */
+	char	   *fingerprint;	/* all settings; a change rebuilds the state */
+	int			batch_size;
+
+	/* Kafka */
+	char	   *brokers;
+	char	   *topic;
+	char	   *group_id;
+	char	   *offset_reset;
+
+	/* Kinesis */
+	char	   *stream;			/* stream ARN or name */
+	char	   *region;
+	char	   *iterator_type;
+	char	   *endpoint;		/* NULL = the regional endpoint */
+	char	   *access_key;
+	char	   *secret_key;
+	char	   *session_token;
+
+	/* Extra settings (jsonb text) */
+	char	   *properties;
+
+	void	   *state;			/* kafka_consumer.c / kinesis_consumer.c */
+	bool		seen;			/* still configured in this cycle */
+} KafkaConsumer;
+
+pg_noreturn void pg_kafka_worker_main(Datum main_arg);
+
+/* pg_kafka.c: helpers shared by the consumers */
+extern Datum kafka_payload_datum(const char *data, size_t len, bool *isnull);
+extern void kafka_record_error(KafkaConsumer *c, const char *msg);
 
 /* kafka_consumer.c */
-extern int64 kafka_poll_once(int64 consumer_id,
-							 const char *consumer_name,
-							 const char *consumer_type,
-							 const char *brokers,
-							 const char *topic,
-							 const char *group_id);
+extern void kafka_consumer_poll(KafkaConsumer *c);
+extern void kafka_consumer_close(KafkaConsumer *c);
+extern bool kafka_client_available(void);
 
-/* SQL-callable consumer management */
-extern Datum kafka_consumer_start(PG_FUNCTION_ARGS);
-extern Datum kafka_consumer_stop(PG_FUNCTION_ARGS);
-extern Datum kafka_consumer_status(PG_FUNCTION_ARGS);
+/* kinesis_consumer.c */
+extern void kinesis_consumer_poll(KafkaConsumer *c);
+extern void kinesis_consumer_close(KafkaConsumer *c);
+extern bool kinesis_client_available(void);
 
 #endif							/* ALOHADB_KAFKA_H */

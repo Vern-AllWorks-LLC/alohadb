@@ -1,227 +1,380 @@
 /*-------------------------------------------------------------------------
  *
  * pg_kafka.c
- *	  Kafka/Kinesis consumer background worker and SQL management functions.
+ *	  Inbound streaming into tables: one background worker reads every
+ *	  enabled consumer in pg_kafka_consumers (Kafka-protocol topics and
+ *	  Kinesis-API streams) and stores the records in pg_kafka_messages.
  *
- *	  The background worker periodically polls enabled consumers and
- *	  writes received messages to pg_kafka_messages.
- *	  Actual protocol I/O is in kafka_consumer.c.
+ *	  Delivery is at least once: records are committed to the database
+ *	  before the consumer position (Kafka offsets, Kinesis sequence
+ *	  numbers) moves on, so a crash can repeat records but never lose
+ *	  them.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025-2026, AlohaDB
  *
  * IDENTIFICATION
  *	  contrib/pg_kafka/pg_kafka.c
  *
  *-------------------------------------------------------------------------
  */
-
 #include "postgres.h"
 
+#include "access/xact.h"
+#include "catalog/pg_type_d.h"
+#include "executor/spi.h"
+#include "fmgr.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "nodes/miscnodes.h"
+#include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
 #include "storage/latch.h"
-
-#include "access/xact.h"
-#include "executor/spi.h"
-#include "fmgr.h"
-#include "funcapi.h"
-#include "lib/stringinfo.h"
-#include "pgstat.h"
-#include "utils/builtins.h"
-#include "utils/guc.h"
-#include "utils/snapmgr.h"
 #include "tcop/tcopprot.h"
+#include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "utils/guc.h"
+#include "utils/jsonb.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/snapmgr.h"
+#include "utils/wait_event.h"
 
 #include "pg_kafka.h"
-#include "utils/tuplestore.h"
-#include "utils/wait_event.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_kafka",
-					.version = "1.0"
+					.version = "1.1"
 );
 
-PG_FUNCTION_INFO_V1(kafka_consumer_start);
-PG_FUNCTION_INFO_V1(kafka_consumer_stop);
-PG_FUNCTION_INFO_V1(kafka_consumer_status);
+PG_FUNCTION_INFO_V1(kafka_payload_to_jsonb);
 
-/* GUC variables */
 int			kafka_poll_interval_ms = 1000;
 char	   *kafka_database = NULL;
 
 static uint32 kafka_wait_event = 0;
+static MemoryContext consumers_cxt = NULL;
+static MemoryContext poll_cxt = NULL;
+static List *consumers = NIL;
+static bool warned_old_version = false;
 
 /* ----------------------------------------------------------------
- * kafka_table_exists
+ * Payload conversion
  * ---------------------------------------------------------------- */
-static bool
-kafka_table_exists(void)
-{
-	int		ret;
 
-	ret = SPI_execute(
-		"SELECT 1 FROM pg_catalog.pg_class c "
-		"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-		"WHERE n.nspname = 'public' AND c.relname = 'pg_kafka_consumers'",
-		true, 1);
-	return (ret == SPI_OK_SELECT && SPI_processed > 0);
+/*
+ * Message body -> jsonb: JSON stays JSON, other UTF-8 text becomes a JSON
+ * string.  Returns isnull = true for anything else (binary data, or text
+ * the database encoding cannot hold); the caller then keeps the bytes.
+ */
+Datum
+kafka_payload_datum(const char *data, size_t len, bool *isnull)
+{
+	static FmgrInfo jsonb_in_finfo;
+	static bool finfo_ok = false;
+	int			enc = GetDatabaseEncoding();
+	char	   *str;
+	Datum		result;
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	JsonbValue	jv;
+
+	*isnull = true;
+	if (len > MaxAllocSize - 1)
+		return (Datum) 0;
+	if (enc != PG_UTF8 && enc != PG_SQL_ASCII)
+		return (Datum) 0;
+	if (!pg_verify_mbstr(PG_UTF8, data, (int) len, true))
+		return (Datum) 0;
+
+	str = palloc(len + 1);
+	memcpy(str, data, len);
+	str[len] = '\0';
+
+	if (!finfo_ok)
+	{
+		fmgr_info_cxt(F_JSONB_IN, &jsonb_in_finfo, TopMemoryContext);
+		finfo_ok = true;
+	}
+	if (InputFunctionCallSafe(&jsonb_in_finfo, str, JSONBOID, -1,
+							  (Node *) &escontext, &result))
+	{
+		*isnull = false;
+		return result;
+	}
+
+	/* Not JSON: store the text as a JSON string */
+	jv.type = jbvString;
+	jv.val.string.val = str;
+	jv.val.string.len = (int) len;
+	*isnull = false;
+	return JsonbPGetDatum(JsonbValueToJsonb(&jv));
+}
+
+Datum
+kafka_payload_to_jsonb(PG_FUNCTION_ARGS)
+{
+	bytea	   *b = PG_GETARG_BYTEA_PP(0);
+	bool		isnull;
+	Datum		d;
+
+	d = kafka_payload_datum(VARDATA_ANY(b), VARSIZE_ANY_EXHDR(b), &isnull);
+	if (isnull)
+		PG_RETURN_NULL();
+	PG_RETURN_DATUM(d);
 }
 
 /* ----------------------------------------------------------------
- * kafka_poll_consumers
- *
- * Poll each active consumer and store any received messages.
- * This function is intentionally kept short: the heavy lifting
- * (rdkafka poll / HTTP Kinesis GetRecords) is in kafka_consumer.c.
- *
- * When USE_RDKAFKA is not defined, we skip actual polling but
- * still update the stats timestamp so the worker stays alive.
+ * Errors and statistics
  * ---------------------------------------------------------------- */
-static void
-kafka_poll_consumers(void)
+
+/* Record an error for a consumer, in its own transaction */
+void
+kafka_record_error(KafkaConsumer *c, const char *msg)
 {
-	int		ret;
-	uint64	n;
-	uint64	i;
+	Oid			types[2] = {INT8OID, TEXTOID};
+	Datum		vals[2];
+	bool		own = !IsTransactionState();
+
+	ereport(LOG,
+			(errmsg("pg_kafka: consumer \"%s\": %s", c->name, msg)));
+
+	if (own)
+	{
+		SetCurrentStatementStartTimestamp();
+		StartTransactionCommand();
+	}
+	PG_TRY();
+	{
+		SPI_connect();
+		PushActiveSnapshot(GetTransactionSnapshot());
+		vals[0] = Int64GetDatum(c->consumer_id);
+		vals[1] = CStringGetTextDatum(msg);
+		SPI_execute_with_args(
+			"INSERT INTO public.pg_kafka_stats (consumer_id, last_error, worker_pid) "
+			"VALUES ($1, $2, pg_backend_pid()) "
+			"ON CONFLICT (consumer_id) DO UPDATE "
+			"SET last_error = EXCLUDED.last_error, worker_pid = EXCLUDED.worker_pid",
+			2, types, vals, NULL, false, 0);
+		PopActiveSnapshot();
+		SPI_finish();
+		if (own)
+			CommitTransactionCommand();
+	}
+	PG_CATCH();
+	{
+		if (!own)
+			PG_RE_THROW();
+		EmitErrorReport();
+		FlushErrorState();
+		AbortCurrentTransaction();
+	}
+	PG_END_TRY();
+}
+
+/* ----------------------------------------------------------------
+ * Consumer list
+ * ---------------------------------------------------------------- */
+
+static char *
+col_text(HeapTuple tup, TupleDesc desc, int col)
+{
+	char	   *v = SPI_getvalue(tup, desc, col);
+
+	if (v == NULL)
+		return NULL;
+	return MemoryContextStrdup(consumers_cxt, v);
+}
+
+static void
+consumer_free(KafkaConsumer *c)
+{
+	if (strcmp(c->type, "kafka") == 0)
+		kafka_consumer_close(c);
+	else
+		kinesis_consumer_close(c);
+	/* strings live in consumers_cxt and are reclaimed with it */
+	pfree(c);
+}
+
+/*
+ * Read the enabled consumers.  A consumer whose settings changed is
+ * rebuilt; one that was disabled or dropped is closed.
+ */
+static void
+kafka_load_consumers(void)
+{
+	bool		have_objectstore;
+	int			ret;
+	ListCell   *lc;
+	const char *version;
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
-	pgstat_report_activity(STATE_RUNNING, "pg_kafka: polling consumers");
+	pgstat_report_activity(STATE_RUNNING, "pg_kafka: reading consumers");
 
-	if (!kafka_table_exists())
-		goto done;
+	foreach(lc, consumers)
+		((KafkaConsumer *) lfirst(lc))->seen = false;
 
-	ret = SPI_execute(
-		"SELECT consumer_id, consumer_name, consumer_type, "
-		"       brokers, topic_or_stream, consumer_group, "
-		"       extra_config "
-		"FROM   public.pg_kafka_consumers "
-		"WHERE  status = 'running' "
-		"ORDER BY consumer_id",
-		true, 0);
-
-	if (ret != SPI_OK_SELECT || SPI_processed == 0)
-		goto done;
-
-	n = SPI_processed;
-
-	/* Copy consumer config out of SPI memory */
+	ret = SPI_execute("SELECT extversion FROM pg_catalog.pg_extension "
+					  "WHERE extname = 'pg_kafka'", true, 1);
+	version = (ret == SPI_OK_SELECT && SPI_processed == 1)
+		? SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1)
+		: NULL;
+	if (version == NULL || strcmp(version, "1.0") == 0)
 	{
-		typedef struct ConsumerRec
+		if (version != NULL && !warned_old_version)
 		{
-			int64	consumer_id;
-			char	consumer_name[256];
-			char	consumer_type[32];
-			char	brokers[1024];
-			char	topic[256];
-			char	group_id[256];
-		} ConsumerRec;
-
-		ConsumerRec *consumers;
-		MemoryContext oldcxt;
-
-		oldcxt = MemoryContextSwitchTo(CurTransactionContext);
-		consumers = palloc(sizeof(ConsumerRec) * n);
-		MemoryContextSwitchTo(oldcxt);
-
-		for (i = 0; i < n; i++)
-		{
-			bool	isnull;
-			char   *val;
-
-			consumers[i].consumer_id = DatumGetInt64(
-				SPI_getbinval(SPI_tuptable->vals[i],
-							  SPI_tuptable->tupdesc, 1, &isnull));
-
-			val = SPI_getvalue(SPI_tuptable->vals[i],
-							   SPI_tuptable->tupdesc, 2);
-			strlcpy(consumers[i].consumer_name, val ? val : "",
-					sizeof(consumers[i].consumer_name));
-
-			val = SPI_getvalue(SPI_tuptable->vals[i],
-							   SPI_tuptable->tupdesc, 3);
-			strlcpy(consumers[i].consumer_type, val ? val : "kafka",
-					sizeof(consumers[i].consumer_type));
-
-			val = SPI_getvalue(SPI_tuptable->vals[i],
-							   SPI_tuptable->tupdesc, 4);
-			strlcpy(consumers[i].brokers, val ? val : "",
-					sizeof(consumers[i].brokers));
-
-			val = SPI_getvalue(SPI_tuptable->vals[i],
-							   SPI_tuptable->tupdesc, 5);
-			strlcpy(consumers[i].topic, val ? val : "",
-					sizeof(consumers[i].topic));
-
-			val = SPI_getvalue(SPI_tuptable->vals[i],
-							   SPI_tuptable->tupdesc, 6);
-			strlcpy(consumers[i].group_id, val ? val : "",
-					sizeof(consumers[i].group_id));
+			ereport(WARNING,
+					(errmsg("pg_kafka: consumers do not run until the extension is updated"),
+					 errhint("Run ALTER EXTENSION pg_kafka UPDATE in database \"%s\".",
+							 kafka_database)));
+			warned_old_version = true;
 		}
+		goto done;
+	}
 
-		PopActiveSnapshot();
-		SPI_finish();
-		CommitTransactionCommand();
+	ret = SPI_execute("SELECT 1 FROM pg_catalog.pg_class c "
+					  "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+					  "WHERE n.nspname = 'public' "
+					  "AND c.relname = 'pg_objectstore_credentials'", true, 1);
+	have_objectstore = (ret == SPI_OK_SELECT && SPI_processed == 1);
 
-		/*
-		 * For each consumer, open a sub-transaction, poll for messages,
-		 * and insert them into pg_kafka_messages.
-		 *
-		 * kafka_poll_once() is defined in kafka_consumer.c; it returns
-		 * the number of messages stored.  When compiled without
-		 * USE_RDKAFKA, it is a no-op that returns 0.
-		 */
-		for (i = 0; i < n; i++)
+	ret = SPI_execute(psprintf(
+		"SELECT c.consumer_id, c.consumer_name, c.consumer_type, "
+		"       c.broker_list, c.topic, "
+		"       coalesce(c.consumer_group, 'alohadb_' || c.consumer_name), "
+		"       c.offset_reset, c.stream_arn, c.aws_region, "
+		"       c.shard_iterator_type, c.poll_batch_size, "
+		"       c.properties - '{endpoint,access_key_id,secret_access_key,session_token}'::text[], "
+		"       nullif(c.properties->>'endpoint', ''), "
+		"       coalesce(c.properties->>'access_key_id', cr.config->>'access_key_id'), "
+		"       coalesce(c.properties->>'secret_access_key', cr.config->>'secret_access_key'), "
+		"       coalesce(c.properties->>'session_token', cr.config->>'session_token'), "
+		"       md5(c::text || coalesce(cr.config::text, '')) "
+		"FROM public.pg_kafka_consumers c %s "
+		"WHERE c.enabled ORDER BY c.consumer_id",
+		have_objectstore
+		? "LEFT JOIN public.pg_objectstore_credentials cr ON cr.label = c.credential_label"
+		: "LEFT JOIN (SELECT NULL::text AS label, NULL::jsonb AS config) cr ON false"),
+		true, 0);
+	if (ret != SPI_OK_SELECT)
+		elog(ERROR, "pg_kafka: could not read pg_kafka_consumers");
+
+	for (uint64 i = 0; i < SPI_processed; i++)
+	{
+		HeapTuple	tup = SPI_tuptable->vals[i];
+		TupleDesc	desc = SPI_tuptable->tupdesc;
+		bool		isnull;
+		int64		id = DatumGetInt64(SPI_getbinval(tup, desc, 1, &isnull));
+		char	   *fp = SPI_getvalue(tup, desc, 17);
+		KafkaConsumer *c = NULL;
+
+		foreach(lc, consumers)
 		{
-			int64	msgs_received;
+			KafkaConsumer *o = lfirst(lc);
 
-			SetCurrentStatementStartTimestamp();
-			StartTransactionCommand();
-			SPI_connect();
-			PushActiveSnapshot(GetTransactionSnapshot());
-
-			msgs_received = kafka_poll_once(consumers[i].consumer_id,
-											consumers[i].consumer_name,
-											consumers[i].consumer_type,
-											consumers[i].brokers,
-											consumers[i].topic,
-											consumers[i].group_id);
-
-			if (msgs_received > 0)
+			if (o->consumer_id == id)
 			{
-				StringInfoData sql;
-				initStringInfo(&sql);
-				appendStringInfo(&sql,
-					"UPDATE public.pg_kafka_stats "
-					"SET messages_received = messages_received + " INT64_FORMAT ", "
-					"    last_polled_at = now() "
-					"WHERE consumer_id = " INT64_FORMAT,
-					msgs_received, consumers[i].consumer_id);
-				SPI_execute(sql.data, false, 0);
-				pfree(sql.data);
+				c = o;
+				break;
 			}
-
-			PopActiveSnapshot();
-			SPI_finish();
-			CommitTransactionCommand();
+		}
+		if (c != NULL && strcmp(c->fingerprint, fp) == 0)
+		{
+			c->seen = true;
+			continue;
+		}
+		if (c != NULL)
+		{
+			consumers = list_delete_ptr(consumers, c);
+			consumer_free(c);
 		}
 
-		pgstat_report_activity(STATE_IDLE, NULL);
-		return;
+		c = MemoryContextAllocZero(consumers_cxt, sizeof(KafkaConsumer));
+		c->consumer_id = id;
+		c->name = col_text(tup, desc, 2);
+		c->type = col_text(tup, desc, 3);
+		c->brokers = col_text(tup, desc, 4);
+		c->topic = col_text(tup, desc, 5);
+		c->group_id = col_text(tup, desc, 6);
+		c->offset_reset = col_text(tup, desc, 7);
+		c->stream = col_text(tup, desc, 8);
+		c->region = col_text(tup, desc, 9);
+		c->iterator_type = col_text(tup, desc, 10);
+		c->batch_size = DatumGetInt32(SPI_getbinval(tup, desc, 11, &isnull));
+		c->properties = col_text(tup, desc, 12);
+		c->endpoint = col_text(tup, desc, 13);
+		c->access_key = col_text(tup, desc, 14);
+		c->secret_key = col_text(tup, desc, 15);
+		c->session_token = col_text(tup, desc, 16);
+		c->fingerprint = MemoryContextStrdup(consumers_cxt, fp);
+		c->seen = true;
+		{
+			MemoryContext old = MemoryContextSwitchTo(consumers_cxt);
+
+			consumers = lappend(consumers, c);
+			MemoryContextSwitchTo(old);
+		}
+		ereport(LOG,
+				(errmsg("pg_kafka: consumer \"%s\" (%s) enabled", c->name, c->type)));
 	}
 
 done:
+	foreach(lc, consumers)
+	{
+		KafkaConsumer *c = lfirst(lc);
+
+		if (!c->seen)
+		{
+			ereport(LOG,
+					(errmsg("pg_kafka: consumer \"%s\" stopped", c->name)));
+			consumers = foreach_delete_current(consumers, lc);
+			consumer_free(c);
+		}
+	}
+
 	PopActiveSnapshot();
 	SPI_finish();
 	CommitTransactionCommand();
-	pgstat_report_activity(STATE_IDLE, NULL);
+}
+
+/* Poll one consumer; any error closes its connection so it starts afresh */
+static void
+kafka_poll_consumer(KafkaConsumer *c)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(poll_cxt);
+
+	PG_TRY();
+	{
+		if (strcmp(c->type, "kafka") == 0)
+			kafka_consumer_poll(c);
+		else
+			kinesis_consumer_poll(c);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(poll_cxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+		if (IsTransactionState())
+			AbortCurrentTransaction();
+		if (strcmp(c->type, "kafka") == 0)
+			kafka_consumer_close(c);
+		else
+			kinesis_consumer_close(c);
+		kafka_record_error(c, edata->message);
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextReset(poll_cxt);
 }
 
 /* ----------------------------------------------------------------
- * Background worker entry point
+ * Background worker
  * ---------------------------------------------------------------- */
 PGDLLEXPORT void
 pg_kafka_worker_main(Datum main_arg)
@@ -230,59 +383,84 @@ pg_kafka_worker_main(Datum main_arg)
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
 
-	BackgroundWorkerInitializeConnection(
-		kafka_database ? kafka_database : "postgres", NULL, 0);
+	BackgroundWorkerInitializeConnection(kafka_database, NULL, 0);
 
-	elog(LOG, "pg_kafka: background worker started, "
-		 "poll_interval=%dms, database=\"%s\"",
-		 kafka_poll_interval_ms,
-		 kafka_database ? kafka_database : "postgres");
+	consumers_cxt = AllocSetContextCreate(TopMemoryContext,
+										  "pg_kafka consumers",
+										  ALLOCSET_DEFAULT_SIZES);
+	poll_cxt = AllocSetContextCreate(TopMemoryContext,
+									 "pg_kafka poll",
+									 ALLOCSET_DEFAULT_SIZES);
+
+	ereport(LOG,
+			(errmsg("pg_kafka: background worker started, poll interval %d ms, database \"%s\"",
+					kafka_poll_interval_ms, kafka_database)));
 
 	for (;;)
 	{
+		ListCell   *lc;
+
 		if (kafka_wait_event == 0)
 			kafka_wait_event = WaitEventExtensionNew("AlohadbKafkaMain");
 
-		(void) WaitLatch(MyLatch,
-						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						 (long) kafka_poll_interval_ms,
-						 kafka_wait_event);
-		ResetLatch(MyLatch);
 		CHECK_FOR_INTERRUPTS();
-
 		if (ConfigReloadPending)
 		{
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
 		}
 
-		kafka_poll_consumers();
+		PG_TRY();
+		{
+			kafka_load_consumers();
+		}
+		PG_CATCH();
+		{
+			EmitErrorReport();
+			FlushErrorState();
+			if (IsTransactionState())
+				AbortCurrentTransaction();
+		}
+		PG_END_TRY();
+
+		foreach(lc, consumers)
+		{
+			CHECK_FOR_INTERRUPTS();
+			kafka_poll_consumer((KafkaConsumer *) lfirst(lc));
+		}
+		pgstat_report_activity(STATE_IDLE, NULL);
 		pgstat_report_stat(true);
+
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 (long) kafka_poll_interval_ms,
+						 kafka_wait_event);
+		ResetLatch(MyLatch);
 	}
 }
 
-/* ----------------------------------------------------------------
- * _PG_init
- * ---------------------------------------------------------------- */
 void
 _PG_init(void)
 {
 	BackgroundWorker worker;
 
 	DefineCustomIntVariable("pg_kafka.poll_interval_ms",
-							"Interval between Kafka consumer polls (milliseconds).",
+							"Interval between consumer polls.",
 							NULL,
 							&kafka_poll_interval_ms,
 							1000, 100, 60000,
-							PGC_SIGHUP, 0,
+							PGC_SIGHUP, GUC_UNIT_MS,
 							NULL, NULL, NULL);
 
+	/* The worker connects once, so this can only change at server start */
 	DefineCustomStringVariable("pg_kafka.database",
-							   "Database the Kafka background worker connects to.",
+							   "Database whose pg_kafka consumers the background worker runs.",
 							   NULL,
 							   &kafka_database,
 							   "postgres",
-							   PGC_SIGHUP, 0,
+							   process_shared_preload_libraries_in_progress
+							   ? PGC_POSTMASTER : PGC_SIGHUP,
+							   0,
 							   NULL, NULL, NULL);
 
 	if (!process_shared_preload_libraries_in_progress)
@@ -294,188 +472,14 @@ _PG_init(void)
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
 		BGWORKER_BACKEND_DATABASE_CONNECTION;
 	worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
-	worker.bgw_restart_time = BGW_DEFAULT_RESTART_INTERVAL;
+	worker.bgw_restart_time = 10;
 	snprintf(worker.bgw_library_name, MAXPGPATH, "pg_kafka");
-	snprintf(worker.bgw_function_name, BGW_MAXLEN,
-			 "pg_kafka_worker_main");
+	snprintf(worker.bgw_function_name, BGW_MAXLEN, "pg_kafka_worker_main");
 	snprintf(worker.bgw_name, BGW_MAXLEN, "pg_kafka worker");
 	snprintf(worker.bgw_type, BGW_MAXLEN, "pg_kafka");
 	worker.bgw_main_arg = (Datum) 0;
 	worker.bgw_notify_pid = 0;
 
-	if (!IsBinaryUpgrade)	/* no background work during pg_upgrade */
+	if (!IsBinaryUpgrade)		/* no background work during pg_upgrade */
 		RegisterBackgroundWorker(&worker);
-}
-
-/* ----------------------------------------------------------------
- * SQL-callable functions
- * ---------------------------------------------------------------- */
-
-/*
- * kafka_consumer_start(consumer_name text) RETURNS void
- */
-Datum
-kafka_consumer_start(PG_FUNCTION_ARGS)
-{
-	text	   *name_text = PG_GETARG_TEXT_PP(0);
-	char	   *name = text_to_cstring(name_text);
-	StringInfoData sql;
-	int			ret;
-
-	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
-
-	initStringInfo(&sql);
-	appendStringInfo(&sql,
-		"UPDATE public.pg_kafka_consumers "
-		"SET status = 'running' "
-		"WHERE consumer_name = %s",
-		quote_literal_cstr(name));
-
-	ret = SPI_execute(sql.data, false, 0);
-
-	PopActiveSnapshot();
-	SPI_finish();
-	pfree(sql.data);
-
-	if (ret != SPI_OK_UPDATE)
-		ereport(ERROR,
-				(errcode(ERRCODE_INTERNAL_ERROR),
-				 errmsg("kafka_consumer_start: failed to start consumer \"%s\"",
-						name)));
-
-	PG_RETURN_VOID();
-}
-
-/*
- * kafka_consumer_stop(consumer_name text) RETURNS void
- */
-Datum
-kafka_consumer_stop(PG_FUNCTION_ARGS)
-{
-	text	   *name_text = PG_GETARG_TEXT_PP(0);
-	char	   *name = text_to_cstring(name_text);
-	StringInfoData sql;
-	int			ret;
-
-	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
-
-	initStringInfo(&sql);
-	appendStringInfo(&sql,
-		"UPDATE public.pg_kafka_consumers "
-		"SET status = 'stopped' "
-		"WHERE consumer_name = %s",
-		quote_literal_cstr(name));
-
-	ret = SPI_execute(sql.data, false, 0);
-
-	PopActiveSnapshot();
-	SPI_finish();
-	pfree(sql.data);
-
-	if (ret != SPI_OK_UPDATE)
-		ereport(ERROR,
-				(errcode(ERRCODE_INTERNAL_ERROR),
-				 errmsg("kafka_consumer_stop: failed to stop consumer \"%s\"",
-						name)));
-
-	PG_RETURN_VOID();
-}
-
-/*
- * kafka_consumer_status() RETURNS TABLE(...)
- */
-Datum
-kafka_consumer_status(PG_FUNCTION_ARGS)
-{
-	ReturnSetInfo  *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	TupleDesc		tupdesc;
-	Tuplestorestate *tupstore;
-	MemoryContext	per_query_ctx;
-	MemoryContext	oldcxt;
-	int				ret;
-	uint64			i;
-
-	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("set-valued function called in context that cannot accept a set")));
-	if (!(rsinfo->allowedModes & SFRM_Materialize))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("materialize mode required")));
-
-	tupdesc = CreateTemplateTupleDesc(6);
-	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "consumer_name", TEXTOID, -1, 0);
-	TupleDescInitEntry(tupdesc, (AttrNumber) 2, "consumer_type", TEXTOID, -1, 0);
-	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "topic_or_stream", TEXTOID, -1, 0);
-	TupleDescInitEntry(tupdesc, (AttrNumber) 4, "status", TEXTOID, -1, 0);
-	TupleDescInitEntry(tupdesc, (AttrNumber) 5, "messages_received", INT8OID, -1, 0);
-	TupleDescInitEntry(tupdesc, (AttrNumber) 6, "last_polled_at", TIMESTAMPTZOID, -1, 0);
-	TupleDescFinalize(tupdesc);
-
-	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
-	oldcxt = MemoryContextSwitchTo(per_query_ctx);
-
-	tupstore = tuplestore_begin_heap(true, false, work_mem);
-	rsinfo->returnMode = SFRM_Materialize;
-	rsinfo->setResult = tupstore;
-	rsinfo->setDesc = BlessTupleDesc(tupdesc);
-
-	MemoryContextSwitchTo(oldcxt);
-
-	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
-
-	ret = SPI_execute(
-		"SELECT c.consumer_name, c.consumer_type, c.topic_or_stream, "
-		"       c.status, "
-		"       COALESCE(s.messages_received, 0), "
-		"       s.last_polled_at "
-		"FROM   public.pg_kafka_consumers c "
-		"LEFT   JOIN public.pg_kafka_stats s "
-		"            ON s.consumer_id = c.consumer_id "
-		"ORDER  BY c.consumer_name",
-		true, 0);
-
-	if (ret == SPI_OK_SELECT)
-	{
-		for (i = 0; i < SPI_processed; i++)
-		{
-			Datum	values[6];
-			bool	nulls[6];
-			bool	isnull;
-			char   *val;
-
-			memset(nulls, 0, sizeof(nulls));
-
-			val = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1);
-			values[0] = val ? CStringGetTextDatum(val) : (nulls[0] = true, (Datum) 0);
-
-			val = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2);
-			values[1] = val ? CStringGetTextDatum(val) : (nulls[1] = true, (Datum) 0);
-
-			val = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
-			values[2] = val ? CStringGetTextDatum(val) : (nulls[2] = true, (Datum) 0);
-
-			val = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 4);
-			values[3] = val ? CStringGetTextDatum(val) : (nulls[3] = true, (Datum) 0);
-
-			values[4] = SPI_getbinval(SPI_tuptable->vals[i],
-									  SPI_tuptable->tupdesc, 5, &isnull);
-			nulls[4] = isnull;
-
-			values[5] = SPI_getbinval(SPI_tuptable->vals[i],
-									  SPI_tuptable->tupdesc, 6, &isnull);
-			nulls[5] = isnull;
-
-			tuplestore_putvalues(tupstore, tupdesc, values, nulls);
-		}
-	}
-
-	PopActiveSnapshot();
-	SPI_finish();
-
-	return (Datum) 0;
 }
