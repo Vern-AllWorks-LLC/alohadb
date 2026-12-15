@@ -20,8 +20,18 @@
  *   bytea      -> Binary
  *   vector     -> FixedSizeList(Float32)
  *
+ * Output (format = arrow, the default): every message is a complete,
+ * standard Apache Arrow IPC stream (schema, one record batch,
+ * end-of-stream marker) that any Arrow IPC stream reader can open.  The
+ * columns are _op (insert, update or delete), _table (schema.table), _lsn,
+ * _xid and then the table's columns.  A batch holds rows of one table.
+ * format = legacy keeps the 22.0 framing (no metadata columns).
+ *
  * Plugin options:
  *   batch_size  - max rows per batch before flushing (default 1000)
+ *   format      - arrow (default) or legacy
+ *   tables      - comma-separated tables to decode (schema.table or table);
+ *                 default all
  *
  * Copyright (c) 2025, AlohaDB Project
  *
@@ -38,6 +48,7 @@
 #include "replication/origin.h"
 
 #include "utils/builtins.h"
+#include "utils/varlena.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -59,7 +70,9 @@ typedef struct CdcArrowData
 {
 	MemoryContext context;			/* working memory context */
 	int			batch_size;			/* max rows per batch */
-	bool		schema_sent;		/* have we emitted the schema message? */
+	bool		schema_sent;		/* legacy: have we emitted the schema? */
+	bool		legacy;				/* format = legacy */
+	List	   *tables;			/* table filter (char *), NIL = all */
 } CdcArrowData;
 
 /*
@@ -166,6 +179,34 @@ cdc_arrow_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt,
 						 errmsg("invalid value for option \"%s\": \"%s\"",
 								elem->defname, strVal(elem->arg))));
 		}
+		else if (strcmp(elem->defname, "format") == 0)
+		{
+			const char *v = elem->arg ? strVal(elem->arg) : "";
+
+			if (strcmp(v, "arrow") == 0)
+				data->legacy = false;
+			else if (strcmp(v, "legacy") == 0)
+				data->legacy = true;
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("invalid value for option \"format\": \"%s\"", v),
+						 errhint("Use arrow or legacy.")));
+		}
+		else if (strcmp(elem->defname, "tables") == 0)
+		{
+			char	   *v = pstrdup(elem->arg ? strVal(elem->arg) : "");
+			List	   *names;
+			ListCell   *lc;
+
+			if (!SplitIdentifierString(v, ',', &names))
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("invalid value for option \"tables\": \"%s\"",
+								strVal(elem->arg))));
+			foreach(lc, names)
+				data->tables = lappend(data->tables, pstrdup((char *) lfirst(lc)));
+		}
 		else
 		{
 			ereport(ERROR,
@@ -269,6 +310,31 @@ cdc_arrow_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 	tupdesc = RelationGetDescr(relation);
 	relid = RelationGetRelid(relation);
 
+	/* table filter */
+	if (data->tables != NIL)
+	{
+		const char *rel = RelationGetRelationName(relation);
+		char	   *qual = psprintf("%s.%s",
+									get_namespace_name(RelationGetNamespace(relation)),
+									rel);
+		bool		match = false;
+		ListCell   *lc;
+
+		foreach(lc, data->tables)
+		{
+			const char *t = (const char *) lfirst(lc);
+
+			if (strcmp(t, qual) == 0 || (strchr(t, '.') == NULL && strcmp(t, rel) == 0))
+			{
+				match = true;
+				break;
+			}
+		}
+		pfree(qual);
+		if (!match)
+			return;
+	}
+
 	/* Determine which tuple to process based on the change type */
 	switch (change->action)
 	{
@@ -307,13 +373,27 @@ cdc_arrow_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 	/* Create builder on first use or after schema change */
 	if (txndata->builder == NULL)
 	{
-		txndata->builder = arrow_builder_init(tupdesc, data->context);
+		txndata->builder = arrow_builder_init(tupdesc, data->context,
+											  !data->legacy);
 		txndata->last_tupdesc = tupdesc;
 		txndata->last_relid = relid;
 		data->schema_sent = false;
 	}
 
-	/* Accumulate the row */
+	/* Accumulate the row (change metadata first) */
+	if (!data->legacy)
+	{
+		const char *op =
+			change->action == REORDER_BUFFER_CHANGE_INSERT ? "insert" :
+			change->action == REORDER_BUFFER_CHANGE_UPDATE ? "update" : "delete";
+		char	   *table = psprintf("%s.%s",
+									 get_namespace_name(RelationGetNamespace(relation)),
+									 RelationGetRelationName(relation));
+
+		arrow_builder_add_meta(txndata->builder, op, table,
+							   (int64) change->lsn, (int64) txn->xid);
+		pfree(table);
+	}
 	arrow_builder_add_row(txndata->builder, tuple, tupdesc);
 	txndata->wrote_changes = true;
 
@@ -345,16 +425,21 @@ flush_batch(LogicalDecodingContext *ctx, CdcArrowTxnData *txndata,
 	/* Finalize the batch (pad bitmaps etc.) */
 	arrow_builder_finish(builder);
 
+	/*
+	 * Do not reset ctx->out after OutputPluginPrepareWrite(): for streaming
+	 * replication it already holds the walsender's message header (that
+	 * reset broke pg_recvlogical: "unrecognized streaming header").
+	 */
 	OutputPluginPrepareWrite(ctx, last_write);
 
-	/* Reset output buffer */
-	resetStringInfo(ctx->out);
-
-	/* Send schema if this is the first batch */
-	maybe_send_schema(ctx, builder);
-
-	/* Serialize the RecordBatch */
-	arrow_ipc_write_batch(ctx->out, builder);
+	if (data->legacy)
+	{
+		/* 22.0 framing: schema once per relation, then the batch */
+		maybe_send_schema(ctx, builder);
+		arrow_ipc_write_batch(ctx->out, builder);
+	}
+	else
+		arrow_ipc_write_stream(ctx->out, builder);
 
 	OutputPluginWrite(ctx, last_write);
 

@@ -1,7 +1,7 @@
 # contrib/pg_cdc_arrow/Makefile
 
 MODULE_big = pg_cdc_arrow
-OBJS = pg_cdc_arrow.o arrow_builder.o arrow_ipc.o
+OBJS = pg_cdc_arrow.o arrow_builder.o arrow_ipc.o arrow_stream.o
 
 EXTENSION = pg_cdc_arrow
 DATA = pg_cdc_arrow--1.0.sql

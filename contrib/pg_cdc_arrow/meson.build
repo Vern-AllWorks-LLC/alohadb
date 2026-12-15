@@ -1,7 +1,7 @@
 # Copyright (c) 2025, AlohaDB Project
 
 pg_cdc_arrow = shared_module('pg_cdc_arrow',
-  files('pg_cdc_arrow.c', 'arrow_builder.c', 'arrow_ipc.c'),
+  files('pg_cdc_arrow.c', 'arrow_builder.c', 'arrow_ipc.c', 'arrow_stream.c'),
   kwargs: contrib_mod_args,
 )
 contrib_targets += pg_cdc_arrow

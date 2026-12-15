@@ -112,7 +112,7 @@ set_validity_bit(StringInfo buf, int row)
  * ----------------------------------------------------------------
  */
 ArrowBatchBuilder *
-arrow_builder_init(TupleDesc tupdesc, MemoryContext mcxt)
+arrow_builder_init(TupleDesc tupdesc, MemoryContext mcxt, bool with_meta)
 {
 	MemoryContext oldcxt;
 	ArrowBatchBuilder *builder;
@@ -140,12 +140,34 @@ arrow_builder_init(TupleDesc tupdesc, MemoryContext mcxt)
 		ncols++;
 	}
 
+	/*
+	 * Optional change metadata columns come first: _op (insert, update,
+	 * delete), _table (schema.table), _lsn and _xid.
+	 */
+	builder->nmeta = with_meta ? ARROW_NMETA : 0;
+	ncols += builder->nmeta;
+
 	builder->ncols = ncols;
 	builder->columns = palloc0(sizeof(ArrowColumnBuffer) * ncols);
 	builder->col_names = palloc0(sizeof(char *) * ncols);
 	builder->col_type_oids = palloc0(sizeof(Oid) * ncols);
 
-	col = 0;
+	for (col = 0; col < builder->nmeta; col++)
+	{
+		static const char *const names[ARROW_NMETA] = {"_op", "_table", "_lsn", "_xid"};
+		ArrowColumnBuffer *cb = &builder->columns[col];
+		int32		zero = 0;
+
+		cb->type_id = col < 2 ? ARROW_TYPE_UTF8 : ARROW_TYPE_INT64;
+		initStringInfo(&cb->validity_buf);
+		initStringInfo(&cb->data_buf);
+		initStringInfo(&cb->offsets_buf);
+		if (cb->type_id == ARROW_TYPE_UTF8)
+			appendBinaryStringInfo(&cb->offsets_buf, (const char *) &zero, sizeof(int32));
+		builder->col_names[col] = pstrdup(names[col]);
+		builder->col_type_oids[col] = col < 2 ? TEXTOID : INT8OID;
+	}
+
 	for (i = 0; i < natts; i++)
 	{
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
@@ -197,7 +219,7 @@ arrow_builder_add_row(ArrowBatchBuilder *builder, HeapTuple tuple,
 {
 	MemoryContext oldcxt;
 	int			natts = tupdesc->natts;
-	int			col = 0;
+	int			col = builder->nmeta;
 	int			row = builder->nrows;
 	int			i;
 
@@ -429,7 +451,16 @@ arrow_builder_add_row(ArrowBatchBuilder *builder, HeapTuple tuple,
 					 * Subsequent vectors must match.
 					 */
 					if (cb->list_size == 0)
+					{
+						float4		zero = 0;
+
+						/* earlier null rows of this batch wrote nothing */
 						cb->list_size = dim;
+						for (int z = 0; z < row * dim; z++)
+							appendBinaryStringInfo(&cb->data_buf,
+												   (const char *) &zero,
+												   sizeof(float4));
+					}
 					else if (cb->list_size != dim)
 						ereport(ERROR,
 								(errcode(ERRCODE_DATA_EXCEPTION),
@@ -457,6 +488,45 @@ arrow_builder_add_row(ArrowBatchBuilder *builder, HeapTuple tuple,
 }
 
 /* ----------------------------------------------------------------
+ * arrow_builder_add_meta
+ *
+ * Fill the metadata columns of the row that the next
+ * arrow_builder_add_row() call appends.
+ * ----------------------------------------------------------------
+ */
+void
+arrow_builder_add_meta(ArrowBatchBuilder *builder, const char *op,
+					   const char *table, int64 lsn, int64 xid)
+{
+	int			row = builder->nrows;
+	const char *texts[2] = {op, table};
+	int64		ints[2] = {lsn, xid};
+	MemoryContext oldcxt;
+
+	if (builder->nmeta == 0)
+		return;
+	oldcxt = MemoryContextSwitchTo(builder->mcxt);
+	for (int c = 0; c < 2; c++)
+	{
+		ArrowColumnBuffer *cb = &builder->columns[c];
+		int32		end;
+
+		appendBinaryStringInfo(&cb->data_buf, texts[c], strlen(texts[c]));
+		end = cb->data_buf.len;
+		appendBinaryStringInfo(&cb->offsets_buf, (const char *) &end, sizeof(int32));
+		set_validity_bit(&cb->validity_buf, row);
+	}
+	for (int c = 0; c < 2; c++)
+	{
+		ArrowColumnBuffer *cb = &builder->columns[2 + c];
+
+		appendBinaryStringInfo(&cb->data_buf, (const char *) &ints[c], sizeof(int64));
+		set_validity_bit(&cb->validity_buf, row);
+	}
+	MemoryContextSwitchTo(oldcxt);
+}
+
+/* ----------------------------------------------------------------
  * arrow_builder_finish
  *
  * Finalize the current batch.  Pad validity bitmaps to the correct
@@ -475,6 +545,18 @@ arrow_builder_finish(ArrowBatchBuilder *builder)
 
 		/* Ensure validity bitmaps are the right length */
 		ensure_validity_capacity(&cb->validity_buf, builder->nrows);
+
+		/* A vector column that was null in every row: list size 1 */
+		if (cb->type_id == ARROW_TYPE_FIXED_SIZE_LIST_FLOAT32 &&
+			cb->list_size == 0)
+		{
+			float4		zero = 0;
+
+			cb->list_size = 1;
+			for (int z = 0; z < builder->nrows; z++)
+				appendBinaryStringInfo(&cb->data_buf, (const char *) &zero,
+									   sizeof(float4));
+		}
 
 		/* For bool data buffer, ensure correct bit-packed length */
 		if (cb->type_id == ARROW_TYPE_BOOL)
