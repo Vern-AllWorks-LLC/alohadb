@@ -1,7 +1,7 @@
 # contrib/pg_embeddings/Makefile
 
 EXTENSION = pg_embeddings
-DATA = pg_embeddings--1.1.sql pg_embeddings--1.0--1.1.sql
+DATA = pg_embeddings--1.1.sql pg_embeddings--1.0--1.1.sql pg_embeddings--1.1--1.2.sql
 PGFILEDESC = "pg_embeddings - embedding lifecycle management and hybrid retrieval"
 
 REGRESS = pg_embeddings

@@ -4,6 +4,7 @@ install_data(
   'pg_embeddings.control',
   'pg_embeddings--1.1.sql',
   'pg_embeddings--1.0--1.1.sql',
+  'pg_embeddings--1.1--1.2.sql',
   kwargs: contrib_data_args,
 )
 
