@@ -30,6 +30,7 @@
  *	       (must be in pg_restapi.jwt_roles), claims exposed as
  *	       request.jwt.claims; invalid -> 401;
  *	    3. pg_restapi.api_token set -> the bearer token must equal it (401);
+ *	       otherwise any other token that is not a JWT -> 401;
  *	    4. X-PG-Role (must be in pg_restapi.allowed_roles) or
  *	       pg_restapi.default_role; with neither -> 403.
  *	  Requests never run as a superuser role.
@@ -274,9 +275,20 @@ restapi_authenticate(RestApiRequest *req, const char *what)
 	}
 	else
 	{
-		if (restapi_api_token && restapi_api_token[0] != '\0' &&
-			!restapi_bearer_ok(req->authorization, restapi_api_token))
-			return restapi_error_response(401, "missing or invalid bearer token");
+		if (restapi_api_token && restapi_api_token[0] != '\0')
+		{
+			if (!restapi_bearer_ok(req->authorization, restapi_api_token))
+				return restapi_error_response(401, "missing or invalid bearer token");
+		}
+		else if (token && !looks_like_jwt(token))
+		{
+			/*
+			 * A token that is neither an API key, a JWT nor the configured
+			 * api_token cannot be checked: refuse it rather than silently
+			 * serving the request as the default role.
+			 */
+			return restapi_error_response(401, "invalid bearer token");
+		}
 
 		if (req->role[0] != '\0')
 		{
