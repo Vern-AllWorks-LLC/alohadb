@@ -4,8 +4,8 @@ Store documents, split them into chunks in SQL, keep their embeddings up to date
 
 ## What you need
 
-- AlohaDB 22.0 unpacked in `/opt/alohadb`, data directory `/opt/alohadb/data`, a database `app` and a superuser connection (`psql -p 5432 -d app`).
-- An **embeddings service** the database server can reach over `http://` (on the same host or your internal network) that answers the OpenAI-compatible `POST /v1/embeddings` shape (`{"model", "input"}` in, `{"data": [{"embedding": [...]}]}` out). `pg_http` has no HTTPS support; for an `https://` endpoint use the PL/Python function from [Connect AlohaDB to an LLM](connect-an-llm.md#step-7--produce-embeddings) in Step 3 instead.
+- AlohaDB 22.1 unpacked in `/opt/alohadb`, data directory `/opt/alohadb/data`, a database `app` and a superuser connection (`psql -p 5432 -d app`).
+- An **embeddings service** the database server can reach over `http://` or `https://` that answers the OpenAI-compatible `POST /v1/embeddings` shape (`{"model", "input"}` in, `{"data": [{"embedding": [...]}]}` out). `pg_http` checks `https://` certificates against the system CA bundle.
 - For the generation step in SQL (Step 7): **AlohaDB Pro**, the licensed add-on that contains `pg_nl2sql` and its `pg_llm_complete()` function (licence key from Vern AllWorks, info@vernallworks.com; packages at https://vernallworks.com/pro.php), with the LLM endpoint configured as in [Connect AlohaDB to an LLM](connect-an-llm.md). Without Pro, everything up to retrieval works, and your application makes the LLM call (Step 7 shows how).
 - Optional: `pg_cronjobs` in `shared_preload_libraries` to embed new and changed chunks in the background (needs a restart).
 
@@ -114,7 +114,7 @@ CREATE SCHEMA rag_private;
 REVOKE ALL ON SCHEMA rag_private FROM PUBLIC;
 CREATE TABLE rag_private.settings (key text PRIMARY KEY, value text NOT NULL);
 INSERT INTO rag_private.settings VALUES
-    ('embed_url',   'http://127.0.0.1:8080/v1/embeddings'),
+    ('embed_url',   'http://127.0.0.1:8080/v1/embeddings'),   -- or an https:// URL
     ('embed_model', 'my-embedder'),
     ('embed_key',   'YOUR_EMBEDDINGS_API_KEY');
 
@@ -424,7 +424,8 @@ SELECT c.document_id, h.vector_rank, h.text_rank
 | Message | Cause and fix |
 |---|---|
 | `ERROR: HTTP functions are disabled` | `pg_http.enabled` is off. Call the embed function (which sets it), or set `pg_http.enabled = on` in `postgresql.conf` and reload. |
-| `ERROR: HTTPS is not supported without libcurl` | `pg_http` speaks only `http://`. Use an internal HTTP endpoint or the PL/Python embed function from [Connect AlohaDB to an LLM](connect-an-llm.md). |
+| `ERROR: HTTPS request failed: SSL certificate problem: ...` | The service's certificate does not verify against the server's system CA bundle (for example a self-signed certificate). Use a certificate from a CA the server trusts, or add your CA to the system bundle. |
+| `ERROR: HTTPS is not supported: this build has no libcurl` | AlohaDB was built from source without libcurl. Use the prebuilt packages, rebuild with libcurl, or use an `http://` endpoint. |
 | `last_error` = `could not connect to "127.0.0.1:8080"` in `embedding_queue` | The embeddings service is down or the URL in `rag_private.settings` is wrong. Fix it; the next `embedding_process()` retries (up to 5 attempts, then `failed`). |
 | `ERROR: query vector has 3 dimensions but model docs-embed@v1 requires 384` | The query vector comes from a different model, or the registered `dims` is wrong. Register a new version with the right dimension. |
 | `ERROR: key column "id" of nokey must have a single-column unique index or primary key` | Add a primary key to the table before `embedding_track()`. |

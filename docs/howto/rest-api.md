@@ -4,7 +4,7 @@ Turn an AlohaDB database into a complete HTTP backend: a table REST API, user si
 
 ## What you need
 
-- AlohaDB 22.0 unpacked in `/opt/alohadb`, with a data directory in `/opt/alohadb/data` and a database `app`.
+- AlohaDB 22.1 unpacked in `/opt/alohadb`, with a data directory in `/opt/alohadb/data` and a database `app`.
 - Permission to edit `postgresql.conf` and restart the server (the HTTP server runs as background workers that start with the server).
 - One free TCP port for the HTTP API (default `8432`).
 - For TLS: a certificate and private key in PEM format.
@@ -140,7 +140,7 @@ Phone sign-in needs an SMS provider (`auth.configure('sms_provider', ...)`), SAM
 
 ## Step 4 — Expose tables with row-level security
 
-`/rest/v1` serves the schemas in `pg_restapi.rest_schemas` (default `public`). Every request runs as one role: the `role` claim of the JWT in `Authorization: Bearer`, else the `apikey` header, else `pg_restapi.default_role`. Grants and policies decide everything:
+`/rest/v1` serves the schemas in `pg_restapi.rest_schemas` (default `public`). Every request runs as one role: the `role` claim of the JWT in `Authorization: Bearer`, else the `apikey` header, else `pg_restapi.default_role`. A bearer token that is neither a JWT nor an API key (`ak_...`) is refused with 401 (`invalid bearer token`); it never falls back to `default_role`. Grants and policies decide everything:
 
 ```sql
 CREATE TABLE notes (
@@ -356,7 +356,8 @@ Then: `/auth/v1/health` answers 200; a signed-in user reads only their own `note
 
 - `FATAL: database "app" does not exist` and `background worker "pg_restapi" ... exited with exit code 1` at startup: `pg_restapi.database` / `pg_auth.database` name a database that does not exist yet. Create it; the workers are restarted after 60 s (or restart the server).
 - `{"code":"42501",...,"message":"permission denied for table notes"}` (401 without a user token, 403 with one): the role lacks a `GRANT`. An empty `[]` instead means the grant is there but row-level security hides the rows.
-- `{"code":"PGRST301",...,"message":"invalid JWT signature"}`: the token was signed with another `pg_restapi.jwt_secret`; changing the secret invalidates all keys and sessions. A bearer value that is not a JWT or `ak_` key is ignored, and the request runs as `default_role`.
+- `{"code":"PGRST301",...,"message":"invalid JWT signature"}`: the token was signed with another `pg_restapi.jwt_secret`; changing the secret invalidates all keys and sessions.
+- 401 with `invalid bearer token`: the `Authorization: Bearer` value (or the `apikey` header) is neither a JWT nor an `ak_` API key, for example a truncated or mistyped key. Send a valid key or token, or none for an anonymous request. With `pg_restapi.api_token` set, such a value must match it, else the answer is 401 `missing or invalid bearer token`.
 - `{"code":"PGRST205",...,"message":"Could not find the table 'public.products' in the schema cache"}`: the table is in another schema; add it to `rest_schemas` and send `Accept-Profile`.
 - `{"error": "function \"nope\" not found or not executable (see pg_restapi.rpc_schemas)"}`: the function is not in `rpc_schemas`, or the role has no `EXECUTE`.
 - `{"error": "invalid, expired or revoked API key"}`: check `expires_at` and `revoked_at` in `pg_restapi_api_keys`.

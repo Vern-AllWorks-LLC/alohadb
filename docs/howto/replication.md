@@ -4,11 +4,11 @@ Run a primary with two hot standbys, make every commit wait until at least one s
 
 ## What you need
 
-- AlohaDB 22.0 unpacked in `/opt/alohadb`.
+- AlohaDB 22.1 unpacked in `/opt/alohadb`.
 - For a test on one machine: three data directories and three free ports. This guide uses `/opt/alohadb/data1` (port 5432, the primary), `/opt/alohadb/data2` (port 5442) and `/opt/alohadb/data3` (port 5452). In production, put each node on its own host with the same port and replace `localhost` with the host names.
 - Run every command as the operating-system user that owns `/opt/alohadb` (the server refuses to run as root), from `/opt/alohadb`.
 
-What you get: every committed transaction is on the primary and on at least one standby before the client sees `COMMIT`; both standbys answer read-only queries; when the primary fails you promote a standby with one SQL call and point the rest of the cluster at it. Promotion is manual: AlohaDB 22.0 does not elect a new primary by itself (see the note under Reference).
+What you get: every committed transaction is on the primary and on at least one standby before the client sees `COMMIT`; both standbys answer read-only queries; when the primary fails you promote a standby with one SQL call and point the rest of the cluster at it. Promotion is manual: AlohaDB 22.1 does not elect a new primary by itself (see the note under Reference).
 
 ## Step 1 — Create and configure the primary
 
@@ -258,4 +258,4 @@ Start one standby and the `INSERT` returns at once.
 
 Functions and programs used: `pg_create_physical_replication_slot(name)`, `pg_drop_replication_slot(name)`, `pg_promote()`, `pg_is_in_recovery()`, `pg_reload_conf()`, the views `pg_stat_replication`, `pg_replication_slots` and `pg_stat_activity`, and `bin/pg_basebackup`, `bin/pg_rewind`, `bin/pg_ctl`.
 
-About `replication_mode = 'raft'` and the `raft_*` settings: they are accepted by AlohaDB 22.0, but in this release they do not change replication behaviour. There is no leader election, no automatic failover and no Raft commit quorum; commits wait only as set by `synchronous_standby_names`. Leave `replication_mode` at its default, `streaming`, and use the setup above.
+About `replication_mode = 'raft'` and the `raft_*` settings: they are accepted by AlohaDB 22.1, but in this release they do not change replication behaviour. There is no leader election, no automatic failover and no Raft commit quorum; commits wait only as set by `synchronous_standby_names`. Leave `replication_mode` at its default, `streaming`, and use the setup above.

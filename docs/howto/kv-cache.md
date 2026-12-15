@@ -4,7 +4,7 @@ Cache values, counters, locks, sessions and rate limits inside AlohaDB with `pg_
 
 ## What you need
 
-- AlohaDB 22.0 installed in `/opt/alohadb` with a data directory `/opt/alohadb/data` (examples use `psql -p 5432 -d app`).
+- AlohaDB 22.1 installed in `/opt/alohadb` with a data directory `/opt/alohadb/data` (examples use `psql -p 5432 -d app`).
 - Superuser access to edit `postgresql.conf` and restart the server (needed for `pg_cache` and `pg_ratelimit`; `pg_kv` needs no restart).
 - For the Python example: Python 3 with the `psycopg` driver (`pip install "psycopg[binary]"`).
 - Optional, for HTTP access: `pg_restapi` (see [rest-api.md](rest-api.md)).
@@ -240,7 +240,7 @@ FROM generate_series(1, 5) g;
 ```
 
 ```sql
-SELECT ratelimit_remaining('ip:203.0.113.7');   -- tokens left (0 also for an unknown key)
+SELECT ratelimit_remaining('ip:203.0.113.7');   -- tokens left (NULL for a key not seen yet)
 SELECT ratelimit_reset('ip:203.0.113.7');       -- forget one key
 SELECT * FROM ratelimit_stats();                -- key, tokens, max_tokens, last_refill_time
 ```
@@ -253,7 +253,7 @@ SELECT * FROM ratelimit_stats();                -- key, tokens, max_tokens, last
 SELECT ratelimit_sliding_window('user:42', 100, '1 minute');
 ```
 
-Buckets live in shared memory: they are shared by all databases and reset on restart. A bucket is never removed automatically, so `pg_ratelimit.max_entries` must cover the number of distinct keys you use between restarts (for example distinct client IPs), or remove old keys with `ratelimit_reset(key)` (or, as a superuser, `ratelimit_reset_all()`).
+Buckets live in shared memory: they are shared by all databases and reset on restart. When all `pg_ratelimit.max_entries` buckets are in use and a new key arrives, idle buckets are removed to make room. A bucket is idle when its tokens have refilled to the maximum and its sliding window has no requests left, so removing it changes no decision: a new bucket for that key starts the same way. Only if no bucket is idle does the call fail with `ERROR:  pg_ratelimit: all 10000 buckets are in use`. Size `pg_ratelimit.max_entries` for the number of keys that are active at the same time (for example client IPs within one refill period), not for all keys ever seen. You can still remove keys yourself with `ratelimit_reset(key)` (or, as a superuser, `ratelimit_reset_all()`).
 
 ### Session store
 
@@ -315,7 +315,7 @@ The default port is 8432 (`pg_restapi.port`). Authentication, roles and TLS are 
 | Storage | Shared memory | Unlogged table | Shared memory (buckets), logged table (sessions) |
 | Preload and restart needed | Yes | No | Yes |
 | Size limit | `pg_cache.max_memory`, `pg_cache.max_entries` | Disk | `pg_ratelimit.max_entries` buckets |
-| When full | SIEVE eviction | Grows | New keys fail with `out of shared memory` |
+| When full | SIEVE eviction | Grows | Idle buckets are removed; new keys fail only if none is idle |
 | Clean restart | Emptied | Kept | Buckets emptied, sessions kept |
 | Crash | Emptied | Emptied | Buckets emptied, sessions kept |
 | Transactions | Writes apply on commit (`cache_add`, `cache_incr` immediate) | Fully transactional | Immediate (buckets), transactional (sessions) |
@@ -343,7 +343,8 @@ SELECT entries, hits, misses FROM cache_stats();
 - `ERROR:  window_size must be at most 60 seconds` from `ratelimit_sliding_window`: use a window of 60 seconds or less, or `ratelimit_check` for longer periods.
 - `ERROR:  permission denied for function ratelimit_reset_all`: only superusers may clear all buckets unless you grant it.
 - `ERROR:  permission denied for table pg_ratelimit_sessions`: grant the table privileges to the role (Step 2).
-- `ERROR:  out of shared memory` from `ratelimit_check` or `ratelimit_sliding_window`: all `pg_ratelimit.max_entries` buckets are in use. As a superuser call `SELECT ratelimit_reset_all();`, then raise the setting (restart).
+- `ERROR:  pg_ratelimit: all 10000 buckets are in use` (`HINT:  Increase pg_ratelimit.max_entries (needs a restart).`) from `ratelimit_check` or `ratelimit_sliding_window`: more keys are active at the same time than there are buckets, and none is idle. Raise `pg_ratelimit.max_entries` and restart. Until then, a superuser can free all buckets with `SELECT ratelimit_reset_all();`.
+- `ratelimit_remaining()` returns NULL: no request has been seen for that key since the last restart (or the bucket was reset or removed as idle). Treat it as a full bucket.
 
 ## Reference
 
@@ -379,7 +380,7 @@ SELECT entries, hits, misses FROM cache_stats();
 | `kv_keys(pattern DEFAULT '%')`, `kv_purge_expired()`, `kv_flush()` | | |
 | `ratelimit_check(key text, max_tokens int, refill_rate float8, refill_interval interval)` | boolean | Token bucket |
 | `ratelimit_sliding_window(key text, max_requests int, window_size interval)` | boolean | Window of at most 60 s |
-| `ratelimit_remaining(key)`, `ratelimit_reset(key)`, `ratelimit_reset_all()`, `ratelimit_stats()` | | `ratelimit_reset_all()` superuser only by default |
+| `ratelimit_remaining(key)`, `ratelimit_reset(key)`, `ratelimit_reset_all()`, `ratelimit_stats()` | | `ratelimit_remaining()` is NULL for an unknown key; `ratelimit_reset_all()` superuser only by default |
 | `session_set(session_id text, key text, value jsonb, ttl text DEFAULT '24 hours')` | void | |
 | `session_get(session_id, key)`, `session_get_all(session_id)`, `session_delete(session_id)` | jsonb / jsonb / void | |
 | `session_touch(session_id text, ttl interval DEFAULT '24 hours')` | void | New TTL for all keys of a session |

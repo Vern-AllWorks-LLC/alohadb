@@ -35,7 +35,7 @@ SELECT a <=> b AS cosine_dist FROM embeddings;
 
 ### `pg_embeddings` — Embedding lifecycle & hybrid retrieval
 
-Keeps embeddings in sync with your tables: it records which model and version produced each vector, re-embeds rows in the background when their content changes, keeps several model versions side by side until you promote one, and enforces each model's dimensions. A single SQL statement combines vector similarity, PostgreSQL full-text ranking (fused with Reciprocal Rank Fusion) and a relational filter, under the caller's privileges and row-level security. Embedding is pluggable through any SQL function `fn(text) → vector`; binary and int8 quantization helpers support two-stage search.
+Keeps embeddings in sync with your tables: it records which model and version produced each vector, re-embeds rows in the background when their content changes, keeps several model versions side by side until you promote one, and enforces each model's dimensions. A single SQL statement combines vector similarity, PostgreSQL full-text ranking (fused with Reciprocal Rank Fusion) and a relational filter, under the caller's privileges and row-level security. Embedding is pluggable through any SQL function `fn(text) → vector`; binary and int8 quantization helpers support two-stage search. Each tracked model gets an ANN index (`hnsw` by default, or `ivfflat`); `l1` models get one with `hnsw` only, because `ivfflat` has no L1 operator class.
 
 ```sql
 CREATE EXTENSION pg_embeddings;
@@ -390,9 +390,7 @@ SELECT pg_realtime_cleanup('1 hour');
 
 ### `pg_queue` — Message queue with consumer groups
 
-Durable message queue with consumer groups, visibility timeouts, acknowledgements, and retention.
-
-**Known limitations in 22.0:** messages whose visibility timeout expires are not redelivered and `retention_period` is not enforced; the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md) shows SQL that does both.
+Durable message queue with consumer groups, visibility timeouts, acknowledgements, and retention. A received message that is not acked before its visibility timeout runs out is delivered again by the next `queue_receive()` (its `delivery_count` goes up). `queue_receive()` also deletes messages older than the queue's `retention_period` (up to 1000 per call); `queue_purge_expired(queue_name)` (all queues when NULL) does the same for queues that are not read regularly. See the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md).
 
 ```sql
 CREATE EXTENSION pg_queue;
@@ -400,6 +398,7 @@ SELECT queue_create('jobs', '30 seconds', '7 days');
 SELECT queue_send('jobs', '{"task":"resize"}');
 SELECT * FROM queue_receive('jobs', 1);
 SELECT queue_ack('jobs', 1);
+SELECT queue_purge_expired();                       -- schedule for idle queues
 ```
 
 **Use case:** Run a reliable background job queue without deploying a separate message broker.
@@ -408,7 +407,7 @@ SELECT queue_ack('jobs', 1);
 
 Inbound streaming consumer for Apache Kafka and Amazon Kinesis that lands messages as queryable rows.
 
-**Preview — not functional in 22.0:** the consumer worker does not run (it queries columns the extension does not create), the packaged library is not linked to a Kafka client library, and the Kinesis consumer is a stub. Do not preload it.
+**Preview — not functional in 22.1:** the consumer worker does not run (it queries columns the extension does not create), the packaged library is not linked to a Kafka client library, and the Kinesis consumer is a stub. Do not preload it.
 
 ```sql
 CREATE EXTENSION pg_kafka;
@@ -421,14 +420,12 @@ SELECT * FROM kafka_messages_poll('events', 1000);
 
 ### `pg_cdc_arrow` — Arrow IPC change data capture
 
-Logical decoding output plugin that emits change data capture in Arrow IPC format for efficient downstream consumption.
-
-**Known limitations in 22.0:** the output is an AlohaDB-specific Arrow-style framing that standard Arrow readers cannot open, it carries no table name or operation, and streaming replication clients (`pg_recvlogical`) fail; read it with `pg_logical_slot_get_binary_changes()` as shown in the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md).
+Logical decoding output plugin that emits change data capture in the standard Arrow IPC streaming format. Every message is a complete Arrow IPC stream (schema, one record batch, end-of-stream marker) that any Arrow IPC stream reader can open on its own. A batch holds rows of one table; its columns are `_op` (`insert`, `update` or `delete`), `_table` (`schema.table`), `_lsn` and `_xid` (both int64), then the table's columns (`bool`, `int4`, `int8`, `float4`, `float8`, `bytea`, `timestamp`/`timestamptz` as microsecond timestamps, `timestamptz` in UTC, `vector` as a fixed-size list of float32, other types as UTF-8 text). Read it with the SQL functions (`pg_logical_slot_get_binary_changes()`) or stream it over the replication protocol (`pg_recvlogical`). Options: `batch_size` (rows per message, default 1000), `tables` (comma-separated `schema.table` or `table` names to decode; default all) and `format` (`arrow`, the default, or `legacy` for the 22.0 framing without the change columns). See the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md).
 
 ```sql
 CREATE EXTENSION pg_cdc_arrow;
 SELECT * FROM pg_create_logical_replication_slot('cdc_slot', 'pg_cdc_arrow');
-SELECT * FROM pg_logical_slot_get_binary_changes('cdc_slot', NULL, NULL);
+SELECT * FROM pg_logical_slot_get_binary_changes('cdc_slot', NULL, NULL, 'tables', 'public.orders');
 ```
 
 **Use case:** Stream row changes into Arrow-native analytics pipelines and data lakes with minimal serialization overhead.
@@ -608,33 +605,32 @@ Server options: `region` (default `us-east-1`), `endpoint` (superuser only), `ur
 
 **Tests:** `meson test --suite pg_parquetio` (regression tests on committed files from `data/gen_testfiles.py` covering every encoding, codec, logical type, nesting and statistics edge case); remote reads: `contrib/pg_parquetio/test_remote/test_remote.sh <port>` against a local HTTP / S3 fake that verifies SigV4 and counts the bytes transferred (optionally repeated against a second S3 emulator with request authentication).
 
-### `pg_objectstore` — S3, GCS & Azure storage
+### `pg_objectstore` — Object storage over the S3 API
 
-Cloud object storage reader and writer for S3, GCS, and Azure Blob, with credential management.
-
-**Preview in 22.0:** request signing does not yet follow the standard S3 signature rules, so S3-compatible services reject the requests, and an `endpoint` drops the bucket name. For reading Parquet, CSV and JSON from S3 use `pg_parquetio`, which signs correctly (see the [object storage guide](docs/howto/object-storage-and-tiering.md)).
+Object storage reader and writer for the S3 API, with named credential sets. Requests are signed with standard SigV4 (with `session_token` when the credential has one). Without an `endpoint` a request goes to the regional S3 host for the credential's `region`; with an `endpoint` (a host, `host:port` or an `http://` or `https://` URL, for S3-compatible stores) path-style addressing is used (`endpoint/bucket/key`). Redirects are not followed. A failed request returns NULL (`objectstore_get`, `objectstore_get_text`) or raises an error (`objectstore_put`, `objectstore_delete`), with a `WARNING` that names the HTTP status. `objectstore_read_csv(uri, label, delimiter, has_header)` reads a CSV object as one `jsonb` per row, and `objectstore_parse_csv(content, delimiter, has_header)` parses CSV text in memory (RFC 4180). Every operation is recorded in `pg_objectstore_log`. Credentials are stored as plain JSON in `pg_objectstore_credentials`, readable only by its owner. The `gcs` and `azure` providers are untested. For Parquet files and SQL over many objects, use `pg_parquetio` (see the [object storage guide](docs/howto/object-storage-and-tiering.md)).
 
 ```sql
 CREATE EXTENSION pg_objectstore;
-SELECT objectstore_credential_register('s3', 'prod', '{"region":"us-west-2"}');
+SELECT objectstore_credential_register('s3', 'prod',
+       '{"access_key_id":"...","secret_access_key":"...","region":"us-west-2"}');   -- optional: "endpoint", "session_token"
 SELECT objectstore_put('s3://bucket/report.txt', 'hello'::bytea, 'prod');
+SELECT objectstore_get_text('s3://bucket/report.txt', 'prod');
 SELECT * FROM objectstore_list('s3://bucket/', 'prod');
+SELECT * FROM objectstore_read_csv('s3://bucket/data.csv', 'prod');
 ```
 
 **Use case:** Read and write backups, exports, and data files in cloud object storage from SQL.
 
 ### `pg_tiering` — Automatic storage tiering
 
-Automatic storage tiering for partitioned tables, moving aged partitions to a colder tablespace by time-based rules.
-
-**Known limitations in 22.0:** rules work only for tables in the `public` schema, and `pg_tiering_check_now()` and `pg_tiering_status()` do not work; the background worker moves partitions on its schedule (see the [object storage guide](docs/howto/object-storage-and-tiering.md)).
+Automatic storage tiering for partitioned tables, moving aged partitions to a colder tablespace by time-based rules. A background worker (`shared_preload_libraries = 'pg_tiering'`) checks the rules in `pg_tiering.database` (default `postgres`, restart) every `pg_tiering.check_interval` (default 3600 s; 0 turns periodic checks off; a reload also triggers a check). A partition moves when the upper bound of its range is at least `age_threshold` in the past. Tables in any schema work. Each rule is checked on its own: a failing rule is logged and recorded in `last_error`, and the other rules still run. `pg_tiering_check_now()` checks all enabled rules in the caller's transaction and returns the number of partitions moved (superuser-only by default). `pg_tiering_status()` shows each rule with `partitions_moved`, `last_check` and `last_error`. See the [object storage guide](docs/howto/object-storage-and-tiering.md).
 
 ```sql
 CREATE EXTENSION pg_tiering;
 INSERT INTO pg_tiering_rules(parent_table, age_threshold, target_tablespace)
-  VALUES ('events', '90 days', 'cold_ts');
-SELECT pg_tiering_check_now();
-SELECT * FROM pg_tiering_status();
+  VALUES ('logs.events', '90 days', 'cold_ts');
+SELECT pg_tiering_check_now();                  -- number of partitions moved
+SELECT * FROM pg_tiering_status();              -- rule_id, parent_table, target_tablespace, enabled, partitions_moved, last_check, last_error
 ```
 
 **Use case:** Keep hot data on fast storage while automatically demoting old partitions to cheaper disks.
@@ -709,7 +705,7 @@ SELECT graphql_schema();
 
 ### `pg_restapi` — Auto-generated REST API
 
-Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`; Linux, macOS and Windows), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP protobuf or JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). With `pg_restapi.otlp_grpc_port` set (default 0, off; changing it needs a restart), worker 0 (see *Several workers* below) also serves OTLP/gRPC on that port, over HTTP/2 (h2c with prior knowledge, what exporters use for `http://` endpoints, or gRPC over TLS with `pg_restapi.ssl = on`; no extra libraries). It accepts only `opentelemetry.proto.collector.trace.v1.TraceService/Export`, with optional gzip compression when the server is built with zlib, the bearer token in `authorization` metadata, and the same ingest path as `/v1/traces`. HTTP/2 connections stay open between exports and share worker 0's connection slots with HTTP clients (`pg_restapi.max_connections`, default 256 per worker; 56 on Windows); each allows 16 concurrent streams. Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests.
+Auto-generated REST API served by a background-worker HTTP server (needs `shared_preload_libraries = 'pg_restapi'`; Linux, macOS and Windows), also callable from SQL. The same server can receive OpenTelemetry traces: set `pg_restapi.otlp_traces_function` (for example to `agenttrace.agenttrace_ingest_otlp`, see `pg_agenttrace`) and `POST /v1/traces` accepts OTLP/HTTP protobuf or JSON bodies, optionally gzip-compressed, behind an optional bearer token (`pg_restapi.otlp_token`). With `pg_restapi.otlp_grpc_port` set (default 0, off; changing it needs a restart), worker 0 (see *Several workers* below) also serves OTLP/gRPC on that port, over HTTP/2 (h2c with prior knowledge, what exporters use for `http://` endpoints, or gRPC over TLS with `pg_restapi.ssl = on`; no extra libraries). It accepts only `opentelemetry.proto.collector.trace.v1.TraceService/Export`, with optional gzip compression when the server is built with zlib, the bearer token in `authorization` metadata, and the same ingest path as `/v1/traces`. HTTP/2 connections stay open between exports and share worker 0's connection slots with HTTP clients (`pg_restapi.max_connections`, default 256 per worker; 56 on Windows); each allows 16 concurrent streams. Other settings: `pg_restapi.port`, `pg_restapi.listen_address` (`*`, `localhost` or an IPv4 address), `pg_restapi.database`, `pg_restapi.schema`, `pg_restapi.default_role` and `pg_restapi.max_body_size` (default 16MB). Table requests always run as an unprivileged role: `pg_restapi.default_role` (the table API is disabled while it is empty), or a role the client names in an `X-PG-Role` header, which must be listed in `pg_restapi.allowed_roles`. Superuser roles are refused. Set `pg_restapi.api_token` to require `Authorization: Bearer <token>` on `/api/` requests. A bearer token that is neither an API key nor a JWT is refused with 401 (`invalid bearer token`, or `missing or invalid bearer token` when it does not match a configured `pg_restapi.api_token`); such a request never runs as `pg_restapi.default_role`.
 
 **Function-call API and API keys** (`pg_restapi` 1.1). `POST /rpc/<function>` calls a SQL function with the JSON body as named arguments, and `GET /rpc` lists the callable functions. Only schemas listed in `pg_restapi.rpc_schemas` are exposed (none by default), and only functions the caller may `EXECUTE`. `pg_restapi_create_key(name, role, expires_in)` issues an API key (`Authorization: Bearer ak_...`) that acts as one non-superuser role on `/rpc` and `/api`; only its SHA-256 hash is stored, and `pg_restapi_revoke_key(name)` revokes it. Errors come back as `{"error", "sqlstate", "detail", "hint"}` with 400, 401, 403, 404 or 503. See **Client SDKs and MCP server** below for the full contract, setup and the Python/TypeScript clients.
 
@@ -1198,7 +1194,7 @@ Tests: `contrib/pg_auth/sql` (regression; `pg_auth_saml` checks the SAML verifie
 
 ### `pg_http` — HTTP client
 
-An HTTP client for PostgreSQL, supporting GET/POST/PUT/DELETE and arbitrary methods with headers and timeouts.
+An HTTP client for PostgreSQL, supporting GET/POST/PUT/DELETE and arbitrary methods with headers and timeouts. `https://` URLs go through libcurl (part of the prebuilt packages), with certificate and host name verification against the system CA bundle; a build without libcurl refuses them with `HTTPS is not supported: this build has no libcurl`. Redirects are not followed, and responses are limited to 16 MB. The functions raise an error until a superuser sets `pg_http.enabled = on`; `pg_http.max_timeout_ms` (default 30 s) caps every request's timeout.
 
 ```sql
 CREATE EXTENSION pg_http;
@@ -1367,7 +1363,7 @@ SELECT pool_reset();
 
 ### `pg_scale` — Scale-to-zero management
 
-Scale-to-zero management that suspends an idle instance and tracks connection activity.
+Scale-to-zero management that suspends an idle instance and tracks connection activity. A background worker (`shared_preload_libraries = 'pg_scale'`, connected to `pg_scale.database`, default `postgres`, restart) samples client connections every `pg_scale.check_interval` (default 10 s); running queries and sessions started since the last sample count as activity. With `pg_scale.auto_suspend = on`, after `pg_scale.suspend_after` without activity it suspends: it writes the marker file `pg_scale.marker_file` (default `pg_suspended` in the data directory; superuser-only setting, empty for none; never written through a symbolic link) and runs `pg_scale.suspend_command`, if set. New activity after a suspend clears the suspended state and removes the marker, and a stale marker is removed when the server starts. Values set with `scale_configure()` stay until the server restarts or the same setting changes in the configuration. See the [pooling and scale-to-zero guide](docs/howto/pooling-and-scale-to-zero.md).
 
 ```sql
 CREATE EXTENSION pg_scale;
@@ -1380,7 +1376,7 @@ SELECT scale_suspend();
 
 ### `pg_ratelimit` — Rate limiting & session store
 
-Rate limiting (token bucket and sliding window) plus a TTL-based session key-value store.
+Rate limiting (token bucket and sliding window) plus a TTL-based session key-value store. Buckets live in shared memory (`shared_preload_libraries = 'pg_ratelimit'`; `pg_ratelimit.max_entries`, default 10000, restart). When all of them are in use, idle buckets (fully refilled and with no requests in the sliding window) are removed to make room for a new key; if none is idle, the call fails with `pg_ratelimit: all N buckets are in use`. `ratelimit_remaining(key)` returns the tokens left, or NULL for a key that has not been seen.
 
 ```sql
 CREATE EXTENSION pg_ratelimit;
@@ -1395,7 +1391,7 @@ SELECT session_get('sess-9', 'cart');
 
 ### `pg_audit` — Encrypted audit logging
 
-DML and DDL audit logging with AES-256-GCM encryption of log records.
+DML and DDL audit logging with AES-256-GCM encryption of log records. By default it records `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` and `COPY ... FROM` statements, role changes, `GRANT`/`REVOKE` and `ALTER SYSTEM` (`pg_audit.operations`). Each entry holds only its own statement. Passwords in role statements, and the quoted literals of statements that set a secret setting or call `pg_vault_store()`, `pg_vault_rotate_key()` or `audit_decrypt_log()`, are replaced with `'***'` before the entry is written. See the [security how-to guide](docs/howto/security-tls-audit-vault.md).
 
 ```sql
 CREATE EXTENSION pg_audit;
@@ -1407,7 +1403,7 @@ SELECT audit_decrypt_log(:encrypted_line, :key, true);
 
 ### `pg_vault` — Encrypted secrets store
 
-Encrypted secrets store built on pgcrypto, with row-level security, audit trail, and key rotation. Requires `pgcrypto`. Secrets are encrypted with AES-256 (OpenPGP symmetric encryption); secrets stored by releases before 21.9 used AES-128 and are still read, and `pg_vault_rotate_key(old, new)` re-encrypts every secret with AES-256 (pass the same passphrase twice to keep it). The passphrase is the superuser-only setting `pg_vault.passphrase`; keep it in a file readable only by the server (for example `include_if_exists = 'vault.conf'` with mode 600) and restart rather than reload after changing it (a reload writes changed setting values to the server log). See the [security how-to guide](docs/howto/security-tls-audit-vault.md).
+Encrypted secrets store built on pgcrypto, with row-level security, audit trail, and key rotation. Requires `pgcrypto`. Secrets are encrypted with AES-256 (OpenPGP symmetric encryption); secrets stored by releases before 21.9 used AES-128 and are still read, and `pg_vault_rotate_key(old, new)` re-encrypts every secret with AES-256 (pass the same passphrase twice to keep it). The passphrase is the superuser-only setting `pg_vault.passphrase`; keep it in a file readable only by the server (for example `include_if_exists = 'vault.conf'` with mode 600). A reload logs only that it changed, never the value, and statements that call `pg_vault_store()` or `pg_vault_rotate_key()` are not written to the server log. See the [security how-to guide](docs/howto/security-tls-audit-vault.md).
 
 ```sql
 CREATE EXTENSION pg_vault CASCADE;   -- also installs pgcrypto
@@ -1535,11 +1531,12 @@ SELECT * FROM jsonschema_validate('{}', '{"required":["name"]}');
 
 ### `pg_cronjobs` — Cron job scheduling
 
-Job scheduling with standard cron syntax, including named jobs and run history.
+Job scheduling with standard cron syntax, including named jobs and run history. The scheduler (`shared_preload_libraries = 'pg_cronjobs'`) reads the jobs in `pg_cronjobs.database` (default `postgres`; changing it needs a restart). Each due job runs in its own short-lived background worker that connects to the job's `database` as the job's `username` role, so it has exactly that role's privileges; the role needs `LOGIN` and `CONNECT` on the database. Both default to the role that scheduled the job and the scheduler's database. Non-superusers can only create, change or remove jobs that run as themselves. Run history is kept in `pg_cronjobs_job_run_details`. The 1.1 update gives jobs without a role the bootstrap superuser, so they keep running as before. See the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md).
 
 ```sql
 CREATE EXTENSION pg_cronjobs;
 SELECT cron_schedule_named('nightly_vacuum', '0 3 * * *', 'VACUUM ANALYZE');
+UPDATE pg_cronjobs_jobs SET database = 'billing' WHERE jobname = 'nightly_vacuum';   -- run it in another database
 SELECT * FROM cron_job_status();
 ```
 
@@ -1549,7 +1546,7 @@ SELECT * FROM cron_job_status();
 
 DAG-based ETL pipeline orchestration with task dependency tracking and run history.
 
-**Preview — not functional in 22.0:** pipeline definitions and runs are recorded, but the background worker does not execute tasks.
+**Preview — not functional in 22.1:** pipeline definitions and runs are recorded, but the background worker does not execute tasks.
 
 ```sql
 CREATE EXTENSION pg_pipeline;
@@ -1856,6 +1853,26 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### 22.1.0 — December 2026
+
+**Fixes for the extensions that 22.0 listed as limited, and secrets kept out of the logs.** Still based on PostgreSQL **19.0**; no `pg_upgrade` is needed from 22.0. In existing databases run `ALTER EXTENSION pg_cronjobs UPDATE;`, `ALTER EXTENSION pg_queue UPDATE;`, `ALTER EXTENSION pg_tiering UPDATE;`, `ALTER EXTENSION pg_objectstore UPDATE;` and `ALTER EXTENSION pg_embeddings UPDATE;` (new versions: `pg_cronjobs` 1.1, `pg_queue` 1.1, `pg_tiering` 1.1, `pg_objectstore` 1.1, `pg_embeddings` 1.2) for each extension you use.
+
+- **Secrets stay out of the server log.** A reload logs `parameter "pg_vault.passphrase" changed` without the value, an invalid value for a secret setting is reported without the value, and statements that name a secret setting or call `pg_vault_store()`, `pg_vault_rotate_key()` or `audit_decrypt_log()` are logged as `<hidden: the statement contains a secret>` (by `log_statement`, duration logging and `log_min_error_statement`), without bind parameters. The secret settings are `pg_vault.passphrase`, `pg_audit.encryption_key`, `alohadb_pro.license_key`, `pg_restapi.jwt_secret`, `pg_restapi.api_token`, `pg_restapi.otlp_token`, `pg_restapi.storage_s3_secret_access_key`, `pg_restapi.storage_s3_session_token` and `pg_remote_config.password`; all of them are superuser-only even before their library is loaded. `pg_remote_config.password`, `pg_restapi.api_token` and `pg_restapi.otlp_token` no longer appear in `SHOW ALL`.
+- **`pg_audit`** redacts passwords and secret literals when it writes an entry (not only when decrypting), so the log files no longer hold them. `MERGE`, `TRUNCATE` and `COPY ... FROM` are now audited: new operations `merge`, `truncate` and `copy_from`, on by default. Each entry holds only its own statement, not the whole multi-statement string or extension script.
+- **`pg_cronjobs` 1.1: jobs run as their own role in their own database.** Each job connects to the database in its `database` column as the role in its `username` column (by default the role that scheduled it, in the scheduler's database), so the role needs `LOGIN` and `CONNECT`. Jobs used to run as the bootstrap superuser whatever those columns said. Non-superusers can only create, change or remove their own jobs. The update gives existing jobs without a role or database the bootstrap superuser and the scheduler's database, so they keep running as before; existing jobs whose `username` names a role (the default was the role that scheduled them) now run as that role, so check `pg_cronjobs_jobs` after the update. `pg_cronjobs.database` now needs a restart.
+- **`pg_queue` 1.1:** `queue_receive()` delivers a message again when its visibility timeout runs out without an ack (`delivery_count` goes up), and deletes messages older than the queue's `retention_period`. New `queue_purge_expired(queue_name)` for queues that are not read regularly. The helper cron jobs from the 22.0 guide are no longer needed.
+- **`pg_cdc_arrow` writes standard Arrow IPC streams.** Every message is a complete Arrow IPC stream that any Arrow reader opens, with new leading columns `_op` (`insert`, `update`, `delete`), `_table` (`schema.table`), `_lsn` and `_xid`. Streaming clients such as `pg_recvlogical` work. New options `tables` (decode only these tables) and `format` (`legacy` for the 22.0 framing; consumers that decode the 22.0 format must switch to an Arrow reader or set `format = legacy`). Vector columns whose first rows in a batch were NULL shifted the values of later rows.
+- **`pg_objectstore` 1.1 works with S3 and S3-compatible stores.** Every S3 call failed with `missing access_key_id`; requests are now signed with standard SigV4, and an `endpoint` (host, `host:port` or URL) uses path-style addressing and keeps the bucket. `objectstore_list()` no longer cuts the prefix to 7 characters, unescapes keys and fills in `last_modified`. `objectstore_read_csv()` works again (new `objectstore_parse_csv()` parses CSV in memory). `objectstore_get_text()` is logged and rejects bytes that are not valid in the database encoding.
+- **`pg_tiering` 1.1:** `pg_tiering_check_now()` works (it runs in the caller's transaction, returns the number of partitions moved, superuser-only by default), `pg_tiering_status()` shows each rule's `partitions_moved`, `last_check` and `last_error`, and tables outside the `public` schema work. A failing rule is logged and recorded instead of stopping the worker in a crash loop; partition names in the log are no longer garbled; `pg_tiering.check_interval = 0` turns off periodic checks instead of checking continuously. `pg_tiering.database` now needs a restart.
+- **`pg_scale`:** the suspend marker moved from `/tmp/pg_suspended` to `pg_suspended` in the data directory (new superuser setting `pg_scale.marker_file`; empty for none). It is no longer written through symbolic links, and a stale marker is removed when the server starts. New activity after a suspend clears the suspended state and removes the marker. `scale_configure()` values are no longer overwritten by every reload. New settings `pg_scale.check_interval` (default 10 s) and `pg_scale.database` (default `postgres`, restart); short sessions between two samples now count as activity.
+- **`pg_ratelimit`:** when all `pg_ratelimit.max_entries` buckets are in use, idle buckets (fully refilled, no requests in the sliding window) are removed to make room; only if none is idle does the call fail, now with `pg_ratelimit: all N buckets are in use`. `ratelimit_remaining()` returns NULL for a key it has not seen (it returned 0).
+- **`pg_restapi`:** a bearer token that is neither an API key nor a JWT, with `pg_restapi.api_token` unset, is refused with 401 `invalid bearer token`. It used to be ignored, and the request ran as `pg_restapi.default_role`.
+- **`pg_http`** supports `https://` URLs (through libcurl, with certificate and host name checks against the system CA bundle; no redirects, the same 16 MB response limit).
+- **`pg_embeddings` 1.2:** models with the `l1` metric get an HNSW index (`vector_l1_ops`); the update creates the missing indexes. `ivfflat` has no L1 operator class, so `l1` models on `ivfflat` are still searched without an index.
+- AlohaDB Pro 22.1: a grant on `pg_llm_complete_content` is enough (no grant on `pg_llm_complete_content_c` needed), the LLM request size limit is the new setting `pg_nl2sql.max_request_size` (default 64 MB, was a fixed 8 MiB), and `agentmem_backfill_embeddings()` embeds memories stored before an embedding model was configured (`pg_nl2sql` 1.4, `pg_agentmem` 1.4).
+- Fixed: `CREATE EXTENSION test_simulation` failed in production installations (the test-only extension's SQL files are no longer installed there).
+- Still previews in 22.1: `pg_kafka`, `pg_pipeline` and the `pg_pool` connection proxy.
 
 ### 22.0.0 — December 2026
 

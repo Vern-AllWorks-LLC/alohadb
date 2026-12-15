@@ -4,7 +4,7 @@ Give AI agents durable, per-tenant and per-user memory with `pg_agentmem` (Aloha
 
 ## What you need
 
-- AlohaDB 22.0 unpacked in `/opt/alohadb`, data directory `/opt/alohadb/data`, a database `app` and a superuser connection (`psql -p 5432 -d app`).
+- AlohaDB 22.1 unpacked in `/opt/alohadb`, data directory `/opt/alohadb/data`, a database `app` and a superuser connection (`psql -p 5432 -d app`).
 - **AlohaDB Pro**, the licensed add-on that contains `pg_agentmem` and `pg_nl2sql`: the Pro package for your platform from https://vernallworks.com/pro.php and a licence key from Vern AllWorks (info@vernallworks.com) with the `agentmem` feature (and `nl2sql` for LLM extraction).
 - For extracting memories from conversations: an LLM endpoint configured for `pg_nl2sql` as described in [Connect AlohaDB to an LLM](connect-an-llm.md).
 - Optional, for semantic recall: an embedding function registered with `pg_embeddings`, as in Step 3 of [Retrieval-augmented generation (RAG) in AlohaDB](rag.md).
@@ -36,7 +36,7 @@ The extension creates its tables in `public`: `agentmem_memories`, `agentmem_ent
 
 ## Step 2 — Turn on semantic recall (optional)
 
-Without embeddings, recall uses keywords, the entity graph, recency and importance. To add vector similarity, register an embedding model with `pg_embeddings` and tell `pg_agentmem` to use it. Memories and queries that come without a vector are then embedded automatically. Do this before you store memories: existing memories are not embedded afterwards.
+Without embeddings, recall uses keywords, the entity graph, recency and importance. To add vector similarity, register an embedding model with `pg_embeddings` and tell `pg_agentmem` to use it. Memories and queries that come without a vector are then embedded automatically. Memories stored before that have no embedding and take no part in semantic recall until you embed them with `agentmem_backfill_embeddings()` (below).
 
 ```sql
 CREATE EXTENSION pg_http;
@@ -58,6 +58,14 @@ CREATE INDEX ON agentmem_memories USING hnsw (embedding vector_cosine_ops);
 ```
 
 Use your model's dimension instead of `1536`. You can also pass vectors yourself (`embedding =>` and `query_embedding =>` arguments) and skip this step.
+
+If memories were stored before the embedding model was configured, embed them in batches. `agentmem_backfill_embeddings(batch_size DEFAULT 1000)` embeds up to `batch_size` memories that have no embedding (current ones first, then forgotten and superseded versions) and returns how many it embedded. Call it until it returns 0, or schedule it with `pg_cronjobs`:
+
+```sql
+SELECT agentmem_backfill_embeddings(500);      -- 500, 500, ..., then 0
+```
+
+Each call is one transaction and one embedding call per memory, so keep the batch moderate when the embeddings service is slow. Only superusers may call it unless you grant it. Databases that created `pg_agentmem` before AlohaDB Pro 22.1 need `ALTER EXTENSION pg_agentmem UPDATE;` (1.4) first.
 
 ## Step 3 — Create a tenant-bound role
 
@@ -324,6 +332,8 @@ Then check the other parts:
 | `ERROR: permission denied for function pg_llm_complete` | Grant `EXECUTE` on `pg_llm_complete` to the role that ingests (Step 3). |
 | `ERROR: permission denied for function rag_embed` | `embedding_model` is set: grant `EXECUTE` on the embed function to every agent role. |
 | `ERROR: embedding_model must be given as name@version` | Use `agentmem_configure(embedding_model => 'mem-embed@v1')`; `''` clears it. |
+| `ERROR: no embedding model is configured` from `agentmem_backfill_embeddings()` | Run `SELECT agentmem_configure(embedding_model => 'mem-embed@v1');` first. |
+| Older memories never appear in semantic recall | They were stored before the embedding model was configured. Run `agentmem_backfill_embeddings()` (Step 2). |
 | `ERROR: the LLM extractor did not return JSON` | The model answered with prose only; check the model in `extract_model`/`pg_nl2sql.model` and retry. |
 | `ERROR: LLM declined the request (stop_reason "refusal", ...)` | The model refused the transcript; the queue marks such items `failed` after the retries. |
 | `ERROR: agentmem_schedule needs the pg_cronjobs extension in this database` | `CREATE EXTENSION pg_cronjobs` (with it preloaded), or call `agentmem_process_queue()` from your own scheduler. |
@@ -368,5 +378,6 @@ Then check the other parts:
 | `agentmem_enqueue_from_traces(tenant_id, idle, lookback, max_conversations, service_name)` | queue traced conversations |
 | `agentmem_grant(role, tenant_id, read_only)`, `agentmem_revoke(role)` | access and tenant binding |
 | `agentmem_configure(...)`, `agentmem_default_weights()`, `agentmem_register_graph(graph_name)`, `agentmem_license()` | settings, graph registration (needs `pg_graph`), licence status |
+| `agentmem_backfill_embeddings(batch_size DEFAULT 1000)` | embed memories stored without an embedding; returns the number embedded (superuser only by default; 1.4) |
 | `pg_restapi_create_key(name, role, expires_in)`, `pg_restapi_revoke_key(name)` | API keys |
 | `agenttrace.agenttrace_grant_writer(role)`, `agenttrace.agenttrace_grant_reader(role)` | trace store access |
