@@ -43,6 +43,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0			/* Windows */
+#endif
+
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_scale",
 					.version = "1.1"
