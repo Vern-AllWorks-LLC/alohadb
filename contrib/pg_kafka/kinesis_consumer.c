@@ -22,7 +22,7 @@
 
 #include "pg_kafka.h"
 
-#if defined(USE_LIBCURL) && defined(USE_OPENSSL)
+#ifdef USE_KINESIS
 
 #include <curl/curl.h>
 #include <openssl/evp.h>
@@ -742,7 +742,7 @@ kinesis_consumer_poll(KafkaConsumer *c)
 		st->listed_at = 0;
 }
 
-#else							/* !USE_LIBCURL */
+#else							/* !USE_KINESIS */
 
 bool
 kinesis_client_available(void)
@@ -764,4 +764,4 @@ kinesis_consumer_close(KafkaConsumer *c)
 	c->state = NULL;
 }
 
-#endif							/* USE_LIBCURL && USE_OPENSSL */
+#endif							/* USE_KINESIS */

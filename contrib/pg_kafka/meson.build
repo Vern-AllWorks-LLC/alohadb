@@ -23,8 +23,11 @@ if rdkafka_dep.found()
   pg_kafka_deps += rdkafka_dep
   pg_kafka_c_args += '-DUSE_RDKAFKA'
 endif
+# (Not core's USE_LIBCURL: that also requires the OAuth event loop, which
+# Windows lacks.)
 if libcurl.found() and ssl.found()
   pg_kafka_deps += [libcurl, ssl]
+  pg_kafka_c_args += '-DUSE_KINESIS'
 endif
 
 pg_kafka = shared_module('pg_kafka',
