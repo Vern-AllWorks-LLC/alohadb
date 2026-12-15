@@ -3,9 +3,9 @@
  * http_client.c
  *	  HTTP client functions for the pg_http extension.
  *
- *	  Implements synchronous HTTP/1.1 requests using POSIX sockets.
- *	  HTTPS is not supported; attempts to use https:// URLs will
- *	  raise an ERROR directing the user to use http:// instead.
+ *	  Implements synchronous HTTP/1.1 requests using POSIX sockets;
+ *	  https:// URLs go through libcurl (TLS with certificate and host
+ *	  name verification) when the server is built with libcurl.
  *
  *	  Each SQL function (http_get, http_post, etc.) returns a single
  *	  row via a materialized SRF containing (status, response_headers,
@@ -36,6 +36,10 @@
 #include "utils/jsonb.h"
 
 #include "pg_http.h"
+
+#ifdef USE_LIBCURL
+#include <curl/curl.h>
+#endif
 #include "utils/tuplestore.h"
 
 /* ----------------------------------------------------------------
@@ -798,58 +802,14 @@ http_parse_response(const char *raw, int raw_len,
  * ================================================================ */
 
 /*
- * http_execute_request
- *
- * Perform a synchronous HTTP request and return the parsed response.
- * This is the core function that all SQL wrappers delegate to.
+ * Append the custom request headers (a JSON object of string values) as
+ * "Name: value\r\n" lines.
  */
-HttpResponse
-http_execute_request(const char *method,
-					 const char *url,
-					 const char *req_body,
-					 const char *headers_json,
-					 int timeout_ms)
+static void
+http_append_custom_headers(StringInfo request, const char *headers_json)
 {
-	ParsedURL	parsed;
-	int			sockfd;
-	StringInfoData request;
-	HttpResponse resp;
-	char	   *raw_response;
-	int			raw_len;
-	StringInfoData resp_headers;
-	ssize_t		sent;
-	ssize_t		total_sent;
-
-	memset(&resp, 0, sizeof(HttpResponse));
-
-	/* Parse the URL */
-	parsed = http_parse_url(url);
-
-	/* Reject HTTPS */
-	if (parsed.is_https)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("HTTPS is not supported without libcurl"),
-				 errhint("Use http:// URLs instead of https://")));
-
-	/* Connect to the server */
-	sockfd = http_connect_with_timeout(parsed.host, parsed.port, timeout_ms);
-
-	/* Build the HTTP request */
-	initStringInfo(&request);
-
-	appendStringInfo(&request, "%s %s HTTP/1.1\r\n", method, parsed.path);
-	appendStringInfo(&request, "Host: %s", parsed.host);
-	if (parsed.port != 80)
-		appendStringInfo(&request, ":%d", parsed.port);
-	appendStringInfoString(&request, "\r\n");
-
-	/* Connection: close so we know when the response ends */
-	appendStringInfoString(&request, "Connection: close\r\n");
-	appendStringInfoString(&request, "User-Agent: AlohaDB-HTTP/1.0\r\n");
-
-	/* Add custom headers if provided */
-	if (headers_json != NULL)
+	if (headers_json == NULL)
+		return;
 	{
 		/*
 		 * The headers parameter is a JSON object like:
@@ -919,15 +879,230 @@ http_execute_request(const char *method,
 			/* Emit the header line */
 			if (key_end > key_start)
 			{
-				appendBinaryStringInfo(&request, key_start,
+				appendBinaryStringInfo(request, key_start,
 									   (int) (key_end - key_start));
-				appendStringInfoString(&request, ": ");
-				appendBinaryStringInfo(&request, val_start,
+				appendStringInfoString(request, ": ");
+				appendBinaryStringInfo(request, val_start,
 									   (int) (val_end - val_start));
-				appendStringInfoString(&request, "\r\n");
+				appendStringInfoString(request, "\r\n");
 			}
 		}
 	}
+
+}
+
+#ifdef USE_LIBCURL
+/*
+ * HTTPS through libcurl: TLS with certificate and host name verification
+ * (libcurl's defaults, the system CA bundle), no redirects (as for http://),
+ * at most HTTP_MAX_RESPONSE_SIZE bytes.  The response is reassembled as
+ * "HTTP/1.1 status + headers + body" and parsed by http_parse_response(),
+ * so the result has the same shape as for http://.
+ */
+typedef struct HttpsBuffer
+{
+	StringInfoData headers;		/* header lines of the final response */
+	StringInfoData body;
+	bool		too_large;
+} HttpsBuffer;
+
+static size_t
+https_header_cb(char *ptr, size_t size, size_t nitems, void *userdata)
+{
+	HttpsBuffer *b = (HttpsBuffer *) userdata;
+	size_t		n = size * nitems;
+
+	/* a new status line (e.g. after "100 Continue") starts over */
+	if (n >= 5 && strncmp(ptr, "HTTP/", 5) == 0)
+		resetStringInfo(&b->headers);
+	/* the body is re-framed below, so drop the framing headers */
+	if (pg_strncasecmp(ptr, "transfer-encoding:", 18) == 0 ||
+		pg_strncasecmp(ptr, "content-length:", 15) == 0)
+		return n;
+	if (n == 2 && ptr[0] == '\r' && ptr[1] == '\n')
+		return n;				/* blank line ending the headers */
+	appendBinaryStringInfo(&b->headers, ptr, (int) n);
+	return n;
+}
+
+static size_t
+https_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+	HttpsBuffer *b = (HttpsBuffer *) userdata;
+	size_t		n = size * nmemb;
+
+	if ((size_t) b->body.len + n > HTTP_MAX_RESPONSE_SIZE)
+	{
+		b->too_large = true;
+		return 0;				/* aborts the transfer */
+	}
+	appendBinaryStringInfo(&b->body, ptr, (int) n);
+	return n;
+}
+
+static HttpResponse
+http_execute_https(const char *method, const char *url, const char *req_body,
+				   const char *headers_json, int timeout_ms)
+{
+	CURL	   *curl;
+	CURLcode	res;
+	struct curl_slist *hdrs = NULL;
+	StringInfoData custom;
+	StringInfoData raw;
+	HttpsBuffer b;
+	HttpResponse resp;
+	StringInfoData resp_headers;
+	char	   *line;
+	char	   *save;
+	long		code = 0;
+	char		errbuf[CURL_ERROR_SIZE] = "";
+
+	memset(&resp, 0, sizeof(resp));
+	initStringInfo(&b.headers);
+	initStringInfo(&b.body);
+	b.too_large = false;
+
+	/* custom headers, one curl_slist entry per line */
+	initStringInfo(&custom);
+	http_append_custom_headers(&custom, headers_json);
+	for (line = strtok_r(custom.data, "\r\n", &save); line != NULL;
+		 line = strtok_r(NULL, "\r\n", &save))
+		hdrs = curl_slist_append(hdrs, line);
+	hdrs = curl_slist_append(hdrs, "User-Agent: AlohaDB-HTTP/1.0");
+	hdrs = curl_slist_append(hdrs, "Expect:");	/* no 100-continue round trip */
+
+	curl = curl_easy_init();
+	if (curl == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("could not initialize libcurl")));
+
+	curl_easy_setopt(curl, CURLOPT_URL, url);
+	curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+	curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, https_header_cb);
+	curl_easy_setopt(curl, CURLOPT_HEADERDATA, &b);
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, https_write_cb);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &b);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long) timeout_ms);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+#if LIBCURL_VERSION_NUM >= 0x075500
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+#else
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long) CURLPROTO_HTTPS);
+#endif
+	if (strcmp(method, "HEAD") == 0)
+		curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+	if (req_body != NULL && req_body[0] != '\0')
+	{
+		curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req_body);
+		curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE,
+						 (curl_off_t) strlen(req_body));
+	}
+
+	res = curl_easy_perform(curl);
+	if (res == CURLE_OK)
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+	curl_slist_free_all(hdrs);
+	curl_easy_cleanup(curl);
+
+	if (b.too_large)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("HTTP response exceeds maximum size of %d bytes",
+						HTTP_MAX_RESPONSE_SIZE)));
+	if (res != CURLE_OK)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("HTTPS request failed: %s",
+						errbuf[0] ? errbuf : curl_easy_strerror(res))));
+
+	/* status line + headers + exact Content-Length + body */
+	initStringInfo(&raw);
+	if (b.headers.len >= 5 && strncmp(b.headers.data, "HTTP/", 5) == 0)
+		appendBinaryStringInfo(&raw, b.headers.data, b.headers.len);
+	else
+		appendStringInfo(&raw, "HTTP/1.1 %ld\r\n", code);
+	appendStringInfo(&raw, "Content-Length: %d\r\n\r\n", b.body.len);
+	appendBinaryStringInfo(&raw, b.body.data, b.body.len);
+
+	initStringInfo(&resp_headers);
+	http_parse_response(raw.data, raw.len, &resp.status_code, &resp_headers,
+						&resp.body, &resp.body_len);
+	resp.headers_json = resp_headers.data;
+
+	pfree(raw.data);
+	pfree(b.headers.data);
+	pfree(b.body.data);
+	pfree(custom.data);
+	return resp;
+}
+#endif							/* USE_LIBCURL */
+
+/*
+ * http_execute_request
+ *
+ * Perform a synchronous HTTP request and return the parsed response.
+ * This is the core function that all SQL wrappers delegate to.
+ */
+HttpResponse
+http_execute_request(const char *method,
+					 const char *url,
+					 const char *req_body,
+					 const char *headers_json,
+					 int timeout_ms)
+{
+	ParsedURL	parsed;
+	int			sockfd;
+	StringInfoData request;
+	HttpResponse resp;
+	char	   *raw_response;
+	int			raw_len;
+	StringInfoData resp_headers;
+	ssize_t		sent;
+	ssize_t		total_sent;
+
+	memset(&resp, 0, sizeof(HttpResponse));
+
+	/* Parse the URL */
+	parsed = http_parse_url(url);
+
+	/* HTTPS goes through libcurl (TLS with certificate verification) */
+	if (parsed.is_https)
+	{
+#ifdef USE_LIBCURL
+		pfree(parsed.host);
+		pfree(parsed.path);
+		return http_execute_https(method, url, req_body, headers_json,
+								  timeout_ms);
+#else
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("HTTPS is not supported: this build has no libcurl"),
+				 errhint("Use http:// URLs instead of https://")));
+#endif
+	}
+
+	/* Connect to the server */
+	sockfd = http_connect_with_timeout(parsed.host, parsed.port, timeout_ms);
+
+	/* Build the HTTP request */
+	initStringInfo(&request);
+
+	appendStringInfo(&request, "%s %s HTTP/1.1\r\n", method, parsed.path);
+	appendStringInfo(&request, "Host: %s", parsed.host);
+	if (parsed.port != 80)
+		appendStringInfo(&request, ":%d", parsed.port);
+	appendStringInfoString(&request, "\r\n");
+
+	/* Connection: close so we know when the response ends */
+	appendStringInfoString(&request, "Connection: close\r\n");
+	appendStringInfoString(&request, "User-Agent: AlohaDB-HTTP/1.0\r\n");
+
+	/* Add custom headers if provided */
+	http_append_custom_headers(&request, headers_json);
 
 	/* Content-Length for the body */
 	if (req_body != NULL && strlen(req_body) > 0)
