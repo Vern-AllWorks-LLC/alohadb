@@ -23,15 +23,6 @@ typedef struct ObjstoreListResult
 	char	etag[256];
 } ObjstoreListResult;
 
-/* SigV4 signing (objectstore_s3.c) */
-extern void s3_sign_request(const char *method, const char *host,
-							const char *uri_path, const char *query_string,
-							const char *payload_hash,
-							const char *region, const char *service,
-							const char *access_key, const char *secret_key,
-							char *out_auth_header, char *out_date_header,
-							char *out_xamzdate_header);
-
 /* S3 operations (objectstore_s3.c) */
 extern bytea *s3_object_get(const char *uri, const char *config_json);
 extern bool   s3_object_put(const char *uri, bytea *data, const char *config_json);

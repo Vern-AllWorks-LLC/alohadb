@@ -3,9 +3,9 @@
  * objectstore_s3.c
  *	  AWS S3 operations using SigV4 request signing.
  *
- *	  SigV4 algorithm:
- *	    HMAC-SHA256 (RFC 2104 / FIPS 198) — publicly documented
- *	    AWS signing method; no patent claims apply.
+ *	  Requests are signed with AWS Signature Version 4, the publicly
+ *	  documented signing scheme (HMAC-SHA256, RFC 2104 / FIPS 198), the
+ *	  same way pg_parquetio signs its requests.
  *
  *	  HTTP transport: libcurl (MIT license).
  *	  SHA-256/HMAC: OpenSSL EVP_MAC (Apache 2.0 / OpenSSL license).
@@ -114,114 +114,201 @@ sha256_hex(const char *data, size_t data_len, char *out_hex)
 }
 
 /* ----------------------------------------------------------------
- * s3_sign_request
- *
- * Build SigV4 Authorization header for an S3 request.
- * All output buffers must be caller-supplied and large enough.
- *
- * out_auth_header:   "Authorization: AWS4-HMAC-SHA256 ..."
- * out_date_header:   "Date: YYYYMMDD"  (for Host: verification)
- * out_xamzdate_header: "x-amz-date: YYYYMMDDTHHmmssZ"
+ * Request signing: AWS Signature Version 4, as publicly specified
+ * (canonical request -> string to sign -> HMAC-SHA256 key derivation).
+ * The same scheme pg_parquetio uses.
  * ---------------------------------------------------------------- */
-void
-s3_sign_request(const char *method,
-				const char *host,
-				const char *uri_path,
-				const char *query_string,
-				const char *payload_hash,
-				const char *region,
-				const char *service,
-				const char *access_key,
-				const char *secret_key,
-				char *out_auth_header,
-				char *out_date_header,
-				char *out_xamzdate_header)
+
+/* RFC 3986 percent-encoding; '/' kept when keep_slash */
+static void
+uri_encode(StringInfo out, const char *s, bool keep_slash)
+{
+	static const char hex[] = "0123456789ABCDEF";
+
+	for (; *s; s++)
+	{
+		unsigned char c = (unsigned char) *s;
+
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+			c == '~' || (keep_slash && c == '/'))
+			appendStringInfoChar(out, (char) c);
+		else
+		{
+			appendStringInfoChar(out, '%');
+			appendStringInfoChar(out, hex[c >> 4]);
+			appendStringInfoChar(out, hex[c & 15]);
+		}
+	}
+}
+
+/* One S3 request: where to send it and what to sign */
+typedef struct S3Request
+{
+	char	   *url;			/* full URL */
+	char	   *host;			/* Host header */
+	char	   *canon_uri;		/* canonical URI (encoded, leading '/') */
+	char	   *canon_query;	/* canonical query string (sorted, encoded) */
+	char		region[64];
+	char		access_key[128];
+	char		secret_key[256];
+	char		session_token[2048];
+} S3Request;
+
+/*
+ * Build the request for bucket/key (key may be NULL for bucket-level
+ * requests) with an already canonical query string.
+ *
+ * Without an "endpoint" the request goes to the regional S3 host in
+ * virtual-hosted style (bucket.s3.region.amazonaws.com; path style for
+ * bucket names with dots, which do not match the wildcard certificate).
+ * With an "endpoint" (a host, host:port or URL; http:// is allowed for
+ * local S3-compatible services) path style is used: endpoint/bucket/key.
+ */
+static void
+s3_build_request(S3Request *rq, const char *config_json,
+				 const char *bucket, const char *key, const char *canon_query)
+{
+	char		endpoint[512];
+	char	   *scheme;
+	char	   *authority;
+	bool		path_style;
+	StringInfoData uri;
+	StringInfoData url;
+
+	if (!json_extract_str(config_json, "region", rq->region, sizeof(rq->region)))
+		strlcpy(rq->region, "us-east-1", sizeof(rq->region));
+
+	/*
+	 * Credentials are required for SigV4 signing.  Never sign with
+	 * uninitialized buffers: a credential registered without keys used to
+	 * crash the backend.
+	 */
+	rq->access_key[0] = rq->secret_key[0] = rq->session_token[0] = '\0';
+	if (!json_extract_str(config_json, "access_key_id", rq->access_key, sizeof(rq->access_key)) ||
+		!json_extract_str(config_json, "secret_access_key", rq->secret_key, sizeof(rq->secret_key)))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pg_objectstore: S3 credential is missing \"access_key_id\" or \"secret_access_key\"")));
+	(void) json_extract_str(config_json, "session_token", rq->session_token,
+							sizeof(rq->session_token));
+
+	if (json_extract_str(config_json, "endpoint", endpoint, sizeof(endpoint)) &&
+		endpoint[0] != '\0')
+	{
+		const char *p = strstr(endpoint, "://");
+		const char *a = p ? p + 3 : endpoint;
+		const char *e = a;
+
+		scheme = p ? pnstrdup(endpoint, p - endpoint) : pstrdup("https");
+		if (strcmp(scheme, "https") != 0 && strcmp(scheme, "http") != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("pg_objectstore: endpoint must use http or https")));
+		while (*e && *e != '/')
+			e++;
+		authority = pnstrdup(a, e - a);
+		path_style = true;
+	}
+	else
+	{
+		scheme = pstrdup("https");
+		authority = psprintf("s3.%s.amazonaws.com", rq->region);
+		path_style = (strchr(bucket, '.') != NULL);
+	}
+
+	initStringInfo(&uri);
+	appendStringInfoChar(&uri, '/');
+	if (path_style)
+	{
+		uri_encode(&uri, bucket, false);
+		appendStringInfoChar(&uri, '/');
+		rq->host = authority;
+	}
+	else
+		rq->host = psprintf("%s.%s", bucket, authority);
+	if (key)
+		uri_encode(&uri, key, true);
+	rq->canon_uri = uri.data;
+	rq->canon_query = pstrdup(canon_query ? canon_query : "");
+
+	initStringInfo(&url);
+	appendStringInfo(&url, "%s://%s%s", scheme, rq->host, uri.data);
+	if (rq->canon_query[0])
+		appendStringInfo(&url, "?%s", rq->canon_query);
+	rq->url = url.data;
+}
+
+/*
+ * Add the SigV4 headers (x-amz-content-sha256, x-amz-date, optionally
+ * x-amz-security-token, Authorization) for this request and payload.
+ */
+static struct curl_slist *
+s3_sign(S3Request *rq, const char *method, const char *payload_hash,
+		struct curl_slist *headers)
 {
 	time_t		now;
 	struct tm	gmt;
-	char		date_str[16];       /* YYYYMMDD */
-	char		datetime_str[20];   /* YYYYMMDDTHHmmssZ */
+	char		amzdate[20];
+	char		datestamp[16];
+	const char *signed_headers;
+	StringInfoData creq;
+	StringInfoData sts;
+	StringInfoData hdr;
+	char		creq_hash[65];
+	char		key_secret[300];
+	unsigned char k1[SHA256_DIGEST_LENGTH];
+	unsigned char k2[SHA256_DIGEST_LENGTH];
+	char		sighex[65];
 
-	char		canonical_request[4096];
-	char		string_to_sign[1024];
-	char		credential_scope[128];
-
-	unsigned char signing_key[SHA256_DIGEST_LENGTH];
-	unsigned char tmp[SHA256_DIGEST_LENGTH];
-	char		signature_hex[65];
-
-	char		key_secret[256];
-
-	/* ---- Timestamp ---- */
 	time(&now);
 	gmtime_r(&now, &gmt);
-	strftime(date_str, sizeof(date_str), "%Y%m%d", &gmt);
-	strftime(datetime_str, sizeof(datetime_str), "%Y%m%dT%H%M%SZ", &gmt);
+	strftime(amzdate, sizeof(amzdate), "%Y%m%dT%H%M%SZ", &gmt);
+	strftime(datestamp, sizeof(datestamp), "%Y%m%d", &gmt);
 
-	snprintf(out_date_header, 32, "%s", date_str);
-	snprintf(out_xamzdate_header, 32, "%s", datetime_str);
+	signed_headers = rq->session_token[0]
+		? "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+		: "host;x-amz-content-sha256;x-amz-date";
 
-	/* ---- Canonical request ---- */
-	snprintf(canonical_request, sizeof(canonical_request),
-		"%s\n"                       /* Method */
-		"%s\n"                       /* URI */
-		"%s\n"                       /* Query string */
-		"host:%s\n"                  /* Canonical headers */
-		"x-amz-date:%s\n"
-		"\n"
-		"host;x-amz-date\n"          /* Signed headers */
-		"%s",                        /* Payload hash */
-		method,
-		uri_path,
-		query_string ? query_string : "",
-		host,
-		datetime_str,
-		payload_hash);
+	initStringInfo(&creq);
+	appendStringInfo(&creq, "%s\n%s\n%s\n", method, rq->canon_uri, rq->canon_query);
+	appendStringInfo(&creq, "host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n",
+					 rq->host, payload_hash, amzdate);
+	if (rq->session_token[0])
+		appendStringInfo(&creq, "x-amz-security-token:%s\n", rq->session_token);
+	appendStringInfo(&creq, "\n%s\n%s", signed_headers, payload_hash);
+	sha256_hex(creq.data, creq.len, creq_hash);
 
-	/* ---- Credential scope ---- */
-	snprintf(credential_scope, sizeof(credential_scope),
-			 "%s/%s/%s/aws4_request",
-			 date_str, region, service);
+	initStringInfo(&sts);
+	appendStringInfo(&sts, "AWS4-HMAC-SHA256\n%s\n%s/%s/s3/aws4_request\n%s",
+					 amzdate, datestamp, rq->region, creq_hash);
 
-	/* ---- String to sign ---- */
-	{
-		char cr_hash[65];
-		sha256_hex(canonical_request, strlen(canonical_request), cr_hash);
-
-		snprintf(string_to_sign, sizeof(string_to_sign),
-			"AWS4-HMAC-SHA256\n"
-			"%s\n"
-			"%s\n"
-			"%s",
-			datetime_str,
-			credential_scope,
-			cr_hash);
-	}
-
-	/* ---- Derive signing key ---- */
-	/* kSecret = "AWS4" + secret_key */
-	snprintf(key_secret, sizeof(key_secret), "AWS4%s", secret_key);
+	snprintf(key_secret, sizeof(key_secret), "AWS4%s", rq->secret_key);
 	hmac_sha256((const unsigned char *) key_secret, strlen(key_secret),
-				date_str, strlen(date_str), tmp);
-	hmac_sha256(tmp, SHA256_DIGEST_LENGTH,
-				region, strlen(region), signing_key);
-	hmac_sha256(signing_key, SHA256_DIGEST_LENGTH,
-				service, strlen(service), tmp);
-	hmac_sha256(tmp, SHA256_DIGEST_LENGTH,
-				"aws4_request", strlen("aws4_request"), signing_key);
+				datestamp, strlen(datestamp), k1);
+	explicit_bzero(key_secret, sizeof(key_secret));
+	hmac_sha256(k1, sizeof(k1), rq->region, strlen(rq->region), k2);
+	hmac_sha256(k2, sizeof(k2), "s3", 2, k1);
+	hmac_sha256(k1, sizeof(k1), "aws4_request", strlen("aws4_request"), k2);
+	hmac_sha256(k2, sizeof(k2), sts.data, sts.len, k1);
+	s3_hex_encode(k1, SHA256_DIGEST_LENGTH, sighex);
+	explicit_bzero(k1, sizeof(k1));
+	explicit_bzero(k2, sizeof(k2));
 
-	/* ---- Signature ---- */
-	hmac_sha256(signing_key, SHA256_DIGEST_LENGTH,
-				string_to_sign, strlen(string_to_sign), tmp);
-	s3_hex_encode(tmp, SHA256_DIGEST_LENGTH, signature_hex);
-
-	/* ---- Authorization header ---- */
-	snprintf(out_auth_header, 1024,
-		"Authorization: AWS4-HMAC-SHA256 "
-		"Credential=%s/%s, "
-		"SignedHeaders=host;x-amz-date, "
-		"Signature=%s",
-		access_key, credential_scope, signature_hex);
+	headers = curl_slist_append(headers, psprintf("x-amz-content-sha256: %s", payload_hash));
+	headers = curl_slist_append(headers, psprintf("x-amz-date: %s", amzdate));
+	if (rq->session_token[0])
+		headers = curl_slist_append(headers,
+									psprintf("x-amz-security-token: %s", rq->session_token));
+	initStringInfo(&hdr);
+	appendStringInfo(&hdr,
+					 "Authorization: AWS4-HMAC-SHA256 Credential=%s/%s/%s/s3/aws4_request, "
+					 "SignedHeaders=%s, Signature=%s",
+					 rq->access_key, datestamp, rq->region, signed_headers, sighex);
+	headers = curl_slist_append(headers, hdr.data);
+	explicit_bzero(hdr.data, hdr.len);
+	pfree(hdr.data);
+	return headers;
 }
 
 /* ----------------------------------------------------------------
@@ -255,73 +342,49 @@ curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
 /* ----------------------------------------------------------------
  * s3_do_request
  *
- * Execute an HTTP request against S3 with SigV4 signing.
- * Returns the response body as a palloc'd bytea, or NULL on error.
+ * Send a signed request.  Returns the response body as a palloc'd
+ * bytea, or NULL (with a WARNING) on a transport error or a non-2xx
+ * status.  Redirects are not followed (they would be re-signed for
+ * another host).
  * ---------------------------------------------------------------- */
 static bytea *
-s3_do_request(const char *method,
-			  const char *url,
-			  const char *host,
-			  const char *uri_path,
-			  const char *region,
-			  const char *access_key,
-			  const char *secret_key,
-			  const char *body,
-			  size_t		body_len)
+s3_do_request(S3Request *rq, const char *method,
+			  const char *body, size_t body_len)
 {
-	CURL		   *curl;
+	CURL	   *curl;
 	ObjectstoreUpload upload;
-	CURLcode		res;
-	CurlBuffer		buf;
+	CURLcode	res;
+	CurlBuffer	buf;
 	struct curl_slist *headers = NULL;
-	char			auth_header[1024];
-	char			date_str[32];
-	char			xamzdate_str[32];
-	char			date_header[64];
-	char			xamzdate_header[64];
-	char			payload_hash[65];
-	bytea		   *result = NULL;
+	char		payload_hash[65];
+	bytea	   *result = NULL;
 
 	sha256_hex(body ? body : "", body_len, payload_hash);
-
-	s3_sign_request(method, host, uri_path, NULL,
-					payload_hash, region, "s3",
-					access_key, secret_key,
-					auth_header, date_str, xamzdate_str);
-
-	snprintf(date_header, sizeof(date_header), "Date: %s", date_str);
-	snprintf(xamzdate_header, sizeof(xamzdate_header),
-			 "x-amz-date: %s", xamzdate_str);
+	headers = s3_sign(rq, method, payload_hash, headers);
 
 	buf.alloc = 4096;
-	buf.len   = 0;
-	buf.data  = palloc(buf.alloc);
+	buf.len = 0;
+	buf.data = palloc(buf.alloc);
 
 	curl = curl_easy_init();
 	if (!curl)
-		return NULL;
-
-	headers = curl_slist_append(headers, auth_header);
-	headers = curl_slist_append(headers, date_header);
-	headers = curl_slist_append(headers, xamzdate_header);
-	headers = curl_slist_append(headers,
-								"x-amz-content-sha256: " /* + hash appended below */);
-
-	/* Append the payload hash to the x-amz-content-sha256 header */
 	{
-		char hash_header[128];
-		snprintf(hash_header, sizeof(hash_header),
-				 "x-amz-content-sha256: %s", payload_hash);
-		/* Replace last appended (empty) header */
-		headers = curl_slist_append(headers, hash_header);
+		curl_slist_free_all(headers);
+		return NULL;
 	}
 
-	curl_easy_setopt(curl, CURLOPT_URL, url);
+	curl_easy_setopt(curl, CURLOPT_URL, rq->url);
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long) (CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
 
 	if (strcmp(method, "GET") == 0)
 		curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -347,9 +410,9 @@ s3_do_request(const char *method,
 
 	if (res == CURLE_OK)
 	{
-		long	http_code = 0;
-		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+		long		http_code = 0;
 
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 		if (http_code >= 200 && http_code < 300)
 		{
 			result = (bytea *) palloc(VARHDRSZ + buf.len);
@@ -357,10 +420,11 @@ s3_do_request(const char *method,
 			memcpy(VARDATA(result), buf.data, buf.len);
 		}
 		else
-			elog(WARNING, "objectstore_s3: HTTP %ld for %s", http_code, url);
+			elog(WARNING, "pg_objectstore: S3 returned HTTP %ld for %s %s",
+				 http_code, method, rq->url);
 	}
 	else
-		elog(WARNING, "objectstore_s3: curl error: %s", curl_easy_strerror(res));
+		elog(WARNING, "pg_objectstore: S3 request failed: %s", curl_easy_strerror(res));
 
 	curl_slist_free_all(headers);
 	curl_easy_cleanup(curl);
@@ -370,69 +434,32 @@ s3_do_request(const char *method,
 }
 
 /* ----------------------------------------------------------------
- * URI -> bucket + key + host + region helpers
- *
- * Parses  s3://bucket/key  or  s3://bucket.s3.region.amazonaws.com/key
+ * s3://bucket/key -> bucket and key
  * ---------------------------------------------------------------- */
 static void
-parse_s3_uri(const char *uri, const char *config_json,
-			 char *out_bucket, size_t bucket_len,
-			 char *out_key,    size_t key_len,
-			 char *out_host,   size_t host_len,
-			 char *out_region, size_t region_len,
-			 char *out_access_key, size_t ak_len,
-			 char *out_secret_key, size_t sk_len)
+parse_s3_uri(const char *uri, char **bucket, char **key)
 {
 	const char *p = uri;
+	const char *slash;
 
-	/* Strip scheme */
 	if (strncmp(p, "s3://", 5) == 0)
 		p += 5;
-
-	/* bucket */
+	slash = strchr(p, '/');
+	if (slash)
 	{
-		const char *slash = strchr(p, '/');
-		size_t		blen;
-
-		if (slash)
-			blen = (size_t)(slash - p);
-		else
-			blen = strlen(p);
-		if (blen >= bucket_len) blen = bucket_len - 1;
-		memcpy(out_bucket, p, blen);
-		out_bucket[blen] = '\0';
-		p = slash ? slash + 1 : p + blen;
+		*bucket = pnstrdup(p, slash - p);
+		*key = pstrdup(slash + 1);
 	}
-
-	/* key */
-	strlcpy(out_key, p, key_len);
-
-	/* region from config, fallback to us-east-1 */
-	if (!json_extract_str(config_json, "region", out_region, region_len))
-		strlcpy(out_region, "us-east-1", region_len);
-
-	/* host */
+	else
 	{
-		char endpoint[256];
-		if (json_extract_str(config_json, "endpoint", endpoint, sizeof(endpoint)))
-			strlcpy(out_host, endpoint, host_len);
-		else
-			snprintf(out_host, host_len, "%s.s3.%s.amazonaws.com",
-					 out_bucket, out_region);
+		*bucket = pstrdup(p);
+		*key = pstrdup("");
 	}
-
-	/*
-	 * Credentials are required for SigV4 signing.  Never sign with
-	 * uninitialized buffers: a credential registered without keys used to
-	 * crash the backend (and with it, every other session on the server).
-	 */
-	out_access_key[0] = '\0';
-	out_secret_key[0] = '\0';
-	if (!json_extract_str(config_json, "access_key_id", out_access_key, ak_len) ||
-		!json_extract_str(config_json, "secret_access_key", out_secret_key, sk_len))
+	if ((*bucket)[0] == '\0')
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("pg_objectstore: S3 credential is missing \"access_key_id\" or \"secret_access_key\"")));
+				 errmsg("pg_objectstore: no bucket in \"%s\"", uri),
+				 errhint("Use s3://bucket/key.")));
 }
 
 /* ----------------------------------------------------------------
@@ -442,67 +469,91 @@ parse_s3_uri(const char *uri, const char *config_json,
 bytea *
 s3_object_get(const char *uri, const char *config_json)
 {
-	char	bucket[256], key[1024], host[512];
-	char	region[64], access_key[128], secret_key[256];
-	char	url[2048];
+	char	   *bucket;
+	char	   *key;
+	S3Request	rq;
 
-	parse_s3_uri(uri, config_json,
-				 bucket, sizeof(bucket), key, sizeof(key),
-				 host, sizeof(host), region, sizeof(region),
-				 access_key, sizeof(access_key),
-				 secret_key, sizeof(secret_key));
-
-	snprintf(url, sizeof(url), "https://%s/%s", host, key);
-
-	return s3_do_request("GET", url, host, key[0] ? key : "/",
-						 region, access_key, secret_key, NULL, 0);
+	parse_s3_uri(uri, &bucket, &key);
+	s3_build_request(&rq, config_json, bucket, key, NULL);
+	return s3_do_request(&rq, "GET", NULL, 0);
 }
 
 bool
 s3_object_put(const char *uri, bytea *data, const char *config_json)
 {
-	char	bucket[256], key[1024], host[512];
-	char	region[64], access_key[128], secret_key[256];
-	char	url[2048];
-	bytea  *result;
+	char	   *bucket;
+	char	   *key;
+	S3Request	rq;
 
-	parse_s3_uri(uri, config_json,
-				 bucket, sizeof(bucket), key, sizeof(key),
-				 host, sizeof(host), region, sizeof(region),
-				 access_key, sizeof(access_key),
-				 secret_key, sizeof(secret_key));
-
-	snprintf(url, sizeof(url), "https://%s/%s", host, key);
-
-	result = s3_do_request("PUT", url, host, key[0] ? key : "/",
-						   region, access_key, secret_key,
-						   VARDATA_ANY(data), VARSIZE_ANY_EXHDR(data));
-	return result != NULL;
+	parse_s3_uri(uri, &bucket, &key);
+	s3_build_request(&rq, config_json, bucket, key, NULL);
+	return s3_do_request(&rq, "PUT", VARDATA_ANY(data),
+						 VARSIZE_ANY_EXHDR(data)) != NULL;
 }
 
 bool
 s3_object_delete(const char *uri, const char *config_json)
 {
-	char	bucket[256], key[1024], host[512];
-	char	region[64], access_key[128], secret_key[256];
-	char	url[2048];
-	bytea  *result;
+	char	   *bucket;
+	char	   *key;
+	S3Request	rq;
 
-	parse_s3_uri(uri, config_json,
-				 bucket, sizeof(bucket), key, sizeof(key),
-				 host, sizeof(host), region, sizeof(region),
-				 access_key, sizeof(access_key),
-				 secret_key, sizeof(secret_key));
+	parse_s3_uri(uri, &bucket, &key);
+	s3_build_request(&rq, config_json, bucket, key, NULL);
+	return s3_do_request(&rq, "DELETE", NULL, 0) != NULL;
+}
 
-	snprintf(url, sizeof(url), "https://%s/%s", host, key);
+/* ISO 8601 "2026-12-15T10:00:00.000Z" -> Unix seconds, 0 if unparsable */
+static int64
+parse_iso8601(const char *s)
+{
+	struct tm	tm;
+	int			n;
 
-	result = s3_do_request("DELETE", url, host, key[0] ? key : "/",
-						   region, access_key, secret_key, NULL, 0);
-	return result != NULL;
+	memset(&tm, 0, sizeof(tm));
+	n = sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d",
+			   &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+			   &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
+	if (n != 6)
+		return 0;
+	{
+		/* days since 1970-01-01 (proleptic Gregorian; no timegm on Windows) */
+		int			y = tm.tm_year - (tm.tm_mon <= 2);
+		int			era = (y >= 0 ? y : y - 399) / 400;
+		int			yoe = y - era * 400;
+		int			mp = (tm.tm_mon + 9) % 12;
+		int			doy = (153 * mp + 2) / 5 + tm.tm_mday - 1;
+		int			doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+		int64		days = (int64) era * 146097 + doe - 719468;
+
+		return days * 86400 + tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
+	}
+}
+
+/* Decode the XML entities S3 uses in keys */
+static void
+xml_unescape(char *s)
+{
+	char	   *r = s;
+	char	   *w = s;
+
+	while (*r)
+	{
+		if (*r == '&')
+		{
+			if (strncmp(r, "&amp;", 5) == 0) { *w++ = '&'; r += 5; continue; }
+			if (strncmp(r, "&lt;", 4) == 0) { *w++ = '<'; r += 4; continue; }
+			if (strncmp(r, "&gt;", 4) == 0) { *w++ = '>'; r += 4; continue; }
+			if (strncmp(r, "&quot;", 6) == 0) { *w++ = '"'; r += 6; continue; }
+			if (strncmp(r, "&apos;", 6) == 0) { *w++ = '\''; r += 6; continue; }
+		}
+		*w++ = *r++;
+	}
+	*w = '\0';
 }
 
 /* ----------------------------------------------------------------
- * s3_object_list: parse S3 ListObjectsV2 XML response.
+ * s3_object_list: ListObjectsV2 of s3://bucket/prefix.
  *
  * S3 returns XML like:
  *   <Contents><Key>...</Key><Size>N</Size>
@@ -514,71 +565,72 @@ ObjstoreListResult *
 s3_object_list(const char *prefix, const char *config_json,
 			   int max_keys, int *out_nresults)
 {
-	char	bucket[256], dummy_key[8] = "", host[512];
-	char	region[64], access_key[128], secret_key[256];
-	char	url[2048];
-	char	query[512];
-	bytea  *response;
+	char	   *bucket;
+	char	   *key_prefix;
+	S3Request	rq;
+	StringInfoData query;
+	bytea	   *response;
 	ObjstoreListResult *results;
-	int		cap = 64, n = 0;
-	char   *body;
-	char   *p;
+	int			cap = 64,
+				n = 0;
+	char	   *body;
+	char	   *p;
 
-	parse_s3_uri(prefix, config_json,
-				 bucket, sizeof(bucket), dummy_key, sizeof(dummy_key),
-				 host, sizeof(host), region, sizeof(region),
-				 access_key, sizeof(access_key),
-				 secret_key, sizeof(secret_key));
+	parse_s3_uri(prefix, &bucket, &key_prefix);
 
-	/* ListObjectsV2 query */
-	snprintf(query, sizeof(query),
-			 "list-type=2&max-keys=%d&prefix=%s",
-			 max_keys, dummy_key);
+	/* canonical query: parameters sorted by name, values URI-encoded */
+	initStringInfo(&query);
+	appendStringInfo(&query, "list-type=2&max-keys=%d&prefix=", max_keys);
+	uri_encode(&query, key_prefix, false);
 
-	snprintf(url, sizeof(url), "https://%s/?%s", host, query);
-
-	response = s3_do_request("GET", url, host, "/",
-							 region, access_key, secret_key, NULL, 0);
+	s3_build_request(&rq, config_json, bucket, NULL, query.data);
+	response = s3_do_request(&rq, "GET", NULL, 0);
 	if (!response)
 	{
 		*out_nresults = 0;
 		return NULL;
 	}
 
-	body = VARDATA_ANY(response);
+	/* NUL-terminated copy of the body */
+	body = pnstrdup(VARDATA_ANY(response), VARSIZE_ANY_EXHDR(response));
 
 	results = palloc(sizeof(ObjstoreListResult) * cap);
 
 	p = body;
 	while ((p = strstr(p, "<Contents>")) != NULL)
 	{
-		char	key[1024] = "";
-		char	size_str[32] = "0";
-		char	lmod[64] = "";
-		char	etag[128] = "";
-		char   *end;
+		char		key[1024] = "";
+		char		size_str[32] = "0";
+		char		lmod[64] = "";
+		char		etag[128] = "";
+		char	   *end;
 
 		end = strstr(p, "</Contents>");
-		if (!end) break;
+		if (!end)
+			break;
+		*end = '\0';			/* look only inside this <Contents> */
 
-		/* Extract fields from within this <Contents> block */
 #define EXTRACT_XML(tag, buf, bufsz) do { \
 	char *_s = strstr(p, "<" tag ">"); \
 	char *_e = _s ? strstr(_s, "</" tag ">") : NULL; \
 	if (_s && _e) { \
+		size_t _l; \
 		_s += strlen("<" tag ">"); \
-		size_t _l = (size_t)(_e - _s); \
+		_l = (size_t)(_e - _s); \
 		if (_l >= (bufsz)) _l = (bufsz) - 1; \
 		memcpy(buf, _s, _l); \
 		buf[_l] = '\0'; \
 	} \
 } while(0)
 
-		EXTRACT_XML("Key",          key,      sizeof(key));
-		EXTRACT_XML("Size",         size_str, sizeof(size_str));
-		EXTRACT_XML("LastModified", lmod,     sizeof(lmod));
-		EXTRACT_XML("ETag",         etag,     sizeof(etag));
+		EXTRACT_XML("Key", key, sizeof(key));
+		EXTRACT_XML("Size", size_str, sizeof(size_str));
+		EXTRACT_XML("LastModified", lmod, sizeof(lmod));
+		EXTRACT_XML("ETag", etag, sizeof(etag));
 #undef EXTRACT_XML
+
+		xml_unescape(key);
+		xml_unescape(etag);
 
 		if (n >= cap)
 		{
@@ -587,8 +639,8 @@ s3_object_list(const char *prefix, const char *config_json,
 		}
 
 		strlcpy(results[n].key, key, sizeof(results[n].key));
-		results[n].size_bytes   = (int64) strtoll(size_str, NULL, 10);
-		results[n].last_modified = 0; /* simplified: skip ISO 8601 parse */
+		results[n].size_bytes = (int64) strtoll(size_str, NULL, 10);
+		results[n].last_modified = parse_iso8601(lmod);
 		strlcpy(results[n].etag, etag, sizeof(results[n].etag));
 		n++;
 
