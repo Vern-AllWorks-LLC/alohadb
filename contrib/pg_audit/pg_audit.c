@@ -22,6 +22,7 @@
  */
 #include "postgres.h"
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -36,6 +37,7 @@
 #include "common/file_perm.h"
 #include "executor/executor.h"
 #include "fmgr.h"
+#include "utils/elog.h"
 #include "funcapi.h"
 #include "libpq/libpq-be.h"
 #include "miscadmin.h"
@@ -56,6 +58,36 @@ PG_MODULE_MAGIC_EXT(
 /* SQL-callable functions */
 PG_FUNCTION_INFO_V1(audit_log_status);
 PG_FUNCTION_INFO_V1(audit_decrypt_log);
+
+/*
+ * AlohaDB: these functions take secrets (keys, passphrases, secret values)
+ * as arguments.  If one of them fails, PostgreSQL would log the failing
+ * statement, secret included (log_min_error_statement).  Re-throw the error
+ * with the statement hidden.
+ */
+static Datum
+call_hiding_statement(PGFunction fn, FunctionCallInfo fcinfo)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+	Datum		result = (Datum) 0;
+
+	PG_TRY();
+	{
+		result = fn(fcinfo);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+		edata->hide_stmt = true;
+		ReThrowError(edata);
+	}
+	PG_END_TRY();
+	return result;
+}
 
 /* ----------------------------------------------------------------
  * GUC variables
@@ -343,7 +375,7 @@ audit_decrypt_line(const char *encrypted, const unsigned char *key)
 }
 
 /* ----------------------------------------------------------------
- * Password redaction patterns (applied on decrypt, not on write).
+ * Password redaction patterns (applied when writing and on decrypt).
  *
  * Same approach as PostgreSQL log_min_error_statement filtering.
  * ---------------------------------------------------------------- */
@@ -450,6 +482,91 @@ audit_redact_passwords(const char *line)
 	}
 
 	return buf.data;
+}
+
+/* ----------------------------------------------------------------
+ * Statements that carry secrets as literals: setting a secret parameter
+ * (SET / ALTER SYSTEM / ALTER ROLE ... SET) or calling a function that takes
+ * a key, passphrase or secret value.  In such statements every quoted
+ * literal is replaced with '***'.
+ * ---------------------------------------------------------------- */
+static bool
+audit_mentions_secret(const char *q)
+{
+	/* the list of secret settings and functions lives in core (guc.c) */
+	return alohadb_text_mentions_secret(q);
+}
+
+static char *
+audit_redact_literals(const char *q)
+{
+	StringInfoData buf;
+	const char *p = q;
+
+	initStringInfo(&buf);
+	while (*p)
+	{
+		if (*p == '\'')
+		{
+			/* '...' with '' as an escaped quote (and \' inside E'') */
+			p++;
+			while (*p)
+			{
+				if (*p == '\\' && p[1])
+					p += 2;
+				else if (*p == '\'' && p[1] == '\'')
+					p += 2;
+				else if (*p == '\'')
+					break;
+				else
+					p++;
+			}
+			appendStringInfoString(&buf, "'***'");
+			if (*p)
+				p++;
+			continue;
+		}
+		if (*p == '$')
+		{
+			/* dollar quote: $tag$ ... $tag$ */
+			const char *t = p + 1;
+
+			while (*t && (isalnum((unsigned char) *t) || *t == '_'))
+				t++;
+			if (*t == '$')
+			{
+				size_t		taglen = t - p + 1;
+				const char *end = t + 1;
+
+				while (*end && strncmp(end, p, taglen) != 0)
+					end++;
+				appendStringInfoString(&buf, "'***'");
+				p = *end ? end + taglen : end;
+				continue;
+			}
+		}
+		appendStringInfoChar(&buf, *p);
+		p++;
+	}
+	return buf.data;
+}
+
+/*
+ * Redact a statement before it is written to the audit log: secret
+ * literals (see above) and passwords in role statements.
+ */
+static char *
+audit_redact_query(const char *q)
+{
+	char	   *tmp = NULL;
+	char	   *result;
+
+	if (audit_mentions_secret(q))
+		q = tmp = audit_redact_literals(q);
+	result = audit_redact_passwords(q);
+	if (tmp)
+		pfree(tmp);
+	return result;
 }
 
 /* ----------------------------------------------------------------
@@ -777,6 +894,10 @@ audit_log_entry(const char *op_str, const char *table_ref,
 	/* Timestamp */
 	audit_get_timestamp(tsbuf, sizeof(tsbuf));
 
+	/* Never write passwords or other secrets to the audit log */
+	if (audit_log_query_text && source_text)
+		source_text = audit_redact_query(source_text);
+
 	initStringInfo(&buf);
 
 	if (audit_log_format == 0)	/* CSV */
@@ -843,6 +964,25 @@ audit_log_entry(const char *op_str, const char *table_ref,
 	pfree(buf.data);
 }
 
+/*
+ * The text of just this statement: a multi-statement string or an extension
+ * script holds many statements, and stmt_location/stmt_len say which one.
+ */
+static const char *
+audit_statement_text(const char *source, ParseLoc location, ParseLoc len)
+{
+	size_t		srclen;
+
+	if (source == NULL)
+		return NULL;
+	srclen = strlen(source);
+	if (location < 0 || (size_t) location >= srclen)
+		return source;
+	if (len <= 0 || (size_t) (location + len) > srclen)
+		len = srclen - location;
+	return pnstrdup(source + location, len);
+}
+
 /* ----------------------------------------------------------------
  * ExecutorEnd hook — DML audit logic
  * ---------------------------------------------------------------- */
@@ -859,11 +999,14 @@ audit_ExecutorEnd(QueryDesc *queryDesc)
 	 */
 	operation = queryDesc->operation;
 	rows_affected = queryDesc->estate->es_processed;
-	source_text = queryDesc->sourceText;
+	source_text = audit_statement_text(queryDesc->sourceText,
+									   queryDesc->plannedstmt->stmt_location,
+									   queryDesc->plannedstmt->stmt_len);
 
 	/* Only care about DML */
 	if (audit_enabled &&
-		(operation == CMD_INSERT || operation == CMD_UPDATE || operation == CMD_DELETE) &&
+		(operation == CMD_INSERT || operation == CMD_UPDATE ||
+		 operation == CMD_DELETE || operation == CMD_MERGE) &&
 		audit_check_database())
 	{
 		const char *op_str;
@@ -882,6 +1025,9 @@ audit_ExecutorEnd(QueryDesc *queryDesc)
 				break;
 			case CMD_DELETE:
 				op_str = "DELETE";
+				break;
+			case CMD_MERGE:
+				op_str = "MERGE";
 				break;
 			default:
 				op_str = "UNKNOWN";
@@ -987,6 +1133,15 @@ audit_ProcessUtility(PlannedStmt *pstmt,
 		case T_AlterSystemStmt:
 			op_str = "ALTER_SYSTEM";
 			break;
+		case T_TruncateStmt:
+			op_str = "TRUNCATE";
+			break;
+		case T_CopyStmt:
+			/* COPY ... TO only reads; COPY ... FROM loads data */
+			if (!((CopyStmt *) pstmt->utilityStmt)->is_from)
+				return;
+			op_str = "COPY_FROM";
+			break;
 		default:
 			/* Only audit DDL we specifically care about */
 			return;
@@ -995,8 +1150,10 @@ audit_ProcessUtility(PlannedStmt *pstmt,
 	if (!audit_check_operation(op_str))
 		return;
 
-	/* Log the DDL with the full query text */
-	audit_log_entry(op_str, NULL, 0, queryString);
+	/* Log the statement (not the whole string or extension script) */
+	audit_log_entry(op_str, NULL, 0,
+					audit_statement_text(queryString, pstmt->stmt_location,
+										 pstmt->stmt_len));
 }
 
 /* ----------------------------------------------------------------
@@ -1050,10 +1207,11 @@ _PG_init(void)
 							   "Comma-separated list of operations to audit "
 							   "(insert,update,delete,create_role,alter_role,"
 							   "drop_role,grant,grant_role,create_database,"
-							   "alter_database,drop_database,alter_system).",
+							   "alter_database,drop_database,alter_system,"
+							   "merge,truncate,copy_from).",
 							   NULL,
 							   &audit_operations,
-							   "insert,update,delete,create_role,alter_role,drop_role,grant,alter_system",
+							   "insert,update,delete,merge,truncate,copy_from,create_role,alter_role,drop_role,grant,alter_system",
 							   PGC_SIGHUP,
 							   0,
 							   NULL, NULL, NULL);
@@ -1074,7 +1232,7 @@ _PG_init(void)
 							   &audit_encryption_key,
 							   "",
 							   PGC_SIGHUP,
-							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
+							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 							   check_audit_encryption_key, NULL, NULL);
 
 	MarkGUCPrefixReserved("pg_audit");
@@ -1127,8 +1285,16 @@ audit_log_status(PG_FUNCTION_ARGS)
  *   - key: hex-encoded 256-bit AES key
  *   - redact: if true, apply password redaction patterns
  * ---------------------------------------------------------------- */
+static Datum audit_decrypt_log_impl(PG_FUNCTION_ARGS);
+
 Datum
 audit_decrypt_log(PG_FUNCTION_ARGS)
+{
+	return call_hiding_statement(audit_decrypt_log_impl, fcinfo);
+}
+
+static Datum
+audit_decrypt_log_impl(PG_FUNCTION_ARGS)
 {
 	text	   *line_text;
 	text	   *key_text;

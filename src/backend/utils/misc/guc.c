@@ -243,6 +243,8 @@ static void set_guc_source(struct config_generic *gconf, GucSource newsource);
 static void pg_timezone_abbrev_initialize(void);
 static void push_old_value(struct config_generic *gconf, GucAction action);
 static void ReportGUCOption(struct config_generic *record);
+static bool alohadb_is_secret_setting_name(const char *name);
+static bool alohadb_is_secret_setting(const char *name);
 static void set_config_sourcefile(const char *name, char *sourcefile,
 								  int sourceline);
 static void reapply_stacked_values(struct config_generic *variable,
@@ -564,9 +566,17 @@ ProcessConfigFileInternal(GucContext context, bool applySettings, int elevel)
 				if (!post_value)
 					post_value = "";
 				if (strcmp(pre_value, post_value) != 0)
-					ereport(elevel,
-							(errmsg("parameter \"%s\" changed to \"%s\"",
-									item->name, item->value)));
+				{
+					/* AlohaDB: never write a secret's value to the log */
+					if (alohadb_is_secret_setting(item->name))
+						ereport(elevel,
+								(errmsg("parameter \"%s\" changed",
+										item->name)));
+					else
+						ereport(elevel,
+								(errmsg("parameter \"%s\" changed to \"%s\"",
+										item->name, item->value)));
+				}
 			}
 			item->applied = true;
 		}
@@ -1054,6 +1064,97 @@ assignable_custom_variable_name(const char *name, bool skip_errors, int elevel)
 /*
  * Create and add a placeholder variable for a custom variable name.
  */
+/*
+ * AlohaDB: names of extension settings that hold secrets.  They are protected
+ * while only a placeholder exists (the defining library is not loaded in this
+ * process), and their values are never written to the server log.
+ */
+static const char *const alohadb_secret_settings[] = {
+	"pg_vault.passphrase",
+	"pg_audit.encryption_key",
+	"alohadb_pro.license_key",
+	"pg_restapi.jwt_secret",
+	"pg_restapi.api_token",
+	"pg_restapi.otlp_token",
+	"pg_restapi.storage_s3_secret_access_key",
+	"pg_restapi.storage_s3_session_token",
+	"pg_remote_config.password",
+	NULL
+};
+
+static bool
+alohadb_is_secret_setting_name(const char *name)
+{
+	for (int i = 0; alohadb_secret_settings[i] != NULL; i++)
+	{
+		if (guc_name_compare(name, alohadb_secret_settings[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * AlohaDB: a setting is secret if it is listed above, or if its definition
+ * is both superuser-only and hidden from SHOW ALL (no core setting has that
+ * combination; extensions use it for passwords, keys and tokens).
+ */
+static bool
+alohadb_is_secret_setting(const char *name)
+{
+	struct config_generic *rec;
+
+	if (alohadb_is_secret_setting_name(name))
+		return true;
+	rec = find_option(name, false, true, DEBUG5);
+	if (rec == NULL)
+		return false;
+	return (rec->flags & (GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL)) ==
+		(GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL);
+}
+
+/*
+ * AlohaDB: functions that take a secret (key, passphrase or secret value) as
+ * an argument.
+ */
+static const char *const alohadb_secret_functions[] = {
+	"pg_vault_store",
+	"pg_vault_rotate_key",
+	"audit_decrypt_log",
+	NULL
+};
+
+/*
+ * AlohaDB: does this text (a statement) name a secret setting or a function
+ * that takes a secret?  Such statements are not written to the server log
+ * (log_statement, log_min_error_statement, duration logging) and their
+ * literals are redacted by pg_audit.  Case-insensitive substring match: it
+ * may hide a harmless statement, never the other way round.
+ */
+bool
+alohadb_text_mentions_secret(const char *text)
+{
+	if (text == NULL)
+		return false;
+	for (const char *p = text; *p; p++)
+	{
+		if (*p != 'p' && *p != 'P' && *p != 'a' && *p != 'A')
+			continue;
+		for (int i = 0; alohadb_secret_settings[i] != NULL; i++)
+		{
+			if (pg_strncasecmp(p, alohadb_secret_settings[i],
+							   strlen(alohadb_secret_settings[i])) == 0)
+				return true;
+		}
+		for (int i = 0; alohadb_secret_functions[i] != NULL; i++)
+		{
+			if (pg_strncasecmp(p, alohadb_secret_functions[i],
+							   strlen(alohadb_secret_functions[i])) == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
 static struct config_generic *
 add_placeholder_variable(const char *name, int elevel)
 {
@@ -1078,14 +1179,12 @@ add_placeholder_variable(const char *name, int elevel)
 	var->flags = GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_CUSTOM_PLACEHOLDER;
 
 	/*
-	 * AlohaDB: secret settings of extensions (vault passphrase, licence key)
-	 * must not be readable by every role while the defining library is not
-	 * yet loaded in this process.  The library's own definition replaces the
-	 * placeholder and its flags when it loads.
+	 * AlohaDB: secret settings of extensions (vault passphrase, licence key,
+	 * tokens) must not be readable by every role while the defining library
+	 * is not yet loaded in this process.  The library's own definition
+	 * replaces the placeholder and its flags when it loads.
 	 */
-	if (strcmp(name, "pg_vault.passphrase") == 0 ||
-		strcmp(name, "pg_audit.encryption_key") == 0 ||
-		strcmp(name, "alohadb_pro.license_key") == 0)
+	if (alohadb_is_secret_setting_name(name))
 		var->flags |= GUC_SUPERUSER_ONLY;
 	var->vartype = PGC_STRING;
 
@@ -4618,6 +4717,8 @@ AlterSystemSetConfigFile(AlterSystemStmt *altersysstmt)
 											  &newval, &newextra))
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							 alohadb_is_secret_setting(name) ?
+							 errmsg("invalid value for parameter \"%s\"", name) :
 							 errmsg("invalid value for parameter \"%s\": \"%s\"",
 									name, value)));
 
@@ -6817,6 +6918,8 @@ call_string_check_hook(const struct config_generic *conf, char **newval, void **
 					(errcode(GUC_check_errcode_value),
 					 GUC_check_errmsg_string ?
 					 errmsg_internal("%s", GUC_check_errmsg_string) :
+					 alohadb_is_secret_setting(conf->name) ?
+					 errmsg("invalid value for parameter \"%s\"", conf->name) :
 					 errmsg("invalid value for parameter \"%s\": \"%s\"",
 							conf->name, *newval ? *newval : ""),
 					 GUC_check_errdetail_string ?
