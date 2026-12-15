@@ -21,6 +21,7 @@ contrib_targets += pg_cronjobs
 install_data(
   'pg_cronjobs.control',
   'pg_cronjobs--1.0.sql',
+  'pg_cronjobs--1.0--1.1.sql',
   kwargs: contrib_data_args,
 )
 
