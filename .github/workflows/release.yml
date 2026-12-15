@@ -13,6 +13,9 @@ on:
         description: 'Upload to the GitHub Release (false = build artifacts only)'
         type: boolean
         default: false
+      pro_ref:
+        description: 'AlohaDB Pro branch or tag to bundle (default: the release tag, else main)'
+        required: false
 
 permissions:
   contents: write
@@ -29,6 +32,10 @@ env:
   # already ship 3.5 or later; every platform checks it.
   OPENSSL_VERSION: '3.5.10'
   OPENSSL_SHA256: '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03'
+  # AlohaDB Pro (licensed extensions, private source) is compiled into the
+  # packages; only the built libraries ship.  Needs the deploy-key secret,
+  # which forks do not have: their builds leave Pro out.
+  HAS_PRO: ${{ secrets.ALOHADB_PRO_DEPLOY_KEY != '' }}
 
 jobs:
   build:
@@ -63,6 +70,33 @@ jobs:
         run: git config --global core.autocrlf false
 
       - uses: actions/checkout@v4
+
+      # ---- AlohaDB Pro (private source, built into the packages) -------------
+      - name: Choose AlohaDB Pro version
+        id: pro
+        shell: bash
+        run: |
+          REF="${{ github.event.inputs.pro_ref }}"
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [ -z "$REF" ]; then
+            # a tag push bundles the Pro tag of the same name (it must exist);
+            # manual runs default to Pro main
+            if [ "${{ github.event_name }}" = push ]; then REF="$TAG"; else REF=main; fi
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_PRO" != true ] && [ "${{ github.event_name }}" = push ]; then
+            echo "Release builds must include AlohaDB Pro (secret ALOHADB_PRO_DEPLOY_KEY is missing)"; exit 1
+          fi
+
+      - name: Fetch AlohaDB Pro
+        if: env.HAS_PRO == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Vern-AllWorks-LLC/alohadb-pro
+          ref: ${{ steps.pro.outputs.ref }}
+          ssh-key: ${{ secrets.ALOHADB_PRO_DEPLOY_KEY }}
+          path: contrib/alohadb_pro
+          persist-credentials: false
 
       # ---- Linux dependencies -----------------------------------------------
       - name: Install dependencies (Linux)
@@ -355,6 +389,12 @@ jobs:
           echo "$KDEPS" | grep -q curl || { echo "pg_kafka was built without libcurl"; exit 1; }
           "$B/initdb" -D "$T/data" -A trust -U ci --no-instructions
           "$B/pg_ctl" -D "$T/data" -l "$T/server.log" -o "-p 54329 -k $T" -w start || { cat "$T/server.log"; exit 1; }
+          # AlohaDB Pro: built in, locked until a licence or trial key is installed
+          if [ "$HAS_PRO" = true ]; then
+            "$B/psql" -X -h "$T" -p 54329 -U ci -d postgres -v ON_ERROR_STOP=1 -qAt \
+              -c "CREATE EXTENSION pg_nl2sql" -c "SELECT nl2sql_license()->>'status'" | grep -qx none \
+              || { echo "AlohaDB Pro extension check failed"; exit 1; }
+          fi
           "$B/psql" -X -h "$T" -p 54329 -U ci -d postgres -v ON_ERROR_STOP=1 \
             -c "SELECT version()" \
             -c "CREATE EXTENSION pg_compat19" \
@@ -496,6 +536,11 @@ jobs:
           "$B/psql.exe" --version
           "$B/initdb.exe" -D "$T/data" -A trust -U ci --no-instructions
           "$B/pg_ctl.exe" -D "$T/data" -l "$T/server.log" -o "-p 54329" -w start || { cat "$T/server.log"; exit 1; }
+          if [ "$HAS_PRO" = true ]; then
+            "$B/psql.exe" -X -h localhost -p 54329 -U ci -d postgres -v ON_ERROR_STOP=1 -qAt \
+              -c "CREATE EXTENSION pg_nl2sql" -c "SELECT nl2sql_license()->>'status'" | tr -d '\r' | grep -qx none \
+              || { echo "AlohaDB Pro extension check failed"; exit 1; }
+          fi
           "$B/psql.exe" -X -h localhost -p 54329 -U ci -d postgres -v ON_ERROR_STOP=1 \
             -c "SELECT version()" \
             -c "CREATE EXTENSION pg_compat19" \

@@ -143,3 +143,9 @@ subdir('unaccent')
 subdir('uuid-ossp')
 subdir('vacuumlo')
 subdir('xml2')
+
+# AlohaDB Pro: licensed add-on extensions (separate, private source).  Release
+# builds check it out as contrib/alohadb_pro; source checkouts build without it.
+if fs.is_file(meson.current_source_dir() / 'alohadb_pro' / 'meson.build')
+  subdir('alohadb_pro')
+endif
