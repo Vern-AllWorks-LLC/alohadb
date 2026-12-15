@@ -34,7 +34,8 @@ jobs:
   build:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # Intel Macs have no Homebrew bottles, so dependencies build from source
+    timeout-minutes: ${{ matrix.platform == 'macos-x86_64' && 240 || 120 }}
     strategy:
       fail-fast: false
       matrix:
@@ -100,6 +101,10 @@ jobs:
       # ---- macOS dependencies -----------------------------------------------
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
+        env:
+          # Intel: keep the runner image's copies of installed formulae; an
+          # upgrade can rebuild a long chain from source (cmake, openssl, ...)
+          HOMEBREW_NO_INSTALL_UPGRADE: ${{ matrix.platform == 'macos-x86_64' && '1' || '' }}
         run: |
           PKGS="meson ninja pkg-config readline openssl zstd lz4 icu4c curl
                 libxml2 libpng jpeg-turbo webp bison flex dylibbundler"
