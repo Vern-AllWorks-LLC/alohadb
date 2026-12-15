@@ -2,11 +2,11 @@
 
 Run SQL on a cron schedule with `pg_cronjobs`, pass work between sessions with the `pg_queue` message queue, and stream row changes out of the database with the `pg_cdc_arrow` logical decoding plugin.
 
-This guide also covers the current state of `pg_kafka` and `pg_pipeline`: what works in 22.1, and what not to turn on yet.
+It also covers reading Kafka topics and Kinesis streams into tables with `pg_kafka`, and multi-step jobs with dependencies with `pg_pipeline`.
 
 ## What you need
 
-- AlohaDB 22.1 unpacked in `/opt/alohadb` with a data directory in `/opt/alohadb/data` (this guide uses a database called `app` on port 5432).
+- AlohaDB 22.2 unpacked in `/opt/alohadb` with a data directory in `/opt/alohadb/data` (this guide uses a database called `app` on port 5432).
 - A superuser connection. You can create the jobs, queues and slots as a superuser and then hand out narrower rights.
 - A server restart for `shared_preload_libraries`, which `pg_cronjobs` needs. `pg_queue` needs no server changes. `pg_cdc_arrow` needs `wal_level` set to `replica` (the default) or `logical`.
 - Python 3 with the `pyarrow` package (`pip install pyarrow`) if you want to read the change stream with the script in Step 6. Any other Arrow library works too.
@@ -236,7 +236,7 @@ SELECT * FROM pg_queue_consumers;
 
 ## Step 4 — Create a change stream with pg_cdc_arrow
 
-`pg_cdc_arrow` is a logical decoding output plugin. It needs a replication slot, and it does not need to be preloaded. With the default `wal_level = replica`, AlohaDB 22.1 (like its PostgreSQL 19 base) turns on logical WAL by itself while a logical slot exists, so no restart is needed. `SHOW effective_wal_level;` changes from `replica` to `logical` when you create the slot. Only `wal_level = minimal` has to be changed, and that change needs a restart.
+`pg_cdc_arrow` is a logical decoding output plugin. It needs a replication slot, and it does not need to be preloaded. With the default `wal_level = replica`, AlohaDB (like its PostgreSQL 19 base) turns on logical WAL by itself while a logical slot exists, so no restart is needed. `SHOW effective_wal_level;` changes from `replica` to `logical` when you create the slot. Only `wal_level = minimal` has to be changed, and that change needs a restart.
 
 ```sql
 SHOW wal_level;                         -- replica or logical (not minimal)
@@ -343,59 +343,102 @@ Column types: `bool`, `int4` (int32), `int8` (int64), `float4`, `float8` and `by
 
 **Consumers written for 22.0.** The 22.0 output was an AlohaDB-specific framing that Arrow libraries could not read, and the 22.0 version of this guide had a hand-written decoder for it. Switch such consumers to an Arrow reader as above, or read the slot with `'format', 'legacy'` to get the old framing (without the change columns) until you have.
 
-## pg_kafka and pg_pipeline: preview, not functional in 22.1
+## Read a Kafka topic or Kinesis stream into a table (pg_kafka)
 
-**pg_kafka.** The SQL API installs and works: `kafka_consumer_create(name, broker_list, topic, consumer_group, offset_reset, batch_size)`, `kafka_consumer_start/stop()`, `kafka_consumer_status()`, `kafka_messages_poll()` and `kafka_messages_purge()`. The consumer background worker does not work in 22.1, however:
+1. Load the worker and point it at the database that will hold the consumers, then restart:
 
-- It queries columns the extension's tables do not have, so it exits with `ERROR:  column "brokers" does not exist` about once a minute after `CREATE EXTENSION pg_kafka`.
-- The prebuilt packages are built without a Kafka-protocol client library, so no messages are fetched in any case.
-- `kinesis_stream_create()` consumers are not polled.
+   ```
+   shared_preload_libraries = 'pg_cronjobs,pg_kafka'
+   pg_kafka.database = 'app'
+   ```
 
-Do not add `pg_kafka` to `shared_preload_libraries` in 22.1. To feed broker messages into the database, run an external consumer that calls `queue_send()` or inserts rows directly. Nothing in this section was tested against a real broker.
+2. As a superuser, in that database, define a consumer and start it:
 
-**pg_pipeline.** You can define pipelines, tasks and dependencies with `pipeline_create()`, `pipeline_task_add()`, `pipeline_task_depend()` and `pipeline_run()`, and inspect them with `pipeline_status()`, `pipeline_list()` and `pipeline_history()`. The background worker (`shared_preload_libraries = 'pg_pipeline'`, with `pg_pipeline.database`, `pg_pipeline.check_interval` and `pg_pipeline.max_parallel`) starts, but in 22.1 it does not find the extension's tables. Runs therefore stay `pending` and their first tasks stay `ready`. Until this is fixed, chain dependent steps in one `pg_cronjobs` job (for example, a `DO` block or a procedure that runs the steps in order).
+   ```sql
+   CREATE EXTENSION pg_kafka;
+   SELECT kafka_consumer_create('orders', 'broker1:9092,broker2:9092', 'orders',
+                                p_offset_reset => 'earliest', p_batch_size => 500);
+   -- only if the brokers need TLS or a password:
+   SELECT kafka_consumer_set_properties('orders',
+     '{"security.protocol": "SASL_SSL", "sasl.mechanism": "SCRAM-SHA-512",
+       "sasl.username": "alohadb", "sasl.password": "...", "ssl.ca.location": "/etc/pki/kafka-ca.pem"}');
+   SELECT kafka_consumer_start('orders');
+   ```
+
+   The consumer joins the group `alohadb_orders` (or the `consumer_group` you pass). With no committed offset it starts at `offset_reset`. The server log shows `pg_kafka: consumer "orders" (kafka) enabled`.
+
+   For a Kinesis stream, give the stream ARN (or name), the region and credentials:
+
+   ```sql
+   SELECT kinesis_stream_create('clicks', 'arn:aws:kinesis:us-east-1:123456789012:stream/clicks',
+                                'us-east-1', NULL, 'TRIM_HORIZON');
+   SELECT kafka_consumer_set_properties('clicks',
+     '{"access_key_id": "...", "secret_access_key": "..."}');
+   SELECT kafka_consumer_start('clicks');
+   ```
+
+   Instead of keys in the consumer, you can name a `pg_objectstore` credential (with `access_key_id` and `secret_access_key`) as the fourth argument of `kinesis_stream_create()`. Add `"endpoint": "https://..."` to the properties for a non-default endpoint. Progress per shard is kept in `pg_kafka_kinesis_shards`.
+
+3. Process the records. `kafka_messages_poll()` returns unprocessed records and marks them processed, so run it in the same transaction as your processing:
+
+   ```sql
+   BEGIN;
+   INSERT INTO orders_raw (order_id, body)
+   SELECT (payload->>'id')::bigint, payload FROM kafka_messages_poll('orders', 1000);
+   COMMIT;
+   ```
+
+   Each row has `topic_partition` (`topic:partition`, or the Kinesis shard ID), `msg_offset` (Kafka) or `msg_sequence` (Kinesis), `msg_key`, `payload` (JSON as `jsonb`, other text as a JSON string), `payload_raw` (binary records), `headers` (Kafka headers as a JSON object) and `msg_timestamp`.
+
+4. Remove processed records regularly: `SELECT cron_schedule('0 * * * *', $$SELECT kafka_messages_purge('orders', '1 day')$$);`
+
+Delivery is at least once. A record is in the table before the consumer moves past it, so after a crash or a failed insert the same record can arrive again; make processing idempotent (for example with the offset or sequence number as a unique key). If storing fails, for example because a trigger on `pg_kafka_messages` raises an error, the consumer records the error in `kafka_consumer_status()` and retries after 1 s, 2 s, 4 s and so on up to 60 s. `kafka_consumer_stop()` stops a consumer; `kafka_consumer_drop()` removes it with its records and progress.
+
+## Run multi-step jobs with dependencies (pg_pipeline)
+
+1. Load the worker and restart:
+
+   ```
+   shared_preload_libraries = 'pg_cronjobs,pg_pipeline'
+   pg_pipeline.database = 'app'
+   pg_pipeline.max_parallel = 4      # tasks running at the same time
+   ```
+
+   Each running task uses one background worker slot, so `max_worker_processes` must leave room for them.
+
+2. Define the pipeline as the role the tasks should run as (it needs `LOGIN`, and access to the `pg_pipeline_*` tables if it is not a superuser):
+
+   ```sql
+   CREATE EXTENSION pg_pipeline;
+   SELECT pipeline_create('nightly', 'Load and aggregate orders');
+   SELECT pipeline_task_add('nightly', 'extract_a', 'sql', 'CALL extract_orders(''eu'')');
+   SELECT pipeline_task_add('nightly', 'extract_b', 'sql', 'CALL extract_orders(''us'')');
+   SELECT pipeline_task_add('nightly', 'aggregate', 'sql', 'CALL build_facts()',
+                            p_max_retries => 2, p_retry_delay_s => 300, p_timeout_s => 3600);
+   SELECT pipeline_task_add('nightly', 'alert', 'function',
+                            p_task_function => 'notify_team(''nightly aggregate failed'')');
+   SELECT pipeline_task_depend('nightly', 'aggregate', 'extract_a');
+   SELECT pipeline_task_depend('nightly', 'aggregate', 'extract_b');
+   SELECT pipeline_task_depend('nightly', 'alert', 'aggregate', 'failure');
+   ```
+
+   `extract_a` and `extract_b` run in parallel; `aggregate` waits for both to succeed; `alert` runs only if `aggregate` fails (after its retries). A `python` task runs a script registered with `pg_python`: `pipeline_task_add('nightly', 'score', 'python', p_task_script => 'score_customers')`.
+
+3. Run it now, or on a schedule with `pg_cronjobs`:
+
+   ```sql
+   SELECT pipeline_run('nightly');
+   SELECT cron_schedule('0 2 * * *', $$SELECT pipeline_run('nightly')$$);
+   ```
+
+4. Follow it: `SELECT * FROM pipeline_status(<run_id>);` shows each task's status (`pending`, `ready`, `running`, `succeeded`, `failed`, `skipped`, `cancelled`), attempt and error. `pipeline_history('nightly')` lists runs. `pipeline_cancel(<run_id>)` stops running tasks and skips the rest.
+
+A task that fails is retried after `retry_delay_s` until it has run `max_retries + 1` times. Tasks waiting for it to succeed are then skipped, and the run ends `failed` with the task's error in `pg_pipeline_runs.error_message`. Tasks still running when the server stops are retried (or failed, if they have no retries left) when it starts again.
 
 ## Check that it works
 
 1. Scheduler: `SELECT jobid, jobname, last_run, last_status, next_run FROM cron_job_status();` shows a `last_run` within the last minute for a `* * * * *` job, `pg_cronjobs_job_run_details` grows, and the log shows `executing job N as role "..." in database "..."`.
 2. Queue: `SELECT * FROM queue_stats('jobs');` changes as you receive and ack messages. A message you receive without acking comes back from `queue_receive()` after its visibility timeout, with a higher `delivery_count`.
 3. Change stream: after an `INSERT`, `SELECT count(*) FROM pg_logical_slot_peek_binary_changes('orders_cdc', NULL, NULL);` is greater than 0, and the reader prints the row with `_op` = `insert`.
-
-## Troubleshooting
-
-| Symptom | Cause and fix |
-|---|---|
-| `FATAL:  database "app" does not exist` from a background worker | `pg_cronjobs.database` names a missing database. Create it; the worker retries every 60 s. |
-| Jobs never run, `cron_job_status()` shows them | The extension is installed in a database other than `pg_cronjobs.database`, or `pg_cronjobs` is not in `shared_preload_libraries` (look for the "background worker started" line in the log). |
-| `ERROR:  invalid cron expression: "..."` | Five numeric fields only; no `@daily` or names; day of week 0-7. |
-| `ERROR:  permission denied for table pg_cronjobs_jobs` | The role has no privileges on the job table; a superuser can grant them (see "Who the jobs run as"). |
-| `ERROR:  only superusers can schedule jobs that run as another role` | A non-superuser set `username` to another role. Leave `username` at its default. |
-| `ERROR:  permission denied for cron job N` | A non-superuser tried to change or remove a job of another role. |
-| Run fails with `could not run the job in database "..." as role "..." (the role needs LOGIN and CONNECT; see the server log)` | The role cannot log in, lacks `CONNECT` on the database, or the role or database no longer exists. The server log has the reason (for example `FATAL:  role "x" is not permitted to log in`). `ALTER ROLE x LOGIN`, grant `CONNECT`, or change the job's `username` or `database`. |
-| Run fails with `could not start a background worker for the job (increase max_worker_processes)` | All background worker slots are in use. Raise `max_worker_processes` (restart). |
-| `ERROR:  insert or update on table "pg_queue_messages" violates foreign key constraint` | The queue does not exist: run `queue_create()` first. |
-| `ERROR:  pg_queue: consumer group "x" is not subscribed to queue "y"` | Call `queue_subscribe('x', 'y')`. |
-| Messages disappear before they are processed | They are older than the queue's `retention_period`, which applies whatever their status. Create the queue with a longer retention. |
-| `ERROR:  function queue_purge_expired() does not exist` | The database still has `pg_queue` 1.0: `ALTER EXTENSION pg_queue UPDATE;`. |
-| `ERROR:  replication slots can only be used if "wal_level" >= "replica"` | Set `wal_level = replica` (and `max_wal_senders` above 0) and restart. |
-| An Arrow reader fails on the messages | The slot is read with `'format', 'legacy'`, or the consumer passes several messages to one reader; open each message (each `bytea` value) as its own stream. |
-| `ERROR:  option "x" = "y" is unknown` | The plugin options are `batch_size`, `tables` and `format`. |
-| `ERROR:  invalid value for option "format": "x"` | Use `arrow` or `legacy`. |
-
-## Reference
-
-| Setting | Default | Takes effect | Meaning |
-|---|---|---|---|
-| `shared_preload_libraries` | empty | restart | must include `pg_cronjobs` for scheduled jobs |
-| `pg_cronjobs.database` | `postgres` | restart | database whose `public.pg_cronjobs_jobs` the worker reads; jobs run in their own `database` |
-| `pg_cronjobs.check_interval` | `60` (s) | reload | how often the worker checks for due jobs (10-3600) |
-| `wal_level` | `replica` | restart | `replica` or `logical` for `pg_cdc_arrow`; with `replica`, `effective_wal_level` becomes `logical` while a logical slot exists |
-| `max_worker_processes` | `8` | restart | each running job uses one background worker slot |
-| `pg_kafka.database`, `pg_kafka.poll_interval_ms` | `postgres`, `1000` | reload | pg_kafka worker (not usable in 22.1) |
-| `pg_pipeline.database`, `pg_pipeline.check_interval`, `pg_pipeline.max_parallel` | `postgres`, `5` (s), `4` | reload | pg_pipeline worker (does not run tasks in 22.1) |
-
-Functions and objects used:
-
-- **pg_cronjobs:** `cron_schedule(schedule, command) → int`, `cron_schedule_named(job_name, schedule, command) → int`, `cron_unschedule(job_id) → bool`, `cron_unschedule_named(job_name) → bool`, `cron_job_status()`, tables `pg_cronjobs_jobs` (columns `username` and `database`: who and where the job runs) and `pg_cronjobs_job_run_details`.
-- **pg_queue:** `queue_create(name, visibility_timeout = '30 seconds', retention_period = '7 days')`, `queue_drop(name)`, `queue_send(queue, body jsonb, headers jsonb = NULL) → bigint`, `queue_send_batch(queue, jsonb[]) → bigint`, `queue_receive(queue, batch_size = 1, visibility_timeout = NULL)`, `queue_ack(queue, msg_id) → bool`, `queue_nack(queue, msg_id) → bool`, `queue_purge(queue) → bigint`, `queue_purge_expired(queue_name = NULL) → bigint` (all queues when NULL), `queue_stats(queue)`, `queue_subscribe(group, queue)`, `queue_poll(group, queue, batch_size = 1)`, `queue_commit_offset(group, queue, offset)`.
-- **pg_cdc_arrow:** output plugin name `pg_cdc_arrow`, options `batch_size` (default 1000), `tables` (default all) and `format` (`arrow` or `legacy`); columns `_op`, `_table`, `_lsn`, `_xid`, then the table's columns. Use the core functions `pg_create_logical_replication_slot()`, `pg_logical_slot_get_binary_changes()`, `pg_logical_slot_peek_binary_changes()` and `pg_drop_replication_slot()`.
+4. Kafka or Kinesis: `SELECT consumer_name, messages_consumed, last_consumed_at, last_error FROM kafka_consumer_status();` shows `messages_consumed` growing and no `last_error` after you produce a record.
+5. Pipeline: `SELECT task_name, task_status, attempt, error_message FROM pipeline_status(pipeline_run('nightly'));` right after starting shows the first tasks `ready`; a few seconds later `pipeline_history('nightly', 1)` shows the run `running` or `succeeded`.

@@ -403,20 +403,36 @@ SELECT queue_purge_expired();                       -- schedule for idle queues
 
 **Use case:** Run a reliable background job queue without deploying a separate message broker.
 
-### `pg_kafka` — Kafka & Kinesis consumer
+### `pg_kafka` — Kafka and Kinesis stream consumer
 
-Inbound streaming consumer for Apache Kafka and Amazon Kinesis that lands messages as queryable rows.
+Reads Kafka-protocol topics and Kinesis-API streams into the `pg_kafka_messages` table, where SQL can process them. One background worker runs every enabled consumer (`shared_preload_libraries = 'pg_kafka'`, consumers defined in the database named by `pg_kafka.database`). Delivery is at least once: records are committed to the database before the consumer's position moves on (Kafka offsets are committed to the broker after the insert commits; Kinesis sequence numbers are stored per shard in the same transaction), so a crash can repeat records but never loses them.
 
-**Preview — not functional in 22.1:** the consumer worker does not run (it queries columns the extension does not create), the packaged library is not linked to a Kafka client library, and the Kinesis consumer is a stub. Do not preload it.
+- **Kafka:** joins the consumer group (`consumer_group`, default `alohadb_<name>`), starts at `offset_reset` (`earliest` or `latest`) when the group has no committed offset, and stores the topic and partition, offset, key, headers and timestamp of each record. Client settings such as `security.protocol`, `sasl.mechanism`, `sasl.username`, `sasl.password` and `ssl.ca.location` go in `kafka_consumer_set_properties()`; settings that would load code or run commands in the server are refused.
+- **Kinesis:** lists the stream's shards, reads them with signed (Signature Version 4) requests to the public JSON API and reads a split or merged shard's children only after their parents are finished. Credentials come from `kafka_consumer_set_properties(name, '{"access_key_id": ..., "secret_access_key": ..., "session_token": ...}')` or from a `pg_objectstore` credential named in `credential_label`; `endpoint` overrides the regional endpoint.
+- **Payloads:** JSON records are stored as `jsonb`, other UTF-8 text as a JSON string, anything else in `payload_raw` (bytea).
+
+Only superusers (or roles they grant) can define consumers. A consumer that fails (broker unreachable, bad credentials, a trigger rejecting the insert) records the error in `kafka_consumer_status()` and retries with a growing delay (1 s up to 60 s). Kafka consumers need the Kafka client library and Kinesis consumers need libcurl; the prebuilt packages include both.
 
 ```sql
 CREATE EXTENSION pg_kafka;
-SELECT kafka_consumer_create('events', 'broker:9092', 'clicks');
-SELECT kafka_consumer_start('events');
-SELECT * FROM kafka_messages_poll('events', 1000);
+SELECT kafka_consumer_create('orders', 'broker1:9092,broker2:9092', 'orders',
+                             p_offset_reset => 'earliest');
+SELECT kafka_consumer_set_properties('orders',
+  '{"security.protocol": "SASL_SSL", "sasl.mechanism": "SCRAM-SHA-512",
+    "sasl.username": "alohadb", "sasl.password": "..."}');
+SELECT kafka_consumer_start('orders');
+
+SELECT kinesis_stream_create('clicks', 'arn:aws:kinesis:us-east-1:123456789012:stream/clicks',
+                             'us-east-1', NULL, 'TRIM_HORIZON');   -- NULL: no pg_objectstore credential
+SELECT kafka_consumer_set_properties('clicks',
+  '{"access_key_id": "...", "secret_access_key": "..."}');
+SELECT kafka_consumer_start('clicks');
+
+SELECT msg_key, payload FROM kafka_messages_poll('orders', 1000);   -- marks them processed
+SELECT * FROM kafka_consumer_status();
 ```
 
-**Use case:** Ingest event streams from Kafka or Kinesis directly into PostgreSQL for processing.
+**Use case:** Ingest event streams directly into the database and process them with SQL, with no separate consumer service. See the [jobs, queues and change streams guide](docs/howto/jobs-queues-streaming.md).
 
 ### `pg_cdc_arrow` — Arrow IPC change data capture
 
@@ -1542,21 +1558,26 @@ SELECT * FROM cron_job_status();
 
 **Use case:** Run recurring maintenance or data jobs on a schedule without an external scheduler.
 
-### `pg_pipeline` — DAG-based ETL orchestration
+### `pg_pipeline` — Task pipelines with dependencies
 
-DAG-based ETL pipeline orchestration with task dependency tracking and run history.
+Runs multi-step jobs whose tasks depend on each other. A task is SQL, a function call or a registered `pg_python` script; dependencies say whether a task waits for another to succeed (`success`, the default), to fail (`failure`, for clean-up or alerting) or to finish either way (`any`). A background worker (`shared_preload_libraries = 'pg_pipeline'`, pipelines in the database named by `pg_pipeline.database`) runs ready tasks, up to `pg_pipeline.max_parallel` at a time, each in its own background worker **as the role that owns the pipeline**, with the task's `timeout_s`. A failed task is retried `max_retries` times, `retry_delay_s` apart; tasks whose dependencies can no longer be met are skipped; the run ends `succeeded`, or `failed` with the failing tasks named. `pipeline_cancel()` stops running tasks, and tasks interrupted by a restart are retried or failed.
 
-**Preview — not functional in 22.1:** pipeline definitions and runs are recorded, but the background worker does not execute tasks.
+Roles other than superusers can create, change, run and drop only their own pipelines (grant them access to the `pg_pipeline_*` tables); the owner needs `LOGIN`. Dependency cycles are refused.
 
 ```sql
 CREATE EXTENSION pg_pipeline;
-SELECT pipeline_create('nightly_etl');
-SELECT pipeline_task_add('nightly_etl', 'load', 'sql', 'INSERT INTO staging ...');
-SELECT pipeline_task_depend('nightly_etl', 'transform', 'load');
-SELECT pipeline_run('nightly_etl');
+SELECT pipeline_create('nightly');
+SELECT pipeline_task_add('nightly', 'extract',   'sql', 'CALL extract_orders()');
+SELECT pipeline_task_add('nightly', 'transform', 'sql', 'CALL build_facts()',
+                         p_max_retries => 2, p_retry_delay_s => 300, p_timeout_s => 3600);
+SELECT pipeline_task_add('nightly', 'notify',    'function', p_task_function => 'notify_team(''nightly failed'')');
+SELECT pipeline_task_depend('nightly', 'transform', 'extract');
+SELECT pipeline_task_depend('nightly', 'notify', 'transform', 'failure');
+SELECT cron_schedule('0 2 * * *', $$SELECT pipeline_run('nightly')$$);   -- with pg_cronjobs
+SELECT * FROM pipeline_status(1);
 ```
 
-**Use case:** Orchestrate multi-step ETL with dependencies entirely inside the database.
+**Use case:** Orchestrate multi-step ETL with dependencies, retries and timeouts entirely inside the database.
 
 ### `pg_python` — Managed Python execution
 
