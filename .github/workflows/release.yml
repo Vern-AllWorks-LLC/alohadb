@@ -74,6 +74,7 @@ jobs:
             libreadline-dev libssl-dev libzstd-dev liblz4-dev \
             zlib1g-dev libicu-dev libcurl4-openssl-dev \
             libxml2-dev libpng-dev libjpeg-turbo8-dev libwebp-dev \
+            librdkafka-dev \
             python3 python3-pip bison flex patchelf file
           # Ubuntu 22.04's meson (0.61) cannot introspect Python 3.12 (no distutils).
           sudo pip3 install meson==1.5.2
@@ -107,7 +108,7 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: ${{ matrix.platform == 'macos-x86_64' && '1' || '' }}
         run: |
           PKGS="meson ninja pkg-config readline openssl zstd lz4 icu4c curl
-                libxml2 libpng jpeg-turbo webp bison flex dylibbundler"
+                libxml2 libpng jpeg-turbo webp librdkafka bison flex dylibbundler"
           # A dependency (e.g. python@3.15) can fail to link over the runner
           # image's preinstalled copy; overwrite those links and retry once.
           if ! brew install $PKGS; then
@@ -140,6 +141,7 @@ jobs:
             mingw-w64-x86_64-libpng
             mingw-w64-x86_64-libjpeg-turbo
             mingw-w64-x86_64-libwebp
+            mingw-w64-x86_64-librdkafka
             mingw-w64-x86_64-python
             bison
             perl
@@ -319,6 +321,11 @@ jobs:
                   | grep -E '/opt/homebrew|/usr/local/|/install/|'"$RUNNER_TEMP" || true)
           fi
           if [ -n "$bad" ]; then echo "Unbundled dependencies:"; echo "$bad"; exit 1; fi
+          # pg_kafka must have the Kafka client (and Kinesis needs libcurl)
+          K=$(ls "$T/$PKGNAME"/lib/pg_kafka.* | head -1)
+          if [ "$(uname -s)" = "Linux" ]; then KDEPS=$(ldd "$K"); else KDEPS=$(otool -L "$K"); fi
+          echo "$KDEPS" | grep -q rdkafka || { echo "pg_kafka was built without the Kafka client library"; exit 1; }
+          echo "$KDEPS" | grep -q curl || { echo "pg_kafka was built without libcurl"; exit 1; }
           "$B/initdb" -D "$T/data" -A trust -U ci --no-instructions
           "$B/pg_ctl" -D "$T/data" -l "$T/server.log" -o "-p 54329 -k $T" -w start || { cat "$T/server.log"; exit 1; }
           "$B/psql" -X -h "$T" -p 54329 -U ci -d postgres -v ON_ERROR_STOP=1 \
@@ -432,6 +439,10 @@ jobs:
             queue=$next
           done
           ls "$P/bin" | grep -ci '\.dll$'
+          # pg_kafka must have the Kafka client (and Kinesis needs libcurl)
+          KDEPS=$(objdump -p "$P/lib/pg_kafka.dll" | awk '/DLL Name:/ {print $3}')
+          echo "$KDEPS" | grep -qi rdkafka || { echo "pg_kafka was built without the Kafka client library"; exit 1; }
+          echo "$KDEPS" | grep -qi curl || { echo "pg_kafka was built without libcurl"; exit 1; }
           ARCHIVE="${NAME}.zip"
           (cd dist && zip -qr "../$ARCHIVE" "$NAME")
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
