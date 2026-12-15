@@ -15,6 +15,7 @@
 
 #include "postgres.h"
 #include "fmgr.h"
+#include "datatype/timestamp.h"
 #include "lib/stringinfo.h"
 
 extern int	kafka_poll_interval_ms;
@@ -52,6 +53,8 @@ typedef struct KafkaConsumer
 	char	   *properties;
 
 	void	   *state;			/* kafka_consumer.c / kinesis_consumer.c */
+	TimestampTz retry_at;		/* after an error, wait until then */
+	int			backoff_ms;		/* doubles per consecutive error, max 60 s */
 	bool		seen;			/* still configured in this cycle */
 } KafkaConsumer;
 

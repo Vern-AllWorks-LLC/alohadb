@@ -38,6 +38,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
 #include "pg_kafka.h"
@@ -344,7 +345,11 @@ done:
 static void
 kafka_poll_consumer(KafkaConsumer *c)
 {
-	MemoryContext oldcxt = MemoryContextSwitchTo(poll_cxt);
+	MemoryContext oldcxt;
+
+	if (c->retry_at != 0 && GetCurrentTimestamp() < c->retry_at)
+		return;
+	oldcxt = MemoryContextSwitchTo(poll_cxt);
 
 	PG_TRY();
 	{
@@ -352,6 +357,8 @@ kafka_poll_consumer(KafkaConsumer *c)
 			kafka_consumer_poll(c);
 		else
 			kinesis_consumer_poll(c);
+		c->retry_at = 0;
+		c->backoff_ms = 0;
 	}
 	PG_CATCH();
 	{
@@ -367,6 +374,10 @@ kafka_poll_consumer(KafkaConsumer *c)
 		else
 			kinesis_consumer_close(c);
 		kafka_record_error(c, edata->message);
+
+		/* Back off: 1 s, 2 s, 4 s ... 60 s between attempts */
+		c->backoff_ms = c->backoff_ms == 0 ? 1000 : Min(c->backoff_ms * 2, 60000);
+		c->retry_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), c->backoff_ms);
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(oldcxt);
