@@ -40,22 +40,6 @@
  */
 #define TIERING_TABLESPACE_MAXLEN	NAMEDATALEN
 
-/*
- * Per-rule status, tracked in backend-local memory across iterations.
- */
-typedef struct TieringRuleStatus
-{
-	int			rule_id;
-	char		parent_table[NAMEDATALEN];
-	int			partitions_moved;
-	TimestampTz last_check;
-} TieringRuleStatus;
-
-/*
- * Maximum number of rules we track status for.
- */
-#define TIERING_MAX_RULES		256
-
 /* Background worker entry point (exported for postmaster) */
 extern PGDLLEXPORT void pg_tiering_worker_main(Datum main_arg);
 
