@@ -131,6 +131,75 @@ refill_tokens(RateLimitEntry *entry, int64 now_us)
 }
 
 /*
+ * An entry holds no information once its token bucket has refilled to the
+ * maximum and its sliding window has no requests left: a new entry for the
+ * same key would behave the same.  (Expiring idle state is how rate
+ * limiters have long bounded their memory.)
+ */
+static bool
+entry_is_idle(RateLimitEntry *entry, int64 now_us)
+{
+    int64 now_sec = now_us / 1000000;
+
+    if (entry->max_tokens > 0)
+    {
+        RateLimitEntry copy = *entry;
+
+        refill_tokens(&copy, now_us);
+        if (copy.tokens < copy.max_tokens)
+            return false;
+    }
+    if (entry->window_start > 0 && now_sec - entry->window_start < 60)
+    {
+        int64 shift = now_sec - entry->window_start;
+
+        for (int i = (int) Max(shift, 0); i < 60; i++)
+            if (entry->window_counts[i] != 0)
+                return false;
+    }
+    return true;
+}
+
+/*
+ * Find or create the entry for key; the caller holds ratelimit_lock
+ * exclusively.  When the table is full, idle entries are removed first.
+ */
+static RateLimitEntry *
+ratelimit_enter(const char *key, int64 now_us, bool *found)
+{
+    RateLimitEntry *entry;
+
+    entry = (RateLimitEntry *) hash_search(ratelimit_hash, key, HASH_ENTER_NULL, found);
+    if (entry == NULL)
+    {
+        HASH_SEQ_STATUS status;
+        RateLimitEntry *e;
+        long        removed = 0;
+
+        hash_seq_init(&status, ratelimit_hash);
+        while ((e = (RateLimitEntry *) hash_seq_search(&status)) != NULL)
+        {
+            if (entry_is_idle(e, now_us))
+            {
+                hash_search(ratelimit_hash, e->key, HASH_REMOVE, NULL);
+                removed++;
+            }
+        }
+        if (removed > 0)
+            entry = (RateLimitEntry *) hash_search(ratelimit_hash, key, HASH_ENTER_NULL, found);
+    }
+    if (entry == NULL)
+    {
+        LWLockRelease(ratelimit_lock);
+        ereport(ERROR,
+                (errcode(ERRCODE_OUT_OF_MEMORY),
+                 errmsg("pg_ratelimit: all %d buckets are in use", ratelimit_max_entries),
+                 errhint("Increase pg_ratelimit.max_entries (needs a restart).")));
+    }
+    return entry;
+}
+
+/*
  * ratelimit_check(key text, max_tokens int, refill_rate float8, refill_interval interval)
  * Returns true if request is allowed (token available), false if rate limited.
  */
@@ -159,7 +228,7 @@ ratelimit_check(PG_FUNCTION_ARGS)
 
     LWLockAcquire(ratelimit_lock, LW_EXCLUSIVE);
 
-    entry = (RateLimitEntry *) hash_search(ratelimit_hash, key, HASH_ENTER, &found);
+    entry = ratelimit_enter(key, now_us, &found);
 
     if (!found)
     {
@@ -217,13 +286,18 @@ ratelimit_remaining(PG_FUNCTION_ARGS)
     entry = (RateLimitEntry *) hash_search(ratelimit_hash, key, HASH_FIND, &found);
     if (found)
     {
-        refill_tokens(entry, get_current_time_us());
-        remaining = (int) entry->tokens;
+        /* refill a copy: only a shared lock is held */
+        RateLimitEntry copy = *entry;
+
+        refill_tokens(&copy, get_current_time_us());
+        remaining = (int) copy.tokens;
     }
 
     LWLockRelease(ratelimit_lock);
 
     pfree(key);
+    if (!found)
+        PG_RETURN_NULL();		/* no request seen for this key yet */
     PG_RETURN_INT32(remaining);
 }
 
@@ -304,7 +378,7 @@ ratelimit_sliding_window(PG_FUNCTION_ARGS)
 
     LWLockAcquire(ratelimit_lock, LW_EXCLUSIVE);
 
-    entry = (RateLimitEntry *) hash_search(ratelimit_hash, key, HASH_ENTER, &found);
+    entry = ratelimit_enter(key, now_sec * 1000000, &found);
 
     if (!found)
     {
