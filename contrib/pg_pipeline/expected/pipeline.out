@@ -1,0 +1,388 @@
+-- pg_pipeline regression test.  The background worker is not loaded here:
+-- the test claims and finishes tasks itself, as the worker would.
+-- A fixed owner name, so the output does not depend on the test user
+CREATE ROLE pipe_admin SUPERUSER;
+SET ROLE pipe_admin;
+CREATE EXTENSION pg_pipeline;
+SELECT extversion FROM pg_extension WHERE extname = 'pg_pipeline';
+ extversion 
+------------
+ 1.1
+(1 row)
+
+-- Definitions: extract -> transform -> load, plus a failure handler
+SELECT pipeline_create('etl', 'Daily ETL') > 0 AS created;
+ created 
+---------
+ t
+(1 row)
+
+SELECT pipeline_task_add('etl', 'extract',   'sql', 'SELECT 1') > 0 AS added;
+ added 
+-------
+ t
+(1 row)
+
+SELECT pipeline_task_add('etl', 'transform', 'sql', 'SELECT 2', p_max_retries => 1, p_retry_delay_s => 0) > 0 AS added;
+ added 
+-------
+ t
+(1 row)
+
+SELECT pipeline_task_add('etl', 'load',      'function', p_task_function => 'now()') > 0 AS added;
+ added 
+-------
+ t
+(1 row)
+
+SELECT pipeline_task_add('etl', 'alert',     'sql', 'SELECT 3') > 0 AS added;
+ added 
+-------
+ t
+(1 row)
+
+SELECT pipeline_task_depend('etl', 'transform', 'extract');
+ pipeline_task_depend 
+----------------------
+ 
+(1 row)
+
+SELECT pipeline_task_depend('etl', 'load', 'transform');
+ pipeline_task_depend 
+----------------------
+ 
+(1 row)
+
+SELECT pipeline_task_depend('etl', 'alert', 'transform', 'failure');
+ pipeline_task_depend 
+----------------------
+ 
+(1 row)
+
+-- Checks
+\set VERBOSITY terse
+SELECT pipeline_task_add('etl', 'bad', 'shell', 'rm -rf /');
+ERROR:  new row for relation "pg_pipeline_tasks" violates check constraint "pg_pipeline_tasks_body_check"
+SELECT pipeline_task_add('etl', 'bad', 'sql');
+ERROR:  new row for relation "pg_pipeline_tasks" violates check constraint "pg_pipeline_tasks_body_check"
+SELECT pipeline_task_depend('etl', 'extract', 'load');
+ERROR:  pipeline_task_depend: "extract" depending on "load" would create a cycle
+SELECT pipeline_task_depend('etl', 'extract', 'extract');
+ERROR:  pipeline_task_depend: "extract" depending on "extract" would create a cycle
+SELECT pipeline_task_depend('etl', 'extract', 'nosuch');
+ERROR:  pipeline_task_depend: task not found in pipeline "etl"
+SELECT pipeline_task_depend('etl', 'load', 'extract', 'sometimes');
+ERROR:  new row for relation "pg_pipeline_task_deps" violates check constraint "pg_pipeline_task_deps_type_check"
+\set VERBOSITY default
+SELECT pipeline_name, task_count FROM pipeline_list();
+ pipeline_name | task_count 
+---------------+------------
+ etl           |          4
+(1 row)
+
+-- Run 1: everything succeeds
+SELECT pipeline_run('etl') AS run1 \gset
+SELECT task_name, task_status FROM pipeline_status(:run1);
+ task_name | task_status 
+-----------+-------------
+ extract   | ready
+ transform | pending
+ load      | pending
+ alert     | pending
+(4 rows)
+
+SELECT run_as, command FROM pipeline_claim_tasks(10);
+   run_as   | command  
+------------+----------
+ pipe_admin | SELECT 1
+(1 row)
+
+SELECT pipeline_task_finished(task_run_id, true, '1 row(s)')
+FROM pg_pipeline_task_runs WHERE run_id = :run1 AND status = 'running';
+ pipeline_task_finished 
+------------------------
+ 
+(1 row)
+
+SELECT command FROM pipeline_claim_tasks(10);
+ command  
+----------
+ SELECT 2
+(1 row)
+
+SELECT pipeline_task_finished(task_run_id, true, 'ok')
+FROM pg_pipeline_task_runs WHERE run_id = :run1 AND status = 'running';
+ pipeline_task_finished 
+------------------------
+ 
+(1 row)
+
+SELECT command FROM pipeline_claim_tasks(10);
+   command    
+--------------
+ SELECT now()
+(1 row)
+
+SELECT pipeline_task_finished(task_run_id, true, 'ok')
+FROM pg_pipeline_task_runs WHERE run_id = :run1 AND status = 'running';
+ pipeline_task_finished 
+------------------------
+ 
+(1 row)
+
+SELECT task_name, task_status, attempt, error_message FROM pipeline_status(:run1);
+ task_name | task_status | attempt |              error_message              
+-----------+-------------+---------+-----------------------------------------
+ extract   | succeeded   |       1 | 
+ transform | succeeded   |       1 | 
+ load      | succeeded   |       1 | 
+ alert     | skipped     |       0 | a dependency did not finish as required
+(4 rows)
+
+SELECT status, error_message FROM pg_pipeline_runs WHERE run_id = :run1;
+  status   | error_message 
+-----------+---------------
+ succeeded | 
+(1 row)
+
+-- Run 2: transform fails twice (one retry) -> alert runs, load is skipped
+SELECT pipeline_run('etl') AS run2 \gset
+SELECT pipeline_task_finished(task_run_id, true, 'ok')
+FROM pipeline_claim_tasks(10);
+ pipeline_task_finished 
+------------------------
+ 
+(1 row)
+
+SELECT pipeline_task_finished(task_run_id, false, 'boom 1')
+FROM pipeline_claim_tasks(10);
+ pipeline_task_finished 
+------------------------
+ 
+(1 row)
+
+SELECT task_name, task_status, attempt, error_message FROM pipeline_status(:run2)
+WHERE task_name = 'transform';
+ task_name | task_status | attempt | error_message 
+-----------+-------------+---------+---------------
+ transform | ready       |       1 | boom 1
+(1 row)
+
+SELECT pipeline_task_finished(task_run_id, false, 'boom 2')
+FROM pipeline_claim_tasks(10);
+ pipeline_task_finished 
+------------------------
+ 
+(1 row)
+
+SELECT task_name, task_status FROM pipeline_status(:run2);
+ task_name | task_status 
+-----------+-------------
+ extract   | succeeded
+ transform | failed
+ load      | skipped
+ alert     | ready
+(4 rows)
+
+SELECT pipeline_task_finished(task_run_id, true, 'alerted')
+FROM pipeline_claim_tasks(10);
+ pipeline_task_finished 
+------------------------
+ 
+(1 row)
+
+SELECT task_name, task_status, attempt, error_message FROM pipeline_status(:run2);
+ task_name | task_status | attempt |              error_message              
+-----------+-------------+---------+-----------------------------------------
+ extract   | succeeded   |       1 | 
+ transform | failed      |       2 | boom 2
+ load      | skipped     |       0 | a dependency did not finish as required
+ alert     | succeeded   |       1 | 
+(4 rows)
+
+SELECT status, error_message FROM pg_pipeline_runs WHERE run_id = :run2;
+ status |   error_message   
+--------+-------------------
+ failed | transform: boom 2
+(1 row)
+
+-- Run 3: cancelled while extract runs
+SELECT pipeline_run('etl') AS run3 \gset
+SELECT count(*) FROM pipeline_claim_tasks(10);
+ count 
+-------
+     1
+(1 row)
+
+SELECT pipeline_cancel(:run3);
+ pipeline_cancel 
+-----------------
+ 
+(1 row)
+
+SELECT pipeline_cancel(:run3);
+ERROR:  pipeline_cancel: run 3 is not active
+CONTEXT:  PL/pgSQL function pipeline_cancel(bigint) line 7 at RAISE
+SELECT pipeline_task_finished(task_run_id, false, NULL)
+FROM pg_pipeline_task_runs WHERE run_id = :run3 AND status = 'running';
+ pipeline_task_finished 
+------------------------
+ 
+(1 row)
+
+SELECT task_name, task_status FROM pipeline_status(:run3);
+ task_name | task_status 
+-----------+-------------
+ extract   | cancelled
+ transform | skipped
+ load      | skipped
+ alert     | skipped
+(4 rows)
+
+SELECT status FROM pg_pipeline_runs WHERE run_id = :run3;
+  status   
+-----------
+ cancelled
+(1 row)
+
+SELECT count(*) AS claimable FROM pipeline_claim_tasks(10);
+ claimable 
+-----------
+         0
+(1 row)
+
+-- Crash recovery: a running task is retried or failed
+SELECT pipeline_run('etl') AS run4 \gset
+SELECT count(*) FROM pipeline_claim_tasks(10);
+ count 
+-------
+     1
+(1 row)
+
+SELECT pipeline_recover();
+ pipeline_recover 
+------------------
+                1
+(1 row)
+
+SELECT task_name, task_status, error_message FROM pipeline_status(:run4) WHERE task_name = 'extract';
+ task_name | task_status |          error_message          
+-----------+-------------+---------------------------------
+ extract   | failed      | interrupted by a server restart
+(1 row)
+
+SELECT run_id = :run4 AS latest, status FROM pipeline_history('etl', 1);
+ latest | status 
+--------+--------
+ t      | failed
+(1 row)
+
+-- An empty pipeline completes at once
+SELECT pipeline_create('empty') > 0 AS created;
+ created 
+---------
+ t
+(1 row)
+
+SELECT pipeline_run('empty') AS run5 \gset
+SELECT status FROM pg_pipeline_runs WHERE run_id = :run5;
+  status   
+-----------
+ succeeded
+(1 row)
+
+-- Ownership: tasks run as the pipeline's owner; other roles cannot
+-- touch it or create pipelines that run as someone else
+CREATE ROLE pipe_a;
+CREATE ROLE pipe_b;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO pipe_a, pipe_b;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO pipe_a, pipe_b;
+SET ROLE pipe_a;
+SELECT pipeline_create('mine') > 0 AS created;
+ created 
+---------
+ t
+(1 row)
+
+SELECT pipeline_task_add('mine', 't', 'sql', 'SELECT 1') > 0 AS added;
+ added 
+-------
+ t
+(1 row)
+
+\set VERBOSITY terse
+INSERT INTO pg_pipeline_defs (pipeline_name, created_by) VALUES ('sneaky', 'postgres');
+ERROR:  only superusers can create pipelines that run as another role
+SELECT pipeline_task_add('etl', 'sneaky', 'sql', 'SELECT 1');
+ERROR:  permission denied for a pipeline of role "pipe_admin"
+SELECT pipeline_run('etl');
+ERROR:  permission denied for a pipeline of role "pipe_admin"
+SELECT pipeline_claim_tasks(10);
+ERROR:  permission denied for function pipeline_claim_tasks
+SET ROLE pipe_b;
+SELECT pipeline_run('mine');
+ERROR:  permission denied for a pipeline of role "pipe_a"
+SELECT pipeline_drop('mine');
+ERROR:  permission denied for a pipeline of role "pipe_a"
+\set VERBOSITY default
+SET ROLE pipe_a;
+SELECT pipeline_run('mine') > 0 AS started;
+ started 
+---------
+ t
+(1 row)
+
+SET ROLE pipe_admin;
+SELECT run_as, command FROM pipeline_claim_tasks(10);
+ run_as | command  
+--------+----------
+ pipe_a | SELECT 1
+(1 row)
+
+-- Drop: refused while a run is active
+SELECT pipeline_drop('mine');
+ERROR:  pipeline_drop: pipeline "mine" has an active run
+HINT:  Cancel it first with pipeline_cancel().
+CONTEXT:  PL/pgSQL function pipeline_drop(text) line 5 at RAISE
+UPDATE pg_pipeline_runs SET status = 'failed' WHERE status IN ('pending', 'running');
+SELECT pipeline_drop('mine');
+ pipeline_drop 
+---------------
+ 
+(1 row)
+
+SELECT pipeline_drop('etl');
+ pipeline_drop 
+---------------
+ 
+(1 row)
+
+SELECT count(*) FROM pg_pipeline_task_runs;
+ count 
+-------
+     0
+(1 row)
+
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM pipe_a, pipe_b;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM pipe_a, pipe_b;
+DROP ROLE pipe_a;
+DROP ROLE pipe_b;
+DROP EXTENSION pg_pipeline;
+-- Upgrade from 1.0 keeps definitions
+CREATE EXTENSION pg_pipeline VERSION '1.0';
+SELECT pipeline_create('old') > 0 AS created;
+ created 
+---------
+ t
+(1 row)
+
+ALTER EXTENSION pg_pipeline UPDATE;
+SELECT pipeline_name, task_count FROM pipeline_list();
+ pipeline_name | task_count 
+---------------+------------
+ old           |          0
+(1 row)
+
+DROP EXTENSION pg_pipeline;
+RESET ROLE;
+DROP ROLE pipe_admin;

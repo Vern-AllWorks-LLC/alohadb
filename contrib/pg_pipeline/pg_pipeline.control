@@ -1,5 +1,5 @@
-comment = 'AlohaDB Pipeline - DAG-based ETL pipeline orchestration with dependency tracking'
-default_version = '1.0'
+comment = 'Task pipelines with dependencies, retries and timeouts, run by a background worker'
+default_version = '1.1'
 module_pathname = '$libdir/pg_pipeline'
 schema = public
 relocatable = false
