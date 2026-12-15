@@ -12,7 +12,7 @@ Step-by-step setup for the AlohaDB 22 features that need more than a database co
 ## Caching, connections and APIs
 
 - [Use AlohaDB as a key-value cache](kv-cache.md): `pg_cache`, `pg_kv`, rate limiting and sessions.
-- [Connection pooling and scale-to-zero](pooling-and-scale-to-zero.md): `pg_pool` status, application-side pooling, `pg_scale`.
+- [Connection pooling and scale-to-zero](pooling-and-scale-to-zero.md): the `pg_pool` connection pooler, application-side pooling, `pg_scale`.
 - [Serve a REST API, authentication, file storage and realtime](rest-api.md): `pg_restapi`, `pg_auth`, `pg_storage`, WebSocket subscriptions, SDKs.
 - [JavaScript edge functions](edge-functions.md): `pg_js` functions served over HTTP and the `alohadb functions` CLI.
 

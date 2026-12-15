@@ -152,8 +152,9 @@ jobs:
             curl
 
       # MSYS2 packages the Kafka client library only for its UCRT64 and
-      # Clang toolchains, so build it here for MINGW64 (same options as the
-      # MSYS2 recipe, without plugins: pg_kafka refuses plugin paths).
+      # Clang toolchains, so build it here for MINGW64 with the options of the
+      # MSYS2 recipe.  (It does not link without plugin support; pg_kafka
+      # refuses the plugin.library.paths setting.)
       - name: Build Kafka client library (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
@@ -170,7 +171,7 @@ jobs:
             -S "librdkafka-${RDKAFKA_VERSION}" -B rdkafka-build \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$(cygpath -m /mingw64)" \
             -DRDKAFKA_BUILD_STATIC=OFF -DRDKAFKA_BUILD_EXAMPLES=OFF -DRDKAFKA_BUILD_TESTS=OFF \
-            -DWITHOUT_WIN32_CONFIG=OFF -DWITH_CURL=ON -DWITH_PLUGINS=OFF \
+            -DWITHOUT_WIN32_CONFIG=OFF -DWITH_CURL=ON -DWITH_LIBDL=ON -DWITH_PLUGINS=ON \
             -DWITH_SASL=ON -DWITH_SSL=ON -DWITH_ZLIB=ON -DWITH_ZSTD=ON
           cmake --build rdkafka-build
           cmake --install rdkafka-build
@@ -385,6 +386,12 @@ jobs:
             OPENSSL="$(brew --prefix openssl)/bin/openssl" bash .github/scripts/pq_smoke.sh "$B" "$T/data" "$T" 54329 || { cat "$T/server.log"; exit 1; }
           fi
           "$B/pg_ctl" -D "$T/data" -m fast -w stop
+          # pg_pool connection pooler: logins, TLS, transaction pooling
+          if [ "$(uname -s)" = "Linux" ]; then
+            OPENSSL="$OSSLROOT/bin/openssl" OPENSSL_LIBDIR="$OSSLROOT/lib" bash .github/scripts/pool_smoke.sh "$B" "$T/pool" 54339
+          else
+            OPENSSL="$(brew --prefix openssl)/bin/openssl" bash .github/scripts/pool_smoke.sh "$B" "$T/pool" 54339
+          fi
           # pg_install: packages, removal, conflicts.  On Linux also libraries
           # built for stock PostgreSQL 19 (from apt.postgresql.org).
           PG19_CONFIG=""
@@ -520,6 +527,7 @@ jobs:
           PATH="$PATH:/usr/bin" OPENSSL=/mingw64/bin/openssl.exe /usr/bin/bash .github/scripts/pq_smoke.sh "$B" "$T/data" localhost 54329 \
             || { /usr/bin/cat "$T/server.log"; exit 1; }
           "$B/pg_ctl.exe" -D "$T/data" -m fast -w stop
+          PATH="$PATH:/usr/bin" OPENSSL=/mingw64/bin/openssl.exe /usr/bin/bash .github/scripts/pool_smoke.sh "$B" "$T/pool" 54339
           # pg_install (without building a C extension: PGXS is not tested on Windows)
           PATH="$PATH:/usr/bin" SKIP_BUILD=1 PGUSER=ci /usr/bin/bash src/bin/pg_install/test/test_pg_install.sh "$B" "$T/pgi"
 

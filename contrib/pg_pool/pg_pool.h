@@ -3,13 +3,13 @@
  * pg_pool.h
  *	  Shared declarations for the pg_pool extension.
  *
- *	  Provides a built-in connection pooler as a background worker that
- *	  proxies the PostgreSQL wire protocol between clients and
- *	  pre-established backend connections.  For transaction-level pooling,
- *	  the backend is released back to the pool on ReadyForQuery with 'I'
- *	  (idle) status.
+ *	  pg_pool runs a connection proxy in a background worker.  Clients
+ *	  connect to pg_pool.port and authenticate against the server's own
+ *	  pg_hba.conf and role passwords; their queries run on a small number
+ *	  of server connections that are shared per database and role, either
+ *	  for a whole session or for one transaction at a time.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025-2026, AlohaDB
  *
  * contrib/pg_pool/pg_pool.h
  *
@@ -21,42 +21,60 @@
 
 #include "postgres.h"
 #include "fmgr.h"
+#include "storage/lwlock.h"
 
-/*
- * Maximum number of named pools tracked in shared memory.
- */
+/* Pools shown by pool_status() */
 #define POOL_MAX_POOLS		64
 
-/*
- * Maximum length (including NUL) for a pool name.
- */
-#define POOL_MAX_NAME_LEN	64
+/* Maximum length (including NUL) of a pool name, "database/role" */
+#define POOL_MAX_NAME_LEN	128
+
+/* Pool modes */
+#define POOL_MODE_SESSION		0
+#define POOL_MODE_TRANSACTION	1
 
 /*
- * Per-pool statistics, stored in shared memory.
+ * Per-pool statistics in shared memory.  The proxy owns every field except
+ * total_served, which pool_reset() may also clear; the proxy adds to it.
  */
 typedef struct PoolEntry
 {
-	char	name[POOL_MAX_NAME_LEN];
-	int		active;
-	int		idle;
-	int		waiting;
-	int64	total_served;
-	int		pool_size;
+	char		name[POOL_MAX_NAME_LEN];	/* empty when the slot is free */
+	int			active;			/* server connections serving a client */
+	int			idle;			/* server connections waiting in the pool */
+	int			waiting;		/* clients waiting for a server connection */
+	int			clients;		/* clients connected to this pool */
+	int64		total_served;	/* transactions (or sessions) served */
+	int			pool_size;
 } PoolEntry;
 
-/*
- * Top-level shared memory state for the connection pooler.
- */
 typedef struct PoolSharedState
 {
 	LWLock	   *lock;
-	int			num_pools;
+	int			num_pools;		/* slots in use are below this index */
 	PoolEntry	pools[POOL_MAX_POOLS];
 	int			pool_port;
 	int			pool_size;
-	bool		running;
+	bool		running;		/* the proxy is accepting connections */
+	int			clients;		/* client connections, all pools */
+	int			servers;		/* server connections, all pools */
 } PoolSharedState;
+
+/* Settings (pg_pool.c) */
+extern int	pool_port_guc;
+extern int	pool_size_guc;
+extern int	pool_mode_guc;
+extern int	pool_max_clients_guc;
+extern int	pool_idle_timeout_guc;
+extern int	pool_wait_timeout_guc;
+extern bool pool_tls_guc;
+extern char *pool_listen_addresses_guc;
+extern char *pool_server_host_guc;
+
+extern PoolSharedState *pool_shared;
+
+/* The proxy (pool_proxy.c) */
+extern void pool_proxy_run(void);
 
 /* Background worker entry point (exported for postmaster) */
 extern PGDLLEXPORT void pool_main(Datum main_arg);

@@ -94,6 +94,42 @@ static List *parsed_ident_lines = NIL;
 static MemoryContext parsed_ident_context = NULL;
 
 /*
+ * The parsed files live in children of PostmasterContext.  A child process
+ * that deletes PostmasterContext and later calls load_hba() or load_ident()
+ * (a background worker, say) must not find pointers to the deleted contexts,
+ * so they are forgotten whenever their context goes away.
+ */
+static void
+forget_parsed_hba(void *arg)
+{
+	if (parsed_hba_context == (MemoryContext) arg)
+	{
+		parsed_hba_context = NULL;
+		parsed_hba_lines = NIL;
+	}
+}
+
+static void
+forget_parsed_ident(void *arg)
+{
+	if (parsed_ident_context == (MemoryContext) arg)
+	{
+		parsed_ident_context = NULL;
+		parsed_ident_lines = NIL;
+	}
+}
+
+static void
+register_forget(MemoryContext cxt, MemoryContextCallbackFunction func)
+{
+	MemoryContextCallback *cb = MemoryContextAlloc(cxt, sizeof(MemoryContextCallback));
+
+	cb->func = func;
+	cb->arg = cxt;
+	MemoryContextRegisterResetCallback(cxt, cb);
+}
+
+/*
  * The following character array represents the names of the authentication
  * methods that are supported by PostgreSQL.
  *
@@ -2473,6 +2509,7 @@ load_hba(void)
 	hbacxt = AllocSetContextCreate(PostmasterContext,
 								   "hba parser context",
 								   ALLOCSET_SMALL_SIZES);
+	register_forget(hbacxt, forget_parsed_hba);
 	oldcxt = MemoryContextSwitchTo(hbacxt);
 	foreach(line, hba_lines)
 	{
@@ -2869,6 +2906,7 @@ load_ident(void)
 	ident_context = AllocSetContextCreate(PostmasterContext,
 										  "ident parser context",
 										  ALLOCSET_SMALL_SIZES);
+	register_forget(ident_context, forget_parsed_ident);
 	oldcxt = MemoryContextSwitchTo(ident_context);
 	foreach(line_cell, ident_lines)
 	{

@@ -1365,17 +1365,20 @@ SELECT * FROM rebalance_shards();
 
 **Use case:** Scale a large table across multiple nodes by sharding on a distribution key.
 
-### `pg_pool` — Built-in connection pooling (preview)
+### `pg_pool` — Built-in connection pooling
 
-Connection pool settings, status and reset controls in shared memory. **The connection proxy itself is not implemented yet:** the background worker starts but does not open `pg_pool.port`, so clients cannot connect through it. Until it is, pool connections in the application or the client driver (see the [pooling how-to guide](docs/howto/pooling-and-scale-to-zero.md)).
+A connection pooler inside the server (`shared_preload_libraries = 'pg_pool'`, restart). Clients connect to `pg_pool.port` (default 6432; TCP at `listen_addresses` and a Unix socket next to the server's) and run their queries on at most `pg_pool.size` server connections per database and role. In `transaction` mode (`pg_pool.mode`, the default) a server connection serves a client for one transaction at a time; in `session` mode for the whole session, reset with `DISCARD ALL` afterwards.
+
+Clients are checked against the server's own `pg_hba.conf` and role passwords (`scram-sha-256` with channel binding, `password`, `trust`, `peer`), with TLS from the server's `ssl_*` settings. After a SCRAM login `pg_pool` logs in to the server as the same role with the client's SCRAM keys, never storing the password. In transaction mode it keeps each client's reported settings (`application_name`, `TimeZone`, `search_path`, ...) across server connections, keeps a client that uses named prepared statements or `LISTEN` on its own server connection, and forwards cancel requests. See the [pooling guide](docs/howto/pooling-and-scale-to-zero.md) for setup and for what transaction mode does not keep.
 
 ```sql
 CREATE EXTENSION pg_pool;
-SELECT * FROM pool_status();
-SELECT pool_reset();
+SELECT * FROM pool_status();    -- pool_name, active/idle server connections, waiting and connected clients, total_served
+SELECT * FROM pool_settings();
+SELECT pool_reset('app/web');
 ```
 
-**Use case:** Planned: handle many short-lived client connections without a separate pooler.
+**Use case:** Serve thousands of short-lived or idle client connections (web workers, serverless functions) with a few dozen server connections, without running a separate pooler.
 
 ### `pg_scale` — Scale-to-zero management
 
