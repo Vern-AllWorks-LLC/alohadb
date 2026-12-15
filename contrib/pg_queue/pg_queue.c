@@ -23,5 +23,5 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_queue",
-					.version = "1.0"
+					.version = "1.1"
 );

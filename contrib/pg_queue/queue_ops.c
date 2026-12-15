@@ -21,6 +21,7 @@
 
 #include "postgres.h"
 
+#include "access/xact.h"
 #include "executor/spi.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -52,6 +53,7 @@ PG_FUNCTION_INFO_V1(queue_stats);
 PG_FUNCTION_INFO_V1(queue_subscribe);
 PG_FUNCTION_INFO_V1(queue_poll);
 PG_FUNCTION_INFO_V1(queue_commit_offset);
+PG_FUNCTION_INFO_V1(queue_purge_expired);
 
 
 /* ----------------------------------------------------------------
@@ -359,6 +361,71 @@ queue_send_batch(PG_FUNCTION_ARGS)
  *   RETURNS TABLE(msg_id bigint, body jsonb,
  *                 headers jsonb, delivery_count int)
  * ---------------------------------------------------------------- */
+/*
+ * Delete messages older than their queue's retention_period (all queues
+ * when qname is NULL), at most "limit" rows per call so that a large
+ * backlog is removed in steps.  Needs an SPI connection.  Returns the
+ * number of deleted messages.
+ */
+static uint64
+queue_delete_expired(const char *qname, int limit)
+{
+	StringInfoData sql;
+	int			ret;
+
+	initStringInfo(&sql);
+	appendStringInfo(&sql,
+					 "DELETE FROM %s WHERE msg_id IN ("
+					 "  SELECT m.msg_id FROM %s m JOIN %s q ON q.name = m.queue_name"
+					 "  WHERE m.created_at < now() - q.retention_period%s%s"
+					 "  ORDER BY m.msg_id LIMIT %d"
+					 "  FOR UPDATE OF m SKIP LOCKED)",
+					 QUEUE_TABLE_MESSAGES,
+					 QUEUE_TABLE_MESSAGES, QUEUE_TABLE_QUEUES,
+					 qname ? " AND m.queue_name = " : "",
+					 qname ? quote_literal_cstr(qname) : "",
+					 limit);
+	ret = SPI_execute(sql.data, false, 0);
+	if (ret != SPI_OK_DELETE)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("pg_queue: failed to delete expired messages")));
+	pfree(sql.data);
+	return SPI_processed;
+}
+
+/* ----------------------------------------------------------------
+ * queue_purge_expired
+ *
+ * Delete messages older than the queue's retention_period, for one
+ * queue or (NULL) all queues.  queue_receive also does this for its
+ * queue, at most 1000 messages per call; schedule this function for
+ * queues that are not read regularly.
+ *
+ * SQL signature:
+ *   queue_purge_expired(queue_name text DEFAULT NULL) RETURNS bigint
+ * ---------------------------------------------------------------- */
+Datum
+queue_purge_expired(PG_FUNCTION_ARGS)
+{
+	char	   *qname = PG_ARGISNULL(0) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(0));
+	uint64		total = 0;
+	uint64		n;
+
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	do
+	{
+		n = queue_delete_expired(qname, 10000);
+		total += n;
+		CommandCounterIncrement();
+	} while (n > 0);
+	PopActiveSnapshot();
+	SPI_finish();
+
+	PG_RETURN_INT64((int64) total);
+}
+
 Datum
 queue_receive(PG_FUNCTION_ARGS)
 {
@@ -388,8 +455,15 @@ queue_receive(PG_FUNCTION_ARGS)
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
 
+	/* Enforce the queue's retention_period (bounded work per call) */
+	(void) queue_delete_expired(qname_cstr, 1000);
+	CommandCounterIncrement();
+
 	/*
-	 * Step 1: Lock and fetch ready messages.
+	 * Step 1: Lock and fetch messages that are ready, or that were
+	 * delivered but not acknowledged before their visibility timeout ran
+	 * out (a lease that expired: the message is delivered again, as in
+	 * message queues since the 1990s; leases: Gray & Cheriton, 1989).
 	 *
 	 * We use a CTE to atomically SELECT + UPDATE: the CTE selects the
 	 * candidate rows with FOR UPDATE SKIP LOCKED, and the outer UPDATE
@@ -400,7 +474,7 @@ queue_receive(PG_FUNCTION_ARGS)
 					 "WITH candidates AS ("
 					 "  SELECT msg_id FROM %s"
 					 "  WHERE queue_name = %s"
-					 "    AND status = '%s'"
+					 "    AND status IN ('%s', '%s')"
 					 "    AND visible_after <= now()"
 					 "  ORDER BY msg_id"
 					 "  FOR UPDATE SKIP LOCKED"
@@ -418,6 +492,7 @@ queue_receive(PG_FUNCTION_ARGS)
 					 QUEUE_TABLE_MESSAGES,
 					 quote_literal_cstr(qname_cstr),
 					 QUEUE_STATUS_READY,
+					 QUEUE_STATUS_DELIVERED,
 					 batch_size,
 					 QUEUE_TABLE_MESSAGES,
 					 QUEUE_STATUS_DELIVERED,
