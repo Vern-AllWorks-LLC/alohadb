@@ -176,13 +176,15 @@ SELECT model_rollback('churn');
 
 ### AlohaDB Pro — LLM document extraction, agent memory, natural language to SQL
 
-Licensed add-on extensions, installed into AlohaDB with a licence key (offline check; nothing is sent anywhere). Licences and documentation: info@vernallworks.com.
+Licensed extensions, **included in the AlohaDB packages since 22.2** (every platform) and switched on by a licence key, checked offline: the database server never contacts anyone. A free 30-day trial key, purchases and keys: https://vernallworks.com/account/ (questions: info@vernallworks.com). Their source is not part of this repository; the packages include their licence terms as `share/LICENSE-ALOHADB-PRO.txt`.
 
 | Extension | What it does |
 |---|---|
 | `pg_docextract` | reads documents (PDF, Word, Excel, PowerPoint, legacy Office, OpenDocument, HTML, text, CSV, images) and has an LLM enter their data into your tables: the JSON schema is generated from the tables' columns, child tables are filled per parent row, long documents are split, processed documents are archived outside the database |
 | `pg_agentmem` | long-term memory for AI agents: memories from conversations, hybrid recall (vector, keyword, entity graph, recency, importance), time versions, tenant-bound roles |
 | `pg_nl2sql` | natural language to SQL, and `pg_llm_complete()` for LLM calls from SQL |
+
+Install a key by saving it as `alohadb_pro.license` in the data directory (or set `alohadb_pro.license_key`, superuser-only); it is re-read within a minute. `SELECT nl2sql_license()` (or `agentmem_license()`, `docextract_license()`) shows the status (`none`, `valid`, `expiring`, `expired`), the kind (`trial` or `licence`), `days_left` and the licensed features, never the key. Without a key the extensions can be created, but their functions raise an error that says a licence is needed. **Expiry:** the Pro functions stop working on the expiry date of the key; sessions that use them are warned 14, 7 and 1 day(s) before (also in the server log). Data is never touched: tables filled by `pg_docextract` and memories stored by `pg_agentmem` stay readable with plain SQL.
 
 `pg_agentmem` and `pg_nl2sql` were part of AlohaDB up to 21.10 (those releases remain available under the MIT licence). The `alohadb-pro` Python and `@alohadb/pro` TypeScript packages add `memory` and `extract` to the client SDKs and provide the MCP server.
 
@@ -1904,6 +1906,17 @@ pg_alohadb_convert_db -U postgres                     # every database (or -d DB
 **Tip:** Application code that calls renamed functions (for example `alohadb_vault_fetch()`) or sets renamed settings needs the same conversion; run `pg_alohadb_convert_sql` over it. A dump taken from 20.x can be converted with `pg_alohadb_convert_sql` and restored into 21.
 
 ## Release notes
+
+### 22.2.0 — December 2026
+
+**Raft failover, a working connection pooler and Kafka/Kinesis consumers, and AlohaDB Pro in every package.** Still based on PostgreSQL **19.0**; no `pg_upgrade` is needed from 22.1. In existing databases run `ALTER EXTENSION pg_pool UPDATE;`, `ALTER EXTENSION pg_kafka UPDATE;` and `ALTER EXTENSION pg_pipeline UPDATE;` (new versions: `pg_pool` 1.2, `pg_kafka` 1.1, `pg_pipeline` 1.1) for each extension you use. 61 bundled extensions (new: `pg_raft`).
+
+- **Automatic failover with Raft** (`replication_mode = 'raft'`, new extension `pg_raft`). Three or more servers elect a leader (pre-vote, persisted terms and votes); the leader takes writes, commits wait for a majority (synchronous replication with `ANY (majority - 1)`), and when it fails or loses its majority another member takes over within a few election timeouts. The WAL is the Raft log: each leadership is a new timeline, so a member that falls behind or diverged rejoins by itself (pg_rewind, or a fresh copy of the leader when that is not possible). Configure `raft_node_id`, `raft_members` (`id=host:port,...`) and `raft_conninfo`; `pg_promote()` is refused in Raft mode; `pg_raft_status()` and the `pg_raft_members` view show the state. Tested with leader crashes and freezes under load without losing an acknowledged commit. Streaming replication without Raft is unchanged. See *Automatic failover with Raft* in the replication guide.
+- **`pg_pool` 1.2 is a working connection pooler.** Clients connect to `pg_pool.port` (TCP and Unix socket) and share server connections per database and role, in transaction (default) or session mode. Authentication follows `pg_hba.conf` (SCRAM-SHA-256 with channel binding, password, trust, peer; the pooler never sees SCRAM passwords), TLS from the server's `ssl_*` settings (also direct TLS), client settings follow the client from connection to connection, and named prepared statements, `PREPARE` and `LISTEN` keep their server connection. Cancel requests, `COPY` and pipelining pass through. New settings `pg_pool.listen_addresses`, `mode`, `max_client_connections`, `wait_timeout`, `idle_timeout`, `tls`, `server_host`; `pool_status()` shows `client_connections`.
+- **`pg_kafka` 1.1: working Kafka and Kinesis consumers.** One long-lived client per Kafka consumer, offsets committed only after the rows are committed (at-least-once), TLS and SASL client settings (settings that load code or run commands are refused); Kinesis streams over the public API with Signature Version 4, per-shard progress and parent shards before their children. JSON payloads become `jsonb`; binary payloads go to `payload_raw`. Consumers back off after errors (1 s doubling to 60 s). Consumer definitions are superuser-only. The packages include the Kafka client library on every platform.
+- **`pg_pipeline` 1.1: pipelines run.** The 1.0 worker never ran a task. Tasks now run in parallel up to `pg_pipeline.max_parallel`, as the role that owns the pipeline, with dependencies, failure handlers, retries and timeouts; `pipeline_cancel()` and `pipeline_drop()`; non-superusers manage only their own pipelines; dependency cycles are refused.
+- **AlohaDB Pro is included in every package** (Linux, macOS and now Windows) and is switched on by a licence key; no separate download. New: **free 30-day trial keys** (https://vernallworks.com/account/trial.php), and monthly or annual licences per server. Expiry is now firm: the Pro functions stop on the expiry date, after warnings 14, 7 and 1 day(s) before (22.1 and earlier kept working for 30 days after it). The licence functions show `kind` and `days_left`.
+- `pg_install`: built-in groups are named consistently on every file system, and `--restore` accepts any extension of a removed group.
 
 ### 22.1.0 — December 2026
 
