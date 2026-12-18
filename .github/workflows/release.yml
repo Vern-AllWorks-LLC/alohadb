@@ -538,7 +538,7 @@ jobs:
           "$B/pg_ctl.exe" -D "$T/data" -l "$T/server.log" -o "-p 54329" -w start || { cat "$T/server.log"; exit 1; }
           if [ "$HAS_PRO" = true ]; then
             "$B/psql.exe" -X -h localhost -p 54329 -U ci -d postgres -v ON_ERROR_STOP=1 -qAt \
-              -c "CREATE EXTENSION pg_nl2sql" -c "SELECT nl2sql_license()->>'status'" | tr -d '\r' | grep -qx none \
+              -c "CREATE EXTENSION pg_nl2sql" -c "SELECT nl2sql_license()->>'status'" | /usr/bin/tr -d '\r' | /usr/bin/grep -qx none \
               || { echo "AlohaDB Pro extension check failed"; exit 1; }
           fi
           "$B/psql.exe" -X -h localhost -p 54329 -U ci -d postgres -v ON_ERROR_STOP=1 \
