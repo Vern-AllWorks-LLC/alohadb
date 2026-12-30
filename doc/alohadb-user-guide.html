@@ -449,27 +449,18 @@ header.doc-header .meta {
   <li>Fedora 38+</li>
 </ul>
 
-<h3>Install from Package (Debian / Ubuntu)</h3>
+<h3>Install from the Prebuilt Package (all Linux distros)</h3>
 
-<pre><code>## Add the AlohaDB repository
-curl -fsSL https://vernallworks.com/repo/alohadb.gpg \
-  | sudo gpg --dearmor -o /usr/share/keyrings/alohadb.gpg
+<p>Download the Linux package for your architecture (<code>x86_64</code> or <code>aarch64</code>) from <a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a>. Packages are self-contained and relocatable: unpack anywhere and run.</p>
 
-echo "deb [signed-by=/usr/share/keyrings/alohadb.gpg] \
-  https://vernallworks.com/repo/apt $(lsb_release -cs) main" \
-  | sudo tee /etc/apt/sources.list.d/alohadb.list
+<pre><code>## Unpack (replace the file name with the one you downloaded)
+tar xzf alohadb-v&lt;version&gt;-linux-x86_64.tar.gz -C /opt
+cd /opt/alohadb-v&lt;version&gt;-linux-x86_64
 
-sudo apt update
-sudo apt install alohadb-20
-
-## Start the service
-sudo systemctl enable --now alohadb</code></pre>
-
-<h3>Install from Package (RHEL / Rocky / Alma)</h3>
-
-<pre><code>sudo dnf install -y https://vernallworks.com/repo/rpm/alohadb-20-repo-el9.rpm
-sudo dnf install -y alohadb-20 alohadb-20-contrib
-sudo systemctl enable --now alohadb-20</code></pre>
+## Create a cluster and start the server
+bin/initdb -D data
+bin/pg_ctl -D data -l server.log start
+bin/psql -d postgres</code></pre>
 
 <h3>Install from Source (all Linux distros)</h3>
 
@@ -578,19 +569,19 @@ sc query alohadb-20</code></pre>
   <li>macOS 15 Sequoia</li>
 </ul>
 
-<h3>Install via Homebrew (Recommended)</h3>
+<h3>Install from the Prebuilt Package (Recommended)</h3>
 
-<pre><code>## Add the AlohaDB tap
-brew tap vernallworks/alohadb https://vernallworks.com/homebrew-alohadb
+<p>Download the macOS package for your Mac (<code>macos-arm64</code> for Apple Silicon, <code>macos-x86_64</code> for Intel) from <a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a>, then:</p>
 
-## Install
-brew install alohadb
+<pre><code>## Unpack (replace the file name with the one you downloaded)
+xattr -d com.apple.quarantine alohadb-v&lt;version&gt;-macos-arm64.tar.gz
+tar xzf alohadb-v&lt;version&gt;-macos-arm64.tar.gz -C ~/Applications
+cd ~/Applications/alohadb-v&lt;version&gt;-macos-arm64
 
-## Start as a service
-brew services start alohadb
-
-## Connect
-psql -U $(whoami) -h localhost alohadb</code></pre>
+## Create a cluster, start the server and connect
+bin/initdb -D data
+bin/pg_ctl -D data -l server.log start
+bin/psql -d postgres</code></pre>
 
 <h3>Install from PKG Installer</h3>
 <ol>
@@ -1688,8 +1679,8 @@ sudo systemctl restart alohadb
 ## Windows:
 net stop alohadb-20 && net start alohadb-20
 
-## macOS:
-brew services restart alohadb</code></pre>
+## macOS (prebuilt package):
+bin/pg_ctl -D data restart</code></pre>
 
 <div class="note">
   <strong>Note</strong>

@@ -347,23 +347,18 @@ def build_guide(doc: GuideDoc):
     # ─────────────────────────────────────────────────
     doc.h1("Installation on Linux")
 
-    doc.h2("Debian / Ubuntu (.deb)")
+    doc.h2("Prebuilt Package (all distros)")
+    doc.para(
+        "Download the Linux package for your architecture (x86_64 or aarch64) from "
+        "https://vernallworks.com/downloads.php. Packages are self-contained and "
+        "relocatable: unpack anywhere and run."
+    )
     doc.code("""\
-# Add AlohaDB repo
-curl -fsSL https://vernallworks.com/repo/gpg.key | sudo gpg --dearmor \\
-  -o /usr/share/keyrings/alohadb.gpg
-
-echo "deb [signed-by=/usr/share/keyrings/alohadb.gpg] \\
-  https://vernallworks.com/repo/apt stable main" \\
-  | sudo tee /etc/apt/sources.list.d/alohadb.list
-
-sudo apt update
-sudo apt install -y alohadb-20""")
-
-    doc.h2("RHEL / Rocky / Alma (.rpm)")
-    doc.code("""\
-sudo dnf install -y https://vernallworks.com/repo/rpm/alohadb-repo.rpm
-sudo dnf install -y alohadb-20""")
+tar xzf alohadb-v<version>-linux-x86_64.tar.gz -C /opt
+cd /opt/alohadb-v<version>-linux-x86_64
+bin/initdb -D data
+bin/pg_ctl -D data -l server.log start
+bin/psql -d postgres""")
 
     doc.h2("Source Build")
     doc.code("""\
@@ -413,10 +408,16 @@ sc start alohadb""")
     # ─────────────────────────────────────────────────
     doc.h1("Installation on macOS")
 
-    doc.h2("Homebrew")
+    doc.h2("Prebuilt Package")
+    doc.para(
+        "Download the macOS package (macos-arm64 for Apple Silicon, macos-x86_64 "
+        "for Intel) from https://vernallworks.com/downloads.php, then:"
+    )
     doc.code("""\
-brew tap vernallworks/alohadb https://vernallworks.com/homebrew-tap
-brew install alohadb@20""")
+tar xzf alohadb-v<version>-macos-arm64.tar.gz -C ~/Applications
+cd ~/Applications/alohadb-v<version>-macos-arm64
+bin/initdb -D data
+bin/pg_ctl -D data -l server.log start""")
 
     doc.h2("PKG Installer")
     doc.para(
