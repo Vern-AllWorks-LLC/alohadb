@@ -15,7 +15,7 @@
  *
  *	  All operations use SPI.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_schema_change/pg_schema_change.c

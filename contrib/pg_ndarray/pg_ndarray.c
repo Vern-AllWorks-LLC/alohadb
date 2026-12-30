@@ -41,7 +41,7 @@
  *	  implemented: sparse fragment / tile-based layouts and
  *	  overlapping-chunk schemes.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_ndarray/pg_ndarray.c

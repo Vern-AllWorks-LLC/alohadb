@@ -7,7 +7,7 @@
  *	  function implementations live in queue_ops.c alongside their
  *	  PG_FUNCTION_INFO_V1 declarations.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_queue/pg_queue.c

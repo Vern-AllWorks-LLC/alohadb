@@ -18,7 +18,7 @@
  *	    pg_gpu_available()
  *	        RETURNS bool
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_gpu/pg_gpu.c

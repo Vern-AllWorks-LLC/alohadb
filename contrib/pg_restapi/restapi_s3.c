@@ -18,7 +18,7 @@
  *	  libcurl is optional at build time (USE_RESTAPI_CURL); without it
  *	  every operation fails with ERRCODE_FEATURE_NOT_SUPPORTED.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_s3.c

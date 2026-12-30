@@ -20,7 +20,7 @@
  *	  The cryptography is OpenSSL's; without OpenSSL, public-key tokens are
  *	  refused.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_jwks.c

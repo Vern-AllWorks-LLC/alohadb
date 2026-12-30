@@ -17,7 +17,7 @@
  *	  information_schema.key_column_usage and
  *	  information_schema.referential_constraints.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_gql/graphql_resolver.c

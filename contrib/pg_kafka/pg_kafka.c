@@ -10,7 +10,7 @@
  *	  numbers) moves on, so a crash can repeat records but never lose
  *	  them.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_kafka/pg_kafka.c

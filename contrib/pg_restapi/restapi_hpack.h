@@ -3,7 +3,7 @@
  * restapi_hpack.h
  *	  Minimal HPACK (RFC 7541) decoder for the pg_restapi HTTP/2 receiver.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_restapi/restapi_hpack.h
  *

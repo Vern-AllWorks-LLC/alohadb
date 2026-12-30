@@ -35,7 +35,7 @@
  *	  from contributors); Snappy is an openly documented LZ77-family
  *	  format (see pq_common.c).
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/parquet_full.c

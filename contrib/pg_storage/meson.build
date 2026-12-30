@@ -1,4 +1,4 @@
-# Copyright (c) 2026, AlohaDB
+# Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
 #
 # SQL-only extension: the storage schema served by pg_restapi at /storage/v1
 # (storage.gc() is implemented in the pg_restapi library).

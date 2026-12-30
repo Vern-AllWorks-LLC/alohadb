@@ -11,7 +11,7 @@
  *	    SPI_connect -> PushActiveSnapshot -> operations ->
  *	    PopActiveSnapshot -> SPI_finish
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_queue/queue_ops.c

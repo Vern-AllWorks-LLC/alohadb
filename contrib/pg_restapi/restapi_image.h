@@ -4,7 +4,7 @@
  *	  Storage API image transformations: parameters, settings, cache
  *	  (restapi_image.c) on top of the codecs in restapi_image_codec.c.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_image.h

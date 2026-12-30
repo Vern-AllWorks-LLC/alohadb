@@ -30,7 +30,7 @@
  *	  from the leader first.  A leader that cannot reach a majority steps down
  *	  the same way (without the rewind).
  *
- * Portions Copyright (c) 2025-2026, AlohaDB
+ * Portions Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *		src/backend/replication/raft/raft.c

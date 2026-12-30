@@ -16,7 +16,7 @@
  *                           fault_probability := 0.1,
  *                           max_operations := 1000);
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * src/test/modules/test_simulation/test_simulation.c
  *

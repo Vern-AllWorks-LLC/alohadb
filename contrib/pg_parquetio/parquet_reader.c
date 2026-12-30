@@ -6,7 +6,7 @@
  *	  Validates Parquet file format and returns file metadata as jsonb.
  *	  Full Parquet reading requires linking against libarrow/libparquet.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/parquet_reader.c

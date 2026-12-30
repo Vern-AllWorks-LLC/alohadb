@@ -11,7 +11,7 @@
  *	  This extension uses its own terminology and API; it is not a
  *	  wire- or API-compatible layer for any other document database.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_nosql/pg_nosql.c

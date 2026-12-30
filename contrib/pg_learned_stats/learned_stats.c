@@ -14,7 +14,7 @@
  * The extension must be loaded via shared_preload_libraries so that it
  * can allocate shared memory and register its background worker.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_learned_stats/learned_stats.c
  *

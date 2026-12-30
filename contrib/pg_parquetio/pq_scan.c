@@ -17,7 +17,7 @@
  *	  statistics prove that no row can satisfy the pushed-down condition;
  *	  all conditions are still checked on every returned row.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_scan.c

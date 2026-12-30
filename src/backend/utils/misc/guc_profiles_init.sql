@@ -10,7 +10,7 @@
  * Alternatively, add the entries below to pg_proc.dat before initdb
  * (see comments at the bottom of this file).
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  */
 
 -- Apply a named configuration profile (oltp, analytics, ai_ml, hybrid).

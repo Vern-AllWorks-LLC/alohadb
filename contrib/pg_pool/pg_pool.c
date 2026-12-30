@@ -4,7 +4,7 @@
  *	  Settings, shared memory, background worker and SQL functions of the
  *	  pg_pool extension.  The proxy itself is in pool_proxy.c.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_pool/pg_pool.c

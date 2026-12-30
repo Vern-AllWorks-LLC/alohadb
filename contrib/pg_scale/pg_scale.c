@@ -10,7 +10,7 @@
  *	  shutdown.  New activity clears the suspended state and the marker.  SQL functions expose status, manual suspend, configuration,
  *	  and activity queries.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_scale/pg_scale.c

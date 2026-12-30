@@ -35,7 +35,7 @@
  * IntervalStyle, TimeZone, search_path, default_transaction_read_only) are
  * carried per client and set on a link when it changes hands.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_pool/pool_proxy.c

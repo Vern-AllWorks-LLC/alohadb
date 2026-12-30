@@ -9,7 +9,7 @@
  *	  Point queries return the minimum counter value across all rows,
  *	  providing an upper-bound estimate of true frequency.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_approx/cms.c

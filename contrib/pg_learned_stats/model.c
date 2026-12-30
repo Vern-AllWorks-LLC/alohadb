@@ -12,7 +12,7 @@
  * XGBoost, no LightGBM.  It is a from-scratch CART-style decision
  * tree builder with squared-error loss and gradient boosting.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_learned_stats/model.c
  *

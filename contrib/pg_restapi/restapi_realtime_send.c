@@ -19,7 +19,7 @@
  *	  find it for broadcast replay; the stored row's id is the meta.id of
  *	  the live broadcast too.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_realtime_send.c

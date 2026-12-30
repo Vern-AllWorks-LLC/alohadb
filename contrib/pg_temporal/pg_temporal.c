@@ -11,7 +11,7 @@
  *	  Uses the trigger+history table approach.  SQL:2011 temporal
  *	  tables are an ISO standard.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_temporal/pg_temporal.c

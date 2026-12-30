@@ -31,7 +31,7 @@
  *	  start, the small shared state (named DSM segment) and the hand-over
  *	  socket protocol.  The event loop side is in restapi_http.c.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_workers.c

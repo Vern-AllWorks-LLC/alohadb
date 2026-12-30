@@ -11,7 +11,7 @@
  *	  pipeline_task_finished(), which retries, skips dependents or
  *	  completes the run.  The bookkeeping is in SQL (pg_pipeline--1.1).
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_pipeline/pg_pipeline.c

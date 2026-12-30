@@ -11,7 +11,7 @@
  *	  (the framing used by older writers), falling back to a bare block.
  *	  BROTLI and LZO are not supported.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_codec.c

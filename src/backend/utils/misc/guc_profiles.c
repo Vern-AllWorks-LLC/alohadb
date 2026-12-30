@@ -16,7 +16,7 @@
  * cores, /dev/nvidia for GPU presence, and sysfs block device attributes
  * to classify storage as NVMe, SSD, or HDD.
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  src/backend/utils/misc/guc_profiles.c

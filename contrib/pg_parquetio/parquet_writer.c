@@ -51,7 +51,7 @@
  *	  compressor is a plain LZ77-style matcher, see pq_common.c).  No
  *	  dictionary, delta, or proprietary encodings are implemented.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/parquet_writer.c

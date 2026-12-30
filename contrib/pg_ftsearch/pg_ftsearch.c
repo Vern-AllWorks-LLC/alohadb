@@ -11,7 +11,7 @@
  *	    search_suggest.c - autocomplete, synonym expansion, text analysis
  *	    search_geo.c     - Haversine distance, nearby search
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_ftsearch/pg_ftsearch.c

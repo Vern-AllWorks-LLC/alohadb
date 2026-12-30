@@ -11,7 +11,7 @@
  *	  last stored record.  A child shard (after a split or merge) is read
  *	  only once its parents are finished, which keeps per-key order.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_kafka/kinesis_consumer.c

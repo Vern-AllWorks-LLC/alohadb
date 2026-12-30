@@ -21,7 +21,7 @@
  *	  Clean-room implementation written from public protocol documentation
  *	  (Broadcast replay) and the requests the JavaScript client sends.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_realtime_replay.c

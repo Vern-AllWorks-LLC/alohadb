@@ -11,7 +11,7 @@
  *	    PUT    -> UPDATE
  *	    DELETE -> DELETE
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/pg_restapi.c

@@ -3,7 +3,7 @@
  * pg_pipeline.h
  *	  Task pipelines (dependency graphs) run by a background worker.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_pipeline/pg_pipeline.h

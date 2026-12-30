@@ -6,7 +6,7 @@
  *	  This file is only compiled when nvcc is available and HAVE_CUDA is
  *	  defined.  It provides the same C API as gpu_cpu_fallback.c.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_gpu/gpu_vector_ops.cu

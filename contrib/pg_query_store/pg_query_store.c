@@ -6,7 +6,7 @@
  *
  * Must be loaded via shared_preload_libraries.
  *
- * Copyright (c) 2025, OpenCAN / AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  *-------------------------------------------------------------------------
  */

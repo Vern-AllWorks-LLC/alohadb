@@ -7,7 +7,7 @@
  *	  pg_model_registry--1.0.sql.  This C file exists only to
  *	  satisfy the PostgreSQL requirement for a MODULE_MAGIC declaration.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_model_registry/pg_model_registry.c

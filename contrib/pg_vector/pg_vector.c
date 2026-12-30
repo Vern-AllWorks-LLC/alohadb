@@ -17,7 +17,7 @@
  *	    Cosine distance:  Salton & McGill, 1983
  *	    Dot product:      standard linear algebra, centuries of prior art
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_vector/pg_vector.c

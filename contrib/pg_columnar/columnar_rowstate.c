@@ -54,7 +54,7 @@
  * snapshot into the chunk groups' bitmaps and removes them, and removes
  * anchors nobody holds a lock on.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_columnar/columnar_rowstate.c

@@ -14,7 +14,7 @@
  *	    m = ceil(-n * ln(p) / (ln(2)^2))
  *	    k = round(m/n * ln(2))
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_approx/bloom_filter.c

@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026, OpenCAN / AlohaDB
+# Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
 
 openssl_dep = dependency('openssl', required: true)
 

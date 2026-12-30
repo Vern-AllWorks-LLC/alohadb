@@ -8,7 +8,7 @@
  *	  without an external TLS library; attempts to use https:// URLs
  *	  will raise an ERROR.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_http/pg_http.h
  *

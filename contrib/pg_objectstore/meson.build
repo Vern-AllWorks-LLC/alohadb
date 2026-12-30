@@ -1,4 +1,4 @@
-# Copyright (c) 2025, AlohaDB
+# Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
 # Requires libcurl for HTTPS (S3/GCS/Azure all require TLS).
 
 curl_dep = dependency('libcurl', required: true)

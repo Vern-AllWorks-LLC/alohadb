@@ -7,7 +7,7 @@
  * key GUC variables based on detected hardware and the selected
  * workload type (oltp, analytics, ai_ml, hybrid).
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  *	  src/include/utils/guc_profiles.h
  *

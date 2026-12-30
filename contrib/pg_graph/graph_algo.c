@@ -8,7 +8,7 @@
  *	  All memory is allocated in the LoadedGraph's private context, so a
  *	  caller frees everything by deleting that context.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_graph/graph_algo.c

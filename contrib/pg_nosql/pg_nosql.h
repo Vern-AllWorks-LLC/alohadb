@@ -8,7 +8,7 @@
  *	  All query optimization is delegated to PostgreSQL's native
  *	  planner via GIN indexes and jsonb_path_ops.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_nosql/pg_nosql.h
  *

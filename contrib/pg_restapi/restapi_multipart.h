@@ -7,7 +7,7 @@
  *	  build it on its own.  The parser never copies or allocates: parts
  *	  point into the caller's buffer.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_restapi/restapi_multipart.h
  *

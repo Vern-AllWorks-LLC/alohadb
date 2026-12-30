@@ -6,7 +6,7 @@
  *	  classification, value conversion, output-path checks, and a
  *	  buffered, atomically-renamed output file.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/export_common.h

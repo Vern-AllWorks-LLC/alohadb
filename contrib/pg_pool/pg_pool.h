@@ -9,7 +9,7 @@
  *	  of server connections that are shared per database and role, either
  *	  for a whole session or for one transaction at a time.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_pool/pg_pool.h
  *

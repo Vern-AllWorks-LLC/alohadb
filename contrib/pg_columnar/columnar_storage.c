@@ -14,7 +14,7 @@
  * page modifications go through GenericXLog, which makes them crash safe
  * (and is a no-op for temporary and unlogged relations).
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_columnar/columnar_storage.c

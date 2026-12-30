@@ -15,7 +15,7 @@
  *
  * The node is parallel aware: participants claim whole stripes.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_columnar/columnar_customscan.c

@@ -4,7 +4,7 @@
  *	  GUC variables and parallel-build entry point of the IVFFlat index
  *	  access method (ported from pgvector; see src/backend/access/ivfflat).
  *
- * Copyright (c) 2025-2026, AlohaDB Project
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * src/include/access/ivfflat_guc.h
  *

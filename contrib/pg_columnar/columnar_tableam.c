@@ -11,7 +11,7 @@
  * bitmap nor by a row_state tombstone visible to the snapshot (see
  * columnar_rowstate.c).
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_columnar/columnar_tableam.c

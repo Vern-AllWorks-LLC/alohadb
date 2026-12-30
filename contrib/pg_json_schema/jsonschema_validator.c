@@ -9,7 +9,7 @@
  *	  exclusiveMaximum, minItems, maxItems, minProperties, maxProperties,
  *	  pattern, enum, const, allOf, anyOf, oneOf, not, $ref.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_json_schema/jsonschema_validator.c

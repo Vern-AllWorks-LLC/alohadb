@@ -19,7 +19,7 @@
  *	  change on every write, so entries never go stale; lookups happen
  *	  only after the request passed the object's access checks.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_image.c

@@ -3,7 +3,7 @@
  * pi_zip.h
  *	  Minimal zip archive reader and writer for pg_install.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * src/bin/pg_install/pi_zip.h
  *

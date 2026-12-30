@@ -9,7 +9,7 @@
  *	  transaction and, once that has committed, commits the next offsets
  *	  to the broker.  Automatic offset commits are off.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_kafka/kafka_consumer.c

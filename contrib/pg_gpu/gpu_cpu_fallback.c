@@ -8,7 +8,7 @@
  *	  on ARM64) wherever possible, mirroring the patterns in
  *	  src/backend/utils/adt/vector.c.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_gpu/gpu_cpu_fallback.c

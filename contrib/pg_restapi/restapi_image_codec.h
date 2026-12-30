@@ -13,7 +13,7 @@
  *	  RESTAPI_IMAGE_STANDALONE (the fuzz harness in fuzz/image_fuzz.c);
  *	  in the server it allocates with palloc in CurrentMemoryContext.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_image_codec.h

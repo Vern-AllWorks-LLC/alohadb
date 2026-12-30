@@ -18,7 +18,7 @@
  *	  and a new list element starts at an entry whose repetition level is
  *	  the list's level.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_decode.c

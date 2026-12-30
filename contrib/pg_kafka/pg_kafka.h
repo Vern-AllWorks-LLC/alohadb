@@ -3,7 +3,7 @@
  * pg_kafka.h
  *	  Inbound streaming consumers (Kafka protocol and Kinesis API).
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_kafka/pg_kafka.h

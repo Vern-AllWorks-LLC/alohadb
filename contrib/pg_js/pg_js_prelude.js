@@ -11,7 +11,7 @@
  *	  Not supported: streams (bodies are buffered), Blob URLs, FormData
  *	  multipart bodies, IDNA host names (use the ASCII/punycode form).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_js/pg_js_prelude.js

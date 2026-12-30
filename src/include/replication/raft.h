@@ -19,7 +19,7 @@
  * persistent term/vote, the RPC handler, and the hooks used by recovery,
  * synchronous replication and the postmaster.
  *
- * Portions Copyright (c) 2025-2026, AlohaDB
+ * Portions Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * src/include/replication/raft.h
  *

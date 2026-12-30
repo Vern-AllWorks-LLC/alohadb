@@ -13,7 +13,7 @@
  *	  Only palloc and StringInfo are used: the file also builds as part
  *	  of the standalone fuzz harness (fuzz/pgrst_fuzz.c).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_pgrst_parse.c

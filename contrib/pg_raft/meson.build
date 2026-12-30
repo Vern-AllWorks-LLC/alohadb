@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026, AlohaDB
+# Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
 
 pg_raft_sources = files(
   'pg_raft.c',

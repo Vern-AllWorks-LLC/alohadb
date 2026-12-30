@@ -3,7 +3,7 @@
  * pg_codefs.h
  *	  AlohaDB CodeFS - virtual filesystem with git-like versioning.
  *
- * Copyright (c) 2026, AlohaDB / OpenCan.ai
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  *-------------------------------------------------------------------------
  */

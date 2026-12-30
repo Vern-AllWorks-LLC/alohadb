@@ -3,7 +3,7 @@
  * pg_schema_change.h
  *	  Header for the pg_schema_change extension.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_schema_change/pg_schema_change.h

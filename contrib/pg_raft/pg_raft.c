@@ -20,7 +20,7 @@
  * The receiving side, the persistent term/vote and everything that touches
  * recovery live in core (src/backend/replication/raft/raft.c).
  *
- * Portions Copyright (c) 2025-2026, AlohaDB
+ * Portions Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_raft/pg_raft.c
  *

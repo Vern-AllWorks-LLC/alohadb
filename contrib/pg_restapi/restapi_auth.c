@@ -21,7 +21,7 @@
  *	  sign-in counters, refresh-token reuse revocations and audit entries
  *	  persist; pg_auth rolls back its own partial work on errors.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_auth.c

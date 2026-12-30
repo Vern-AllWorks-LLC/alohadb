@@ -13,7 +13,7 @@
  *	  Only palloc/pfree are used from the server, so the file can be
  *	  compiled into a standalone fuzz harness (see fuzz/).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_hpack.c

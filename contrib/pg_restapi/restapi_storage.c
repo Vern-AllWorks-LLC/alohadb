@@ -44,7 +44,7 @@
  *	  Not supported: object versioning, S3 protocol, bucket lifecycle and
  *	  analytics/vector buckets.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_storage.c
