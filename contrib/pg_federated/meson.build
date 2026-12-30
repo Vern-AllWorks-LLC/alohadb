@@ -1,4 +1,4 @@
-# Copyright (c) 2025, AlohaDB
+# Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
 
 if not libcurl.found()
   subdir_done()

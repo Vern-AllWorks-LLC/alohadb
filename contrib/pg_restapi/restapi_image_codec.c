@@ -40,7 +40,7 @@
  *	  libjpeg's DCT scaling (1/2, 1/4, 1/8) when the output is small.
  *	  Metadata (EXIF, ICC profiles, text chunks) is not copied.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_image_codec.c

@@ -7,7 +7,7 @@
  * improve cardinality estimates for complex predicate queries and
  * vector similarity searches.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_learned_stats/learned_stats.h
  *

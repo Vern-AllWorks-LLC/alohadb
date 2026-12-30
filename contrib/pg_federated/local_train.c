@@ -22,7 +22,7 @@
  *
  *	  Total weight count = n_features + 1
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_federated/local_train.c

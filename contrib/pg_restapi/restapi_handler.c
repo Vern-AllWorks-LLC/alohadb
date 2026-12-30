@@ -15,7 +15,7 @@
  *	  Table and column names are protected with quote_identifier().
  *	  Literal values are protected with quote_literal_cstr().
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_handler.c

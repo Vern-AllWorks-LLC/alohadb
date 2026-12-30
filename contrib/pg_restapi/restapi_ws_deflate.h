@@ -5,7 +5,7 @@
  *	  negotiation, bounded decompression and compression.  No sockets, no
  *	  SQL: the fuzz harness links this alone.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_restapi/restapi_ws_deflate.h
  *

@@ -11,7 +11,7 @@
  *
  *	  All operations are audited in the pg_vault_audit table.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_vault/pg_vault.c

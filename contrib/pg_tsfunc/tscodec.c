@@ -40,7 +40,7 @@
  *	  bit-exact (NaN payloads, -0.0, infinities, denormals, and
  *	  +/-infinity timestamps included).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_tsfunc/tscodec.c

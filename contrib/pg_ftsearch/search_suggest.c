@@ -11,7 +11,7 @@
  *
  *	  search_analyze: Wraps ts_debug() via SPI to return token analysis.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_ftsearch/search_suggest.c

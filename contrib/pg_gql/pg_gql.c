@@ -8,7 +8,7 @@
  *	  their PG_FUNCTION_INFO_V1 declarations, and the parser lives
  *	  in graphql_parser.c.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_gql/pg_gql.c

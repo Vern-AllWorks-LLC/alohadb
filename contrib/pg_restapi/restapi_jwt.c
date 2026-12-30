@@ -16,7 +16,7 @@
  *	  array) must contain it.  The role comes from the "role" claim and must
  *	  be listed in pg_restapi.jwt_roles.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_jwt.c

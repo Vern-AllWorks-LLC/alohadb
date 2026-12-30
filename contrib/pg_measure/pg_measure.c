@@ -35,7 +35,7 @@
  *	  propagation (GUM Supplement 1) or proprietary interval arithmetic
  *	  is used.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_measure/pg_measure.c

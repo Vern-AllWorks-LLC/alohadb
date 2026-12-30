@@ -1,6 +1,6 @@
 """
 AlohaDB User Guide PDF Generator
-Vern AllWorks LLC | https://www.OpenCan.ai
+Vern AllWorks LLC | https://vernallworks.com
 """
 
 from fpdf import FPDF
@@ -51,7 +51,7 @@ class GuideDoc(FPDF):
             return
         self.set_font(BODY, "B", 8)
         self.set_text_color(*MUTED)
-        self.cell(0, 6, "AlohaDB 20.0 User Guide  |  Vern AllWorks LLC  |  www.OpenCan.ai",
+        self.cell(0, 6, "AlohaDB 20.0 User Guide  |  Vern AllWorks LLC  |  vernallworks.com",
                   new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         self.set_draw_color(*MUTED)
         self.line(self.l_margin, self.get_y(), self.w - self.r_margin, self.get_y())
@@ -115,7 +115,7 @@ class GuideDoc(FPDF):
             ("Release Date", "2026"),
             ("License", "PostgreSQL License"),
             ("Publisher", "Vern AllWorks LLC"),
-            ("Website", "https://www.OpenCan.ai"),
+            ("Website", "https://vernallworks.com"),
         ]
         self.set_font(BODY, "", 9)
         for label, val in info:
@@ -132,7 +132,7 @@ class GuideDoc(FPDF):
         self.set_font(BODY, "", 8)
         self.set_text_color(255, 255, 255)
         self.cell(0, 6,
-                  "Copyright 2026 Vern AllWorks LLC. PostgreSQL License.  www.OpenCan.ai",
+                  "Copyright 2026 Vern AllWorks LLC. PostgreSQL License.  vernallworks.com",
                   align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     # ── typography helpers ────────────────────────────────────────────────────
@@ -290,7 +290,7 @@ def build_guide(doc: GuideDoc):
     )
     doc.para(
         "AlohaDB is distributed by Vern AllWorks LLC under the PostgreSQL License "
-        "(permissive open source). The primary website is https://www.OpenCan.ai."
+        "(permissive open source). The primary website is https://vernallworks.com."
     )
 
     doc.h2("Architecture")
@@ -350,11 +350,11 @@ def build_guide(doc: GuideDoc):
     doc.h2("Debian / Ubuntu (.deb)")
     doc.code("""\
 # Add AlohaDB repo
-curl -fsSL https://www.OpenCan.ai/repo/gpg.key | sudo gpg --dearmor \\
+curl -fsSL https://vernallworks.com/repo/gpg.key | sudo gpg --dearmor \\
   -o /usr/share/keyrings/alohadb.gpg
 
 echo "deb [signed-by=/usr/share/keyrings/alohadb.gpg] \\
-  https://www.OpenCan.ai/repo/apt stable main" \\
+  https://vernallworks.com/repo/apt stable main" \\
   | sudo tee /etc/apt/sources.list.d/alohadb.list
 
 sudo apt update
@@ -362,7 +362,7 @@ sudo apt install -y alohadb-20""")
 
     doc.h2("RHEL / Rocky / Alma (.rpm)")
     doc.code("""\
-sudo dnf install -y https://www.OpenCan.ai/repo/rpm/alohadb-repo.rpm
+sudo dnf install -y https://vernallworks.com/repo/rpm/alohadb-repo.rpm
 sudo dnf install -y alohadb-20""")
 
     doc.h2("Source Build")
@@ -390,7 +390,7 @@ psql -U postgres -c "CREATE EXTENSION pg_geo;" """)
 
     doc.h2("Installer (GUI)")
     doc.para(
-        "Download AlohaDB-20.0-win-x64.exe from https://www.OpenCan.ai/download. "
+        "Download AlohaDB-20.0-win-x64.exe from https://vernallworks.com/downloads.php. "
         "Run as Administrator; the installer configures PostgreSQL 18 as a Windows "
         "service and adds psql to the system PATH."
     )
@@ -415,13 +415,13 @@ sc start alohadb""")
 
     doc.h2("Homebrew")
     doc.code("""\
-brew tap vernallworks/alohadb https://www.OpenCan.ai/homebrew-tap
+brew tap vernallworks/alohadb https://vernallworks.com/homebrew-tap
 brew install alohadb@20""")
 
     doc.h2("PKG Installer")
     doc.para(
         "Download AlohaDB-20.0-macos-arm64.pkg (Apple Silicon) or "
-        "AlohaDB-20.0-macos-x64.pkg (Intel) from https://www.OpenCan.ai/download. "
+        "AlohaDB-20.0-macos-x64.pkg (Intel) from https://vernallworks.com/downloads.php. "
         "Open the PKG and follow the installation wizard."
     )
 
@@ -1158,7 +1158,7 @@ SELECT log_time, message FROM pg_log_file_settings;  -- find log path
     doc.table(["Platform", "Package", "Notes"], dl_rows, [40, 70, 60])
 
     doc.para(
-        "All downloads are available at: https://www.OpenCan.ai/download"
+        "All downloads are available at: https://vernallworks.com/downloads.php"
     )
 
     doc.h2("License")

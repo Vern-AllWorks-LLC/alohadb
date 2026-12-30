@@ -7,7 +7,7 @@
  *	  local files, pg_parquetio.allowed_urls for remote ones), byte-range
  *	  reads, and a per-backend cache of parsed footers.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_io.c

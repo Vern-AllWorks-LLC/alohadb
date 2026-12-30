@@ -8,7 +8,7 @@
  *	  Designed for AI-native development where agents read/write code
  *	  via SQL instead of filesystem calls.
  *
- * Copyright (c) 2026, OpenCan.ai / AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_codefs/pg_codefs.c

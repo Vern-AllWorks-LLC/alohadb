@@ -8,7 +8,7 @@
  *	    - Count-Min Sketch frequency estimation
  *	    - Space-Saving top-K
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_approx/pg_approx.c

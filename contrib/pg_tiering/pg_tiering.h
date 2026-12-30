@@ -11,7 +11,7 @@
  *
  *	  Time-based only -- NO access-frequency heat maps.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_tiering/pg_tiering.h
  *

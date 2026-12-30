@@ -23,7 +23,7 @@
  * range is recorded in aloha_columnar.row_reservation so that unique checks
  * of other backends find the in-progress inserter and wait for it.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_columnar/columnar_writer.c

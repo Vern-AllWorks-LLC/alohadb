@@ -12,7 +12,7 @@
  * "pg_install --remove" to make room; when it is part of the core server
  * (builtin == NULL), the third-party extension cannot be used.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * src/include/common/extension_conflicts.h
  *

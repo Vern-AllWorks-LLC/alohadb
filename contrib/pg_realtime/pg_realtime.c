@@ -8,7 +8,7 @@
  *	  the change as a JSON event, stores it in pg_realtime_events,
  *	  and sends an asynchronous NOTIFY with a summary payload.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_realtime/pg_realtime.c

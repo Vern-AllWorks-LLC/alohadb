@@ -6,7 +6,7 @@
  * See src/include/common/extension_conflicts.h.  Keep the table in sync
  * with the "Third-party extensions" section of README.md.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * src/common/extension_conflicts.c
  *

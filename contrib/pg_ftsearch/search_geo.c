@@ -9,7 +9,7 @@
  *	  search_nearby: Uses SPI to find rows within a given radius,
  *	  computing Haversine distance via SQL, ordered by distance.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_ftsearch/search_geo.c

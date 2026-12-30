@@ -12,7 +12,7 @@
  *	    GET  /weights/<model_name>   - returns JSON {"weights": [...]}
  *	    POST /gradients/<model_name> - accepts JSON with gradients
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_federated/flower_client.c

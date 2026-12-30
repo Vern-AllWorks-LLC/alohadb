@@ -15,7 +15,7 @@
  *	        RETURNS vector[]
  *	    pg_list_models() RETURNS TABLE(...)
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_inference/pg_inference.c

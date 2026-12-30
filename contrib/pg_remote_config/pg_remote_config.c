@@ -8,7 +8,7 @@
  *	  on SIGHUP (pg_reload_conf).  The management server pushes
  *	  real-time changes via standard libpq connections.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_remote_config/pg_remote_config.c

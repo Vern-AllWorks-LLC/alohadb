@@ -18,7 +18,7 @@
  *	    N    = estimated total documents (default 1000)
  *	    n    = estimated matching documents (default 10)
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_ftsearch/search_bm25.c

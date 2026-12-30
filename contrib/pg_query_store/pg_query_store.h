@@ -3,7 +3,7 @@
  * pg_query_store.h
  *		AlohaDB Query Store - shared memory query tracking
  *
- * Copyright (c) 2025, OpenCAN / AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  *-------------------------------------------------------------------------
  */

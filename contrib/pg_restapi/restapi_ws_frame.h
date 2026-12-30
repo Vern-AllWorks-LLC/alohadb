@@ -4,7 +4,7 @@
  *	  WebSocket (RFC 6455) frame parsing and message reassembly for
  *	  pg_restapi.  No sockets, no SQL: the fuzz harness links this alone.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_restapi/restapi_ws_frame.h
  *

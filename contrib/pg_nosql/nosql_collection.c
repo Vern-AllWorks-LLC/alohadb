@@ -10,7 +10,7 @@
  *	  A GIN index with jsonb_path_ops is automatically created on
  *	  the data column so that containment queries (@>) use the index.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_nosql/nosql_collection.c

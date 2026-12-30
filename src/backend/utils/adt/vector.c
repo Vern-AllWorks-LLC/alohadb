@@ -8,7 +8,7 @@
  *	  L2, cosine, inner product, and L1 distance computations with
  *	  SIMD acceleration on x86-64 (SSE2/AVX2) and ARM64 (NEON).
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  src/backend/utils/adt/vector.c

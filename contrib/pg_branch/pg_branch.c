@@ -11,7 +11,7 @@
  *	  support reflinks (e.g., XFS, Btrfs, APFS), the copy is
  *	  near-instantaneous via copy-on-write semantics.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_branch/pg_branch.c

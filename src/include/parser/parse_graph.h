@@ -7,7 +7,7 @@
  * This module provides GRAPH_TABLE rewrite support, transforming graph
  * pattern matching queries into equivalent recursive CTE queries.
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
  *
  * src/include/parser/parse_graph.h

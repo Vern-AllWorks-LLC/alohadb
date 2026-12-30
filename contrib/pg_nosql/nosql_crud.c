@@ -7,7 +7,7 @@
  *	  collection tables.  Table names are sanitized with
  *	  quote_identifier() to prevent SQL injection.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_nosql/nosql_crud.c

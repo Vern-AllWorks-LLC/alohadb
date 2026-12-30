@@ -11,7 +11,7 @@
  *	  archives old versions to compressed files on disk, offloads
  *	  large binaries, enforces retention, cleans expired locks.
  *
- * Copyright (c) 2026, OpenCan.ai / AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_codefs/pg_codefs_worker.c

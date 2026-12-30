@@ -8,7 +8,7 @@
  *	  send/receive, consumer groups with offset tracking, and standard
  *	  ack/nack message lifecycle management.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_queue/pg_queue.h
  *

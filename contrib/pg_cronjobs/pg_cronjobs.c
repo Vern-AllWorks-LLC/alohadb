@@ -13,7 +13,7 @@
  *	  Prior art: the Unix cron daemon (Version 7 Unix, 1979) runs each
  *	  user's entries with that user's privileges.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_cronjobs/pg_cronjobs.c

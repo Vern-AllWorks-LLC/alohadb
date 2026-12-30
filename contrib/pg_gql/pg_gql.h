@@ -8,7 +8,7 @@
  *	  via information_schema, and a resolver that translates GraphQL
  *	  queries and mutations into SQL executed through SPI.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_gql/pg_gql.h
  *

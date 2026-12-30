@@ -5,7 +5,7 @@
 #
 # Usage: generate.py SRCDIR OUTDIR
 #
-# Copyright (c) 2026, AlohaDB
+# Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
 
 import json
 import os

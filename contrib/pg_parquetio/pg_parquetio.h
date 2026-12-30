@@ -3,7 +3,7 @@
  * pg_parquetio.h
  *	  Header for the pg_parquetio extension.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pg_parquetio.h

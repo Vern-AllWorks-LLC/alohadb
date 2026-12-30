@@ -34,7 +34,7 @@
  * happened to them later).  columnar_hidden_rewrite_xid() detects that case
  * and the readers below then additionally consider rows with xmin = V.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_columnar/columnar_metadata.c

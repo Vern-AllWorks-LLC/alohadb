@@ -24,7 +24,7 @@
  *	    pg_federated.fl_learning_rate  - learning rate for local training
  *	    pg_federated.fl_batch_size     - mini-batch size for local training
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_federated/pg_federated.c

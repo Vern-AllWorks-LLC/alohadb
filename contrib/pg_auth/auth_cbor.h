@@ -3,7 +3,7 @@
  * auth_cbor.h
  *	  A small, strict CBOR (RFC 8949) decoder for WebAuthn data.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_auth/auth_cbor.h

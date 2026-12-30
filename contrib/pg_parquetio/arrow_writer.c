@@ -43,7 +43,7 @@
  *	  specifications under the Apache License 2.0 (express patent grant
  *	  from contributors).  Only the published layouts are produced here.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/arrow_writer.c

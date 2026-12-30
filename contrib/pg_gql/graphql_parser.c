@@ -14,7 +14,7 @@
  *	  The parser produces a tree of GqlNode structs allocated in
  *	  CurrentMemoryContext.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_gql/graphql_parser.c

@@ -10,7 +10,7 @@
  *	  All query optimization is delegated entirely to PostgreSQL's
  *	  native query planner.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_nosql/nosql_query.c

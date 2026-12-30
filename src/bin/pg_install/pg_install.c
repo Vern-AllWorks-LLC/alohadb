@@ -16,7 +16,7 @@
  * extensions (built-in or third-party) are kept in
  * <sharedir>/pg_install/removed until they are restored or deleted.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * src/bin/pg_install/pg_install.c
  *

@@ -53,7 +53,7 @@
  *	  of roles with SELECT on the table, without row data (no RLS, filters
  *	  ignored): see deliver_truncate().
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_realtime_cdc.c

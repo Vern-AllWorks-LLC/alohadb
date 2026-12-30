@@ -2,7 +2,7 @@
 #
 # Makefile for src/bin/pg_install
 #
-# Copyright (c) 2026, AlohaDB
+# Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
 #
 # src/bin/pg_install/Makefile
 #

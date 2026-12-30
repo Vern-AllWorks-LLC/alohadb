@@ -9,7 +9,7 @@
  *	  plus an optional OTLP trace receiver: OTLP/HTTP at /v1/traces and,
  *	  on pg_restapi.otlp_grpc_port, OTLP/gRPC over cleartext HTTP/2.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_restapi/pg_restapi.h
  *

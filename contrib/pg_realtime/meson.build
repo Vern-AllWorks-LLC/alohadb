@@ -1,4 +1,4 @@
-# Copyright (c) 2025, AlohaDB
+# Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
 pg_realtime_sources = files('pg_realtime.c')
 if host_system == 'windows'
   pg_realtime_sources += rc_lib_gen.process(win32ver_rc, extra_args: [

@@ -3,7 +3,7 @@
  * pg_graph.h
  *	  Shared declarations for the pg_graph extension.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_graph/pg_graph.h

@@ -8,7 +8,7 @@
  *	  the implementations live in gpu_vector_ops.cu; otherwise the
  *	  CPU-only fallback in gpu_cpu_fallback.c is linked instead.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_gpu/gpu_vector_ops.h
  *

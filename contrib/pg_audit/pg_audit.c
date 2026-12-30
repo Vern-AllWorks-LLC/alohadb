@@ -13,7 +13,7 @@
  *
  *	  Encryption follows NIST AES-256-GCM (SP 800-38D, 2007).
  *
- * Copyright (c) 2025-2026, OpenCAN / AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_audit/pg_audit.c

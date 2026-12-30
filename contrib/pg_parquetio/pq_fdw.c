@@ -17,7 +17,7 @@
  *
  *	  Built from the PostgreSQL foreign data wrapper API documentation.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_fdw.c

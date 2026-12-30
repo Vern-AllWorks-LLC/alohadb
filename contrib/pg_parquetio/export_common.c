@@ -11,7 +11,7 @@
  *	  - an output file that is written under a temporary name and renamed
  *	    into place only when the export completes
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/export_common.c

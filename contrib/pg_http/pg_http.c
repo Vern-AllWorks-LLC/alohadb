@@ -8,7 +8,7 @@
  *	  registration, and shared state.  The actual HTTP functions
  *	  are implemented in http_client.c.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_http/pg_http.c

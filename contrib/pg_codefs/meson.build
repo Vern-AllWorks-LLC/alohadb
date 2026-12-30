@@ -1,4 +1,4 @@
-# Copyright (c) 2026, AlohaDB / OpenCan.ai
+# Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
 
 openssl_dep = dependency('openssl', required: true)
 zlib_dep = dependency('zlib', required: true)

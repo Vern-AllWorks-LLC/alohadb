@@ -29,7 +29,7 @@
  *	  an untyped libpq parameter), and json_agg() building the response in
  *	  the database.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_postgrest.c

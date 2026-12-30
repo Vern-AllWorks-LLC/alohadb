@@ -7,7 +7,7 @@
  * All simulation randomness derives from a single seed, enabling
  * deterministic replay of any failure scenario.
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * src/test/modules/test_simulation/sim_prng.c
  *

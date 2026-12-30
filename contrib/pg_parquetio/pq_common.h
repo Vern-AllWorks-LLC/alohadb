@@ -5,7 +5,7 @@
  *	  Thrift compact-protocol encoding/decoding, Snappy block
  *	  compression/decompression, and Parquet format constants.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_common.h

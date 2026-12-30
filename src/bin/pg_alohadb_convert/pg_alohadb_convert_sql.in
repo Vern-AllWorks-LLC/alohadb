@@ -18,7 +18,7 @@
 # left alone unless their names start with one of those names.  Review the
 # report (or the diff against FILE.bak) before using the result.
 #
-# Copyright (c) 2026, AlohaDB
+# Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
 #
 # src/bin/pg_alohadb_convert/pg_alohadb_convert_sql
 #

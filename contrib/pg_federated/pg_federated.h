@@ -7,7 +7,7 @@
  *	  database and only model gradient updates are transmitted to a
  *	  Flower aggregation server via HTTP REST.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_federated/pg_federated.h
  *

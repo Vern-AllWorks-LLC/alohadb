@@ -9,7 +9,7 @@
  *	  arrow_ipc_stream; version 1.2), and the typed Parquet reader with
  *	  the parquetio foreign data wrapper (version 1.4, pq_*.c).
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pg_parquetio.c

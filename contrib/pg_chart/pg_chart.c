@@ -7,7 +7,7 @@
  *    from arbitrary SELECT statements. No external dependencies.
  *    Output follows the W3C SVG standard.
  *
- * Copyright (c) 2026, OpenCAN / AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *    contrib/pg_chart/pg_chart.c

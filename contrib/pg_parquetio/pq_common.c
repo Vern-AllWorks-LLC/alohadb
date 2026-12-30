@@ -15,7 +15,7 @@
  *	  long-expired prior art).  It emits only literal and 2-byte-offset copy
  *	  elements, which every conforming Snappy decoder accepts.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_common.c

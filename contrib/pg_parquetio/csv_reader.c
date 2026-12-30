@@ -5,7 +5,7 @@
  *
  *	  Reads CSV files and returns each row as a jsonb object.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/csv_reader.c

@@ -36,7 +36,7 @@
  *	  Built with -DRESTAPI_H2_FUZZ, the socket functions are left out and
  *	  the frame parser can be driven by the fuzz harness in fuzz/.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_grpc.c
