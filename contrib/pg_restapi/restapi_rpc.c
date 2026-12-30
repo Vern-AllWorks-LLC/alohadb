@@ -35,7 +35,7 @@
  *	       pg_restapi.default_role; with neither -> 403.
  *	  Requests never run as a superuser role.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_rpc.c

@@ -7,7 +7,7 @@
  *	  worker periodically evaluates registered cron jobs and executes
  *	  their SQL commands when the schedule matches.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_cronjobs/pg_cronjobs.h
  *

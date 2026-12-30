@@ -4,7 +4,7 @@
  *	  Minimal S3 client (AWS Signature Version 4 over libcurl) for the
  *	  Storage API's "s3" byte backend.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_s3.h

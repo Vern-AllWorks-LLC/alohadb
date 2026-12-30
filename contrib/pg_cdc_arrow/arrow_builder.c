@@ -8,7 +8,7 @@
  * maintains a validity bitmap and a data buffer (plus offsets for
  * variable-length types).
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_cdc_arrow/arrow_builder.c

@@ -33,7 +33,7 @@
  *	  worker 0 alone serves Realtime, OTLP/gRPC and the periodic jobs, and
  *	  receives the WebSocket connections the others accept.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_http.c

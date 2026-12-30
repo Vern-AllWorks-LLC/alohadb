@@ -20,7 +20,7 @@
  *	  foreign server whose options and user mapping supply remote access
  *	  settings), credential, region, url_style, endpoint (superuser only).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_functions.c

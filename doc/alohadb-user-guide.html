@@ -380,7 +380,7 @@ header.doc-header .meta {
   <div class="meta">
     Version 20.0 &nbsp;&bull;&nbsp;
     Published by Vern AllWorks LLC &nbsp;&bull;&nbsp;
-    <a href="https://www.OpenCan.ai" style="color:rgba(255,255,255,0.75)">https://www.OpenCan.ai</a>
+    <a href="https://vernallworks.com" style="color:rgba(255,255,255,0.75)">https://vernallworks.com</a>
     <br>
     <span class="platform-badges" style="margin-top:10px;display:block">
       <span>Windows</span><span>Linux</span><span>macOS</span>
@@ -452,11 +452,11 @@ header.doc-header .meta {
 <h3>Install from Package (Debian / Ubuntu)</h3>
 
 <pre><code>## Add the AlohaDB repository
-curl -fsSL https://www.OpenCan.ai/repo/alohadb.gpg \
+curl -fsSL https://vernallworks.com/repo/alohadb.gpg \
   | sudo gpg --dearmor -o /usr/share/keyrings/alohadb.gpg
 
 echo "deb [signed-by=/usr/share/keyrings/alohadb.gpg] \
-  https://www.OpenCan.ai/repo/apt $(lsb_release -cs) main" \
+  https://vernallworks.com/repo/apt $(lsb_release -cs) main" \
   | sudo tee /etc/apt/sources.list.d/alohadb.list
 
 sudo apt update
@@ -467,7 +467,7 @@ sudo systemctl enable --now alohadb</code></pre>
 
 <h3>Install from Package (RHEL / Rocky / Alma)</h3>
 
-<pre><code>sudo dnf install -y https://www.OpenCan.ai/repo/rpm/alohadb-20-repo-el9.rpm
+<pre><code>sudo dnf install -y https://vernallworks.com/repo/rpm/alohadb-20-repo-el9.rpm
 sudo dnf install -y alohadb-20 alohadb-20-contrib
 sudo systemctl enable --now alohadb-20</code></pre>
 
@@ -479,7 +479,7 @@ sudo apt install -y build-essential meson ninja-build pkg-config \
   python3-dev libpython3-dev
 
 ## Download and extract
-wget https://www.OpenCan.ai/downloads/alohadb-20.0.tar.gz
+wget https://vernallworks.com/downloads/alohadb-20.0.tar.gz
 tar -xzf alohadb-20.0.tar.gz
 cd alohadb-20.0
 
@@ -526,7 +526,7 @@ CREATE EXTENSION pg_vector;</code></pre>
 
 <h3>Installer</h3>
 <ol>
-  <li>Download <code>alohadb-20.0-windows-x64.exe</code> from <a href="https://www.OpenCan.ai">https://www.OpenCan.ai</a>.</li>
+  <li>Download <code>alohadb-20.0-windows-x64.exe</code> from <a href="https://vernallworks.com">https://vernallworks.com</a>.</li>
   <li>Right-click the installer and choose <strong>Run as administrator</strong>.</li>
   <li>Follow the setup wizard. The default install directory is <code>C:\Program Files\AlohaDB\20</code>.</li>
   <li>Choose the <strong>data directory</strong> (default: <code>C:\ProgramData\AlohaDB\20\data</code>).</li>
@@ -581,7 +581,7 @@ sc query alohadb-20</code></pre>
 <h3>Install via Homebrew (Recommended)</h3>
 
 <pre><code>## Add the AlohaDB tap
-brew tap vernallworks/alohadb https://www.OpenCan.ai/homebrew-alohadb
+brew tap vernallworks/alohadb https://vernallworks.com/homebrew-alohadb
 
 ## Install
 brew install alohadb
@@ -594,15 +594,15 @@ psql -U $(whoami) -h localhost alohadb</code></pre>
 
 <h3>Install from PKG Installer</h3>
 <ol>
-  <li>Download <code>alohadb-20.0-macos-universal.pkg</code> from <a href="https://www.OpenCan.ai">https://www.OpenCan.ai</a>.</li>
+  <li>Download <code>alohadb-20.0-macos-universal.pkg</code> from <a href="https://vernallworks.com">https://vernallworks.com</a>.</li>
   <li>Open the package and follow the installation wizard.</li>
   <li>AlohaDB installs to <code>/Library/AlohaDB/20</code>.</li>
-  <li>A launch agent is registered at <code>/Library/LaunchDaemons/ai.opencan.alohadb.plist</code>.</li>
+  <li>A launch agent is registered at <code>/Library/LaunchDaemons/com.vernallworks.alohadb.plist</code>.</li>
 </ol>
 
 <pre><code>## Start / stop via launchctl
-sudo launchctl load   /Library/LaunchDaemons/ai.opencan.alohadb.plist
-sudo launchctl unload /Library/LaunchDaemons/ai.opencan.alohadb.plist
+sudo launchctl load   /Library/LaunchDaemons/com.vernallworks.alohadb.plist
+sudo launchctl unload /Library/LaunchDaemons/com.vernallworks.alohadb.plist
 
 ## Connect
 /Library/AlohaDB/20/bin/psql -U postgres -h localhost</code></pre>
@@ -1362,7 +1362,7 @@ END $$;</code></pre>
 <!-- ================================================================ -->
 <h2 id="ext-other">Other Built-in AlohaDB Extensions</h2>
 
-<p>The following extensions ship with AlohaDB 20.0 and are documented in detail at <a href="https://www.OpenCan.ai">https://www.OpenCan.ai</a>:</p>
+<p>The following extensions ship with AlohaDB 20.0 and are documented in detail at <a href="https://vernallworks.com">https://vernallworks.com</a>:</p>
 
 <table>
   <thead><tr><th>Extension</th><th>Purpose</th></tr></thead>
@@ -1890,12 +1890,12 @@ ORDER  BY extname;</code></pre>
 <table>
   <thead><tr><th>Platform</th><th>Package</th><th>Download</th></tr></thead>
   <tbody>
-    <tr><td>Windows 10/11 x64</td><td><code>alohadb-20.0-windows-x64.exe</code></td><td><a href="https://www.OpenCan.ai/downloads">www.OpenCan.ai/downloads</a></td></tr>
-    <tr><td>Linux x86-64 (deb)</td><td><code>alohadb-20_amd64.deb</code></td><td><a href="https://www.OpenCan.ai/downloads">www.OpenCan.ai/downloads</a></td></tr>
-    <tr><td>Linux x86-64 (rpm)</td><td><code>alohadb-20.x86_64.rpm</code></td><td><a href="https://www.OpenCan.ai/downloads">www.OpenCan.ai/downloads</a></td></tr>
-    <tr><td>Linux ARM64 (deb)</td><td><code>alohadb-20_arm64.deb</code></td><td><a href="https://www.OpenCan.ai/downloads">www.OpenCan.ai/downloads</a></td></tr>
-    <tr><td>macOS x86-64 + Apple Silicon</td><td><code>alohadb-20.0-macos-universal.pkg</code></td><td><a href="https://www.OpenCan.ai/downloads">www.OpenCan.ai/downloads</a></td></tr>
-    <tr><td>Source tarball</td><td><code>alohadb-20.0.tar.gz</code></td><td><a href="https://www.OpenCan.ai/downloads">www.OpenCan.ai/downloads</a></td></tr>
+    <tr><td>Windows 10/11 x64</td><td><code>alohadb-20.0-windows-x64.exe</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>Linux x86-64 (deb)</td><td><code>alohadb-20_amd64.deb</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>Linux x86-64 (rpm)</td><td><code>alohadb-20.x86_64.rpm</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>Linux ARM64 (deb)</td><td><code>alohadb-20_arm64.deb</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>macOS x86-64 + Apple Silicon</td><td><code>alohadb-20.0-macos-universal.pkg</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>Source tarball</td><td><code>alohadb-20.0.tar.gz</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
   </tbody>
 </table>
 
@@ -1917,7 +1917,7 @@ ORDER  BY extname;</code></pre>
 
 <p style="text-align:center; color:var(--fg-muted); font-size:0.85rem; margin-top:40px;">
   AlohaDB 20.0 User Guide &mdash; Copyright &copy; 2025 Vern AllWorks LLC
-  &mdash; <a href="https://www.OpenCan.ai" style="color:var(--accent)">https://www.OpenCan.ai</a>
+  &mdash; <a href="https://vernallworks.com" style="color:var(--accent)">https://vernallworks.com</a>
 </p>
 
 </main>

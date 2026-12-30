@@ -4,7 +4,7 @@
  *	  Declarations for the tensor data type (multi-dimensional float4
  *	  arrays for ML activations, feature maps, and weight storage).
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * src/include/utils/tensor.h
  *

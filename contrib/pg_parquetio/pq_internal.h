@@ -7,7 +7,7 @@
  *	  statistics-based skipping (pq_scan.c), and the foreign data wrapper
  *	  and SQL functions built on top (pq_fdw.c, pq_functions.c).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_internal.h

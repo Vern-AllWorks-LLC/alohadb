@@ -10,7 +10,7 @@
  *	  HTTP transport: libcurl (MIT license).
  *	  SHA-256/HMAC: OpenSSL EVP_MAC (Apache 2.0 / OpenSSL license).
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_objectstore/objectstore_s3.c

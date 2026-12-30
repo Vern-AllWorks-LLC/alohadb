@@ -29,7 +29,7 @@
  *
  *	  For schemes 2 and 3 the data key is SHA3-256(ss || ct || label).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_postquantum/pg_postquantum.c

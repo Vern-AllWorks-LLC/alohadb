@@ -12,7 +12,7 @@
  *	  Spatial algorithms are in geo_ops.c.  See pg_geo.h for
  *	  algorithm lineage and patent-mitigation notes.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_geo/pg_geo.c

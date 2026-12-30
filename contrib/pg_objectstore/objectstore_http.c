@@ -14,7 +14,7 @@
  *	  All algorithms are open standards with prior art predating any
  *	  applicable patent window.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_objectstore/objectstore_http.c

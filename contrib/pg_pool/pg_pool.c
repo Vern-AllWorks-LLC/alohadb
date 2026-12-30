@@ -16,7 +16,7 @@
  *	  Management SQL functions (pool_status, pool_reset, pool_settings)
  *	  are fully implemented and read/write shared memory.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_pool/pg_pool.c

@@ -8,7 +8,7 @@
  *	  constraints, pattern matching, combinators (allOf/anyOf/oneOf/not),
  *	  enum/const, and $ref resolution.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_json_schema/pg_json_schema.h
  *

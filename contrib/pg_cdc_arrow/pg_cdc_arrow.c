@@ -33,7 +33,7 @@
  *   tables      - comma-separated tables to decode (schema.table or table);
  *                 default all
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_cdc_arrow/pg_cdc_arrow.c

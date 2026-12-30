@@ -18,7 +18,7 @@
 #   pg_ctl -D /path/to/new/data start
 #   pg_alohadb_convert_db -p 5432 -U postgres                  # all databases
 #
-# Copyright (c) 2026, AlohaDB
+# Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
 #
 # src/bin/pg_alohadb_convert/pg_alohadb_convert_db
 #

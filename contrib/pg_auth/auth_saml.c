@@ -49,7 +49,7 @@
  *	  We do not use core's pg_xml_init(), so SAML does not depend on core
  *	  being configured with libxml.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_auth/auth_saml.c

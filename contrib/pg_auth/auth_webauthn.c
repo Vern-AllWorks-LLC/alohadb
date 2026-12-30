@@ -28,7 +28,7 @@
  *	  Without OpenSSL the functions raise feature_not_supported and
  *	  auth._have_webauthn() is false.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_auth/auth_webauthn.c

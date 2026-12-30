@@ -18,7 +18,7 @@
  *	  Without libcurl the extension still builds; remote locations then
  *	  raise a "not supported by this build" error.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_remote.c

@@ -9,7 +9,7 @@
  *	  returns it as a JavaScript exception; SQL runs in a subtransaction so
  *	  that a failed statement can be caught by the script.  See pg_js.c.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_js/pg_js_native.c

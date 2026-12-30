@@ -12,7 +12,7 @@
  *	           SigV4 is HMAC-SHA256 (RFC 2104 / FIPS 198), publicly
  *	           documented — no patent issues.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_kafka/kafka_consumer.c

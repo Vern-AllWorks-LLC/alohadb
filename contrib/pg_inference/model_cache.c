@@ -10,7 +10,7 @@
  *	  Eviction policy: when the cache is full and a new model must be
  *	  loaded, the entry with the lowest lru_counter is evicted.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_inference/model_cache.c

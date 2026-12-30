@@ -7,7 +7,7 @@
  *	  When ONNX Runtime is not available at compile time, all UDFs
  *	  raise an informative ERROR.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_inference/pg_inference.h
  *

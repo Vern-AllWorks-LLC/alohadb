@@ -13,7 +13,7 @@
  *	  then sends the struct's response.  The variable is reset to NULL
  *	  after the call.  Neither module links against the other.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_js/pg_js_edge.h

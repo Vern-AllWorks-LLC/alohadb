@@ -11,7 +11,7 @@
  *	  h2_fuzz hpack <seeddir> <iterations> [rngseed]
  *	  h2_fuzz hpackdiff <seeddir>/hpackdiff.bin
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_restapi/fuzz/h2_fuzz.c
  *

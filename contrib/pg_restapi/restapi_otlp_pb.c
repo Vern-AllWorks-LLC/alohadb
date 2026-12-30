@@ -22,7 +22,7 @@
  *
  *	  otlp_pb_status() encodes a google.rpc.Status for error responses.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_otlp_pb.c

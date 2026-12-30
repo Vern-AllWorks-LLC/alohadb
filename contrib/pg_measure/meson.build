@@ -1,4 +1,4 @@
-# Copyright (c) 2026, AlohaDB
+# Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
 
 pg_measure_sources = files(
   'pg_measure.c',

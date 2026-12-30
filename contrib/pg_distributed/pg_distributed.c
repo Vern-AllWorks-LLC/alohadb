@@ -8,7 +8,7 @@
  *	  manage cluster node metadata, query shard info, and plan
  *	  rebalancing operations.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_distributed/pg_distributed.c

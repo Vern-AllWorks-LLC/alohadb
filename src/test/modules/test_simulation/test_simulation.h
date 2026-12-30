@@ -7,7 +7,7 @@
  * testing crash recovery, page corruption detection, and I/O failures.
  * It uses PostgreSQL 18's injection points API for intercepting operations.
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * src/test/modules/test_simulation/test_simulation.h
  *

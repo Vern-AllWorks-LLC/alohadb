@@ -31,7 +31,7 @@
  *	  implemented.  No SQL grammar (GRAPH_TABLE / MATCH) is added; a read-only
  *	  OpenCypher subset is translated to SQL by graph_cypher() (cypher.c).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_graph/pg_graph.c

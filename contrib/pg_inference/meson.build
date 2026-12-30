@@ -1,4 +1,4 @@
-# Copyright (c) 2025, AlohaDB
+# Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
 
 # Detect ONNX Runtime availability.
 onnxruntime_dep = dependency('libonnxruntime', required: false)

@@ -1,4 +1,4 @@
-# Copyright (c) 2025, AlohaDB Project
+# Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
 
 pg_cdc_arrow = shared_module('pg_cdc_arrow',
   files('pg_cdc_arrow.c', 'arrow_builder.c', 'arrow_ipc.c', 'arrow_stream.c'),

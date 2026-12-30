@@ -3,7 +3,7 @@
 # gen_prelude.pl
 #	  Embed pg_js_prelude.js as a C string constant.
 #
-# Copyright (c) 2026, AlohaDB
+# Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
 #
 # contrib/pg_js/gen_prelude.pl
 

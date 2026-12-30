@@ -16,7 +16,7 @@
  *	    pg_vector_centroids — k cluster centroids
  *	    pg_vector_entries   — (centroid_id, entry_id, vec)
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_vector/vector_ivfflat.c

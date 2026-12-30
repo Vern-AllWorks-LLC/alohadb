@@ -6,7 +6,7 @@
  *	  Lightweight database branching from point-in-time for testing
  *	  migrations and experiments.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_branch/pg_branch.h
  *

@@ -19,7 +19,7 @@
  *	  {"code": <grpc code>, "message": "..."} for JSON, or the binary
  *	  message for protobuf; success is an empty ExportTraceServiceResponse.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_otlp.c

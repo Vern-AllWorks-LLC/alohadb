@@ -1,4 +1,4 @@
-# Copyright (c) 2026, AlohaDB
+# Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
 #
 # Conversion tools for clusters and scripts from AlohaDB 20.x, whose
 # extensions were named alohadb_*.

@@ -17,7 +17,7 @@
  *	    Polygon area (shoelace formula):
  *	      Gauss, ~1795.  Also known as the surveyor's formula.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_geo/geo_ops.c

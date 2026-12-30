@@ -35,7 +35,7 @@
  *	  entry whose engine state is suspect is dropped (and leaked), never
  *	  reused.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_js/pg_js.c

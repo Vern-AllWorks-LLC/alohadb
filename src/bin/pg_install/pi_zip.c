@@ -8,7 +8,7 @@
  * 32 bits; packages are far smaller).  Written from the PKWARE APPNOTE
  * format description; zlib does the (de)compression and CRC-32.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * src/bin/pg_install/pi_zip.c
  *

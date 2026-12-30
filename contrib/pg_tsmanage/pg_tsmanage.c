@@ -10,7 +10,7 @@
  *
  *	  Uses standard PG declarative partitioning only.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_tsmanage/pg_tsmanage.c

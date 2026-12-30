@@ -21,7 +21,7 @@
  *	  Pings are answered with pongs; a close frame is echoed and the socket
  *	  closed once the echo is written.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_ws.c

@@ -3,7 +3,7 @@
  * pg_js.h
  *	  Internal declarations of the JavaScript procedural language.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_js/pg_js.h

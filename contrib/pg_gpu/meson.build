@@ -1,4 +1,4 @@
-# Copyright (c) 2025, AlohaDB
+# Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
 
 # ---------------------------------------------------------------
 # Detect CUDA via nvcc.  When available, compile the CUDA kernels;

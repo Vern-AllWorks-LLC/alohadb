@@ -8,7 +8,7 @@
  *	  palloc and StringInfo so it can also be built standalone for fuzzing
  *	  (fuzz/pgrst_fuzz.c).  restapi_postgrest.c turns them into SQL.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_restapi/restapi_pgrst.h
  *

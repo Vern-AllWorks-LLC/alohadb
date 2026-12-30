@@ -13,7 +13,7 @@
  *	  pgrst_fuzz unit
  *	  pgrst_fuzz fuzz <iterations> [rngseed]
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_restapi/fuzz/pgrst_fuzz.c
  *

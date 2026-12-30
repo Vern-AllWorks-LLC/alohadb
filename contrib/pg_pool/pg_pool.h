@@ -9,7 +9,7 @@
  *	  the backend is released back to the pool on ReadyForQuery with 'I'
  *	  (idle) status.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_pool/pg_pool.h
  *

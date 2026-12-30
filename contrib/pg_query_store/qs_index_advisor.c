@@ -5,7 +5,7 @@
  *
  * Uses SPI to query system catalogs and provide recommendations.
  *
- * Copyright (c) 2025, OpenCAN / AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  *-------------------------------------------------------------------------
  */

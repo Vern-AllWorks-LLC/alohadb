@@ -9,7 +9,7 @@
  *
  *	  Uses precision p=14 (16384 registers, ~0.8% standard error).
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_approx/hll_agg.c

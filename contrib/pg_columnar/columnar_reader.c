@@ -4,7 +4,7 @@
  *	  Reading pg_columnar stripes: sequential scans with column projection
  *	  and chunk-group skipping, and random access by row number.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_columnar/columnar_reader.c

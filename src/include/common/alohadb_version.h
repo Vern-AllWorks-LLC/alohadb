@@ -10,7 +10,7 @@
  * must compare against the PostgreSQL version underneath, or a server
  * based on PostgreSQL 18 looks newer than PostgreSQL 19.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * src/include/common/alohadb_version.h
  *

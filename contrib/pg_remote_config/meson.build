@@ -1,4 +1,4 @@
-# Copyright (c) 2025, OpenCAN / AlohaDB
+# Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
 
 pg_remote_config_sources = files(
   'pg_remote_config.c',

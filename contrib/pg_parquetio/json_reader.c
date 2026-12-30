@@ -6,7 +6,7 @@
  *	  Reads JSON Lines files (one JSON object per line) and returns
  *	  each line as a jsonb value.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/json_reader.c

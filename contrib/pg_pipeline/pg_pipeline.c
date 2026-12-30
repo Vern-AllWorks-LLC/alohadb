@@ -8,7 +8,7 @@
  *	  Kahn's topological-sort algorithm (1962), which is prior art
  *	  well outside any patent window.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_pipeline/pg_pipeline.c

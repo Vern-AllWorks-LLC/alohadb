@@ -10,7 +10,7 @@
  *	  Apache License 2.0); the Thrift compact protocol decoder is in
  *	  pq_common.c.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_parquetio/pq_meta.c

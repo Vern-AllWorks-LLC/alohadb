@@ -12,7 +12,7 @@
  *
  *	  No PostgreSQL dependencies (see fuzz/multipart_fuzz.c).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_multipart.c

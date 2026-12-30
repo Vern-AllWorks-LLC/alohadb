@@ -27,7 +27,7 @@
  *	  by a longjmp: from the call handler itself, or inside the PG_TRY
  *	  blocks of the native callbacks (pg_js_native.c).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_js/pg_js_convert.c

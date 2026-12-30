@@ -19,7 +19,7 @@
  *	    minute (0-59), hour (0-23), day-of-month (1-31),
  *	    month (1-12), day-of-week (0-7, where 0 and 7 = Sunday)
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_cronjobs/cron_parser.c

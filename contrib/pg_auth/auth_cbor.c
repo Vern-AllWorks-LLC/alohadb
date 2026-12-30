@@ -12,7 +12,7 @@
  *	  checked against the remaining input before anything is allocated, so
  *	  hostile input costs at most O(input) memory and time.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_auth/auth_cbor.c

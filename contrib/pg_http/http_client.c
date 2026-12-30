@@ -11,7 +11,7 @@
  *	  row via a materialized SRF containing (status, response_headers,
  *	  body).
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_http/http_client.c

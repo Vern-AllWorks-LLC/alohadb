@@ -4,7 +4,7 @@
  *	  Declarations for the vector data type (fixed-dimension float4 arrays
  *	  for embedding storage and similarity search).
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * src/include/utils/vector.h
  *

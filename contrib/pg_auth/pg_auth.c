@@ -14,7 +14,7 @@
  *	  and calls auth.process_outbox() as the auth_admin role.  Without it,
  *	  schedule SELECT auth.process_outbox() with pg_cronjobs.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_auth/pg_auth.c

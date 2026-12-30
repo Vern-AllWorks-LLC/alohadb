@@ -9,7 +9,7 @@
  *	  detailed error reporting, a schema registry, and named
  *	  schema validation.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_json_schema/pg_json_schema.c

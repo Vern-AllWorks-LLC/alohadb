@@ -1,4 +1,4 @@
-# Copyright (c) 2025, AlohaDB Project
+# Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
 
 test_simulation = shared_module('test_simulation',
   files(

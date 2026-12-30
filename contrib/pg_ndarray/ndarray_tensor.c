@@ -7,7 +7,7 @@
  *	  Indices are 0-based, stop bounds exclusive, steps positive (the
  *	  usual Python/NumPy basic-slicing convention).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_ndarray/ndarray_tensor.c

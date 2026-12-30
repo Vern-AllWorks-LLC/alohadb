@@ -8,7 +8,7 @@
  *	  and weight storage. Supports reshape, transpose, slice,
  *	  element-wise ops, matmul, and reduction operations.
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  src/backend/utils/adt/tensor.c

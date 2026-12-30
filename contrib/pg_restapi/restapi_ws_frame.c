@@ -22,7 +22,7 @@
  *	  only parsed once it is complete, so the buffer must be able to hold
  *	  max_message + WS_MAX_HEADER bytes.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_restapi/restapi_ws_frame.c

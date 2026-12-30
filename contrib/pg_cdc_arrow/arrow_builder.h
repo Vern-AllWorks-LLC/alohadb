@@ -3,7 +3,7 @@
  * arrow_builder.h
  *	  Arrow record batch builder for CDC output plugin.
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_cdc_arrow/arrow_builder.h
  *

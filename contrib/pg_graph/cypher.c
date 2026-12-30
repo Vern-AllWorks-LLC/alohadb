@@ -37,7 +37,7 @@
  *	  validated against the catalog before being quoted as literals.  User
  *	  variable names never appear in the SQL (aliases are generated).
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_graph/cypher.c

@@ -17,7 +17,7 @@
  * builder is enough here: every object is written after the object that
  * refers to it, so all offsets point forward.
  *
- * Copyright (c) 2026, AlohaDB Project
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_cdc_arrow/arrow_stream.c

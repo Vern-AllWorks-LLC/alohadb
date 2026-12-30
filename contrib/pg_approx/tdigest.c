@@ -11,7 +11,7 @@
  *	  The implementation follows the merging digest approach from:
  *	  Ted Dunning, "Computing Extremely Accurate Quantiles Using t-Digests"
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_approx/tdigest.c

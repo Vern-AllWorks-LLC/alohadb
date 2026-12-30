@@ -7,7 +7,7 @@
  *	  writes received messages to pg_kafka_messages.
  *	  Actual protocol I/O is in kafka_consumer.c.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_kafka/pg_kafka.c

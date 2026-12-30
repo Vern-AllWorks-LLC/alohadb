@@ -13,7 +13,7 @@
  *	  The SRF approx_topk(internal) expands the result into a set of
  *	  (item text, count int8) rows sorted by count descending.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_approx/topk.c

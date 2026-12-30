@@ -15,7 +15,7 @@
  *
  *	  The extension must be loaded via shared_preload_libraries.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * contrib/pg_cache/pg_cache.h
  *

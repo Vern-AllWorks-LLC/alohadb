@@ -26,7 +26,7 @@
  * public descriptions of PAX-style row-group layouts); no third-party
  * columnar source code was used.
  *
- * Copyright (c) 2025-2026, AlohaDB
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_columnar/pg_columnar.h

@@ -21,7 +21,7 @@
  * that encodes the schema (field names + types) or the record batch
  * layout (lengths and null counts per column).
  *
- * Copyright (c) 2025, AlohaDB Project
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_cdc_arrow/arrow_ipc.c

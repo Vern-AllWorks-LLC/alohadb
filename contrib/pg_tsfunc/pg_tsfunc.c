@@ -23,7 +23,7 @@
  *	  no background policy, performs no query routing, creates no
  *	  partitions and tracks no invalidations.
  *
- * Copyright (c) 2026, AlohaDB
+ * Copyright (c) 2026, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_tsfunc/pg_tsfunc.c

@@ -13,7 +13,7 @@
  *	  search_phonetic: Double Metaphone algorithm producing an
  *	  uppercase code of up to 4 characters.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_ftsearch/search_fuzzy.c

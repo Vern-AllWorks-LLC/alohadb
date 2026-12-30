@@ -4,7 +4,7 @@
  *	  GUC variables and parallel-build entry point of the HNSW index
  *	  access method (ported from pgvector; see src/backend/access/hnsw).
  *
- * Copyright (c) 2025-2026, AlohaDB Project
+ * Copyright (c) 2025-2026, Vern AllWorks LLC (vernallworks.com)
  *
  * src/include/access/hnsw_guc.h
  *

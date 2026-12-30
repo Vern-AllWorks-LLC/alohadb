@@ -11,7 +11,7 @@
  *	  All signing uses open standards (RFC 2104, RFC 6749, publicly
  *	  documented AWS/GCS/Azure protocols); no proprietary SDK code.
  *
- * Copyright (c) 2025, AlohaDB
+ * Copyright (c) 2025, Vern AllWorks LLC (vernallworks.com)
  *
  * IDENTIFICATION
  *	  contrib/pg_objectstore/pg_objectstore.c
