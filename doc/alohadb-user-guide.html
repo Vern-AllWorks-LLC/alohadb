@@ -469,10 +469,9 @@ sudo apt install -y build-essential meson ninja-build pkg-config \
   libreadline-dev zlib1g-dev libssl-dev libcurl4-openssl-dev \
   python3-dev libpython3-dev
 
-## Download and extract
-wget https://vernallworks.com/downloads/alohadb-20.0.tar.gz
-tar -xzf alohadb-20.0.tar.gz
-cd alohadb-20.0
+## Get the source for a release
+git clone --depth 1 --branch v&lt;version&gt; https://github.com/Vern-AllWorks-LLC/alohadb.git
+cd alohadb
 
 ## Build
 meson setup build --prefix=/usr/local/alohadb
@@ -515,38 +514,47 @@ CREATE EXTENSION pg_vector;</code></pre>
   <li>Windows Server 2019, 2022</li>
 </ul>
 
-<h3>Installer</h3>
+<h3>Install from the Prebuilt Package</h3>
 <ol>
-  <li>Download <code>alohadb-20.0-windows-x64.exe</code> from <a href="https://vernallworks.com">https://vernallworks.com</a>.</li>
-  <li>Right-click the installer and choose <strong>Run as administrator</strong>.</li>
-  <li>Follow the setup wizard. The default install directory is <code>C:\Program Files\AlohaDB\20</code>.</li>
-  <li>Choose the <strong>data directory</strong> (default: <code>C:\ProgramData\AlohaDB\20\data</code>).</li>
-  <li>Set a superuser password when prompted.</li>
-  <li>The installer registers AlohaDB as a Windows service (<code>alohadb-20</code>) and starts it automatically.</li>
+  <li>Download <code>alohadb-v&lt;version&gt;-windows-x86_64.zip</code> from <a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a>.</li>
+  <li>Extract it to a folder of your choice, for example <code>C:\AlohaDB</code>. The package is self-contained (Python included) and needs no installer.</li>
+  <li>Create a cluster and start the server, as shown below. To run AlohaDB as a Windows service, register it with <code>pg_ctl register</code> from an administrator prompt.</li>
 </ol>
+
+<pre><code>## PowerShell: extract the package
+Expand-Archive alohadb-v&lt;version&gt;-windows-x86_64.zip -DestinationPath C:\
+Rename-Item C:\alohadb-v&lt;version&gt;-windows-x86_64 C:\AlohaDB
+cd C:\AlohaDB
+
+## Create a cluster and start the server
+bin\initdb.exe -D data -U postgres -W
+bin\pg_ctl.exe -D data -l server.log start
+
+## Optional (administrator): run as a Windows service
+bin\pg_ctl.exe register -N alohadb -D C:\AlohaDB\data</code></pre>
 
 <h3>Command-Line Tools (Windows)</h3>
 
-<p>After installation, open <strong>Command Prompt</strong> or <strong>PowerShell</strong> as administrator:</p>
+<p>Open <strong>Command Prompt</strong> or <strong>PowerShell</strong> (as administrator for service management):</p>
 
-<pre><code>## Add to PATH (if not done by installer)
-set PATH=C:\Program Files\AlohaDB\20\bin;%PATH%
+<pre><code>## Add to PATH
+set PATH=C:\AlohaDB\bin;%PATH%
 
 ## Connect
 psql -U postgres -h localhost -p 5432
 
 ## Service management
-net start alohadb-20
-net stop  alohadb-20
+net start alohadb
+net stop  alohadb
 
 ## Or via sc.exe
-sc query alohadb-20</code></pre>
+sc query alohadb</code></pre>
 
 <h3>Environment Variables (Windows)</h3>
 <table>
   <thead><tr><th>Variable</th><th>Purpose</th><th>Example</th></tr></thead>
   <tbody>
-    <tr><td><code>PGDATA</code></td><td>Data directory path</td><td><code>C:\ProgramData\AlohaDB\20\data</code></td></tr>
+    <tr><td><code>PGDATA</code></td><td>Data directory path</td><td><code>C:\AlohaDB\data</code></td></tr>
     <tr><td><code>PGPORT</code></td><td>Server port</td><td><code>5432</code></td></tr>
     <tr><td><code>PGUSER</code></td><td>Default login user</td><td><code>postgres</code></td></tr>
     <tr><td><code>PGPASSWORD</code></td><td>Password (not recommended for production)</td><td></td></tr>
@@ -555,7 +563,7 @@ sc query alohadb-20</code></pre>
 
 <div class="note">
   <strong>Note</strong>
-  On Windows, the Python-dependent extension (<code>pg_python</code>) requires <strong>Python 3.9+</strong> to be installed system-wide and the <code>python3.dll</code> to be on <code>PATH</code>. Install Python from <a href="https://www.python.org">python.org</a> and check "Add Python to PATH".
+  The Windows package bundles its own Python (in <code>python\</code>, with the DLLs in <code>bin\</code>), so the Python-dependent extensions work without a system-wide Python installation.
 </div>
 
 <!-- ================================================================ -->
@@ -583,21 +591,6 @@ bin/initdb -D data
 bin/pg_ctl -D data -l server.log start
 bin/psql -d postgres</code></pre>
 
-<h3>Install from PKG Installer</h3>
-<ol>
-  <li>Download <code>alohadb-20.0-macos-universal.pkg</code> from <a href="https://vernallworks.com">https://vernallworks.com</a>.</li>
-  <li>Open the package and follow the installation wizard.</li>
-  <li>AlohaDB installs to <code>/Library/AlohaDB/20</code>.</li>
-  <li>A launch agent is registered at <code>/Library/LaunchDaemons/com.vernallworks.alohadb.plist</code>.</li>
-</ol>
-
-<pre><code>## Start / stop via launchctl
-sudo launchctl load   /Library/LaunchDaemons/com.vernallworks.alohadb.plist
-sudo launchctl unload /Library/LaunchDaemons/com.vernallworks.alohadb.plist
-
-## Connect
-/Library/AlohaDB/20/bin/psql -U postgres -h localhost</code></pre>
-
 <h3>Install from Source (macOS)</h3>
 
 <pre><code>## Prerequisites via Homebrew
@@ -608,7 +601,7 @@ export PKG_CONFIG_PATH="/opt/homebrew/opt/openssl@3/lib/pkgconfig:\
 /opt/homebrew/opt/curl/lib/pkgconfig"
 
 ## Build
-tar -xzf alohadb-20.0.tar.gz && cd alohadb-20.0
+git clone --depth 1 --branch v&lt;version&gt; https://github.com/Vern-AllWorks-LLC/alohadb.git && cd alohadb
 meson setup build --prefix=/usr/local
 cd build && ninja
 sudo ninja install</code></pre>
@@ -1517,7 +1510,7 @@ WHERE  state = 'idle'
 <h4>Running Tests (Meson build)</h4>
 
 <pre><code>## From the build directory:
-cd alohadb-20.0/build
+cd alohadb/build
 
 ## Run all regression tests
 meson test --suite regress
@@ -1638,12 +1631,11 @@ pg_config --sharedir
 ls "$(pg_config --sharedir)/extension/" | grep alohadb
 
 ## If missing, reinstall:
-cd alohadb-20.0/build
+cd alohadb/build
 sudo ninja install
 
-## On Windows: re-run the installer or manually copy
-## C:\Program Files\AlohaDB\20\share\extension\pg_vector.*
-## to the PostgreSQL share\extension directory</code></pre>
+## Prebuilt packages (all platforms): re-extract the package; extension
+## files live in share/extension (share\extension on Windows)</code></pre>
 
 <h3>Shared Library Not Found</h3>
 
@@ -1657,7 +1649,7 @@ sudo ldconfig
 export DYLD_LIBRARY_PATH=/usr/local/lib:$DYLD_LIBRARY_PATH
 
 ## Windows: ensure the DLL directory is on PATH
-set PATH=C:\Program Files\AlohaDB\20\lib;%PATH%</code></pre>
+set PATH=C:\AlohaDB\bin;%PATH%</code></pre>
 
 <h3>Background Worker Does Not Start</h3>
 
@@ -1677,7 +1669,7 @@ grep shared_preload_libraries "$PGDATA/postgresql.conf"
 sudo systemctl restart alohadb
 
 ## Windows:
-net stop alohadb-20 && net start alohadb-20
+net stop alohadb && net start alohadb
 
 ## macOS (prebuilt package):
 bin/pg_ctl -D data restart</code></pre>
@@ -1881,12 +1873,12 @@ ORDER  BY extname;</code></pre>
 <table>
   <thead><tr><th>Platform</th><th>Package</th><th>Download</th></tr></thead>
   <tbody>
-    <tr><td>Windows 10/11 x64</td><td><code>alohadb-20.0-windows-x64.exe</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
-    <tr><td>Linux x86-64 (deb)</td><td><code>alohadb-20_amd64.deb</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
-    <tr><td>Linux x86-64 (rpm)</td><td><code>alohadb-20.x86_64.rpm</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
-    <tr><td>Linux ARM64 (deb)</td><td><code>alohadb-20_arm64.deb</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
-    <tr><td>macOS x86-64 + Apple Silicon</td><td><code>alohadb-20.0-macos-universal.pkg</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
-    <tr><td>Source tarball</td><td><code>alohadb-20.0.tar.gz</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>Linux x86-64</td><td><code>alohadb-v&lt;version&gt;-linux-x86_64.tar.gz</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>Linux ARM64</td><td><code>alohadb-v&lt;version&gt;-linux-aarch64.tar.gz</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>macOS Apple Silicon</td><td><code>alohadb-v&lt;version&gt;-macos-arm64.tar.gz</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>macOS Intel</td><td><code>alohadb-v&lt;version&gt;-macos-x86_64.tar.gz</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>Windows x86-64</td><td><code>alohadb-v&lt;version&gt;-windows-x86_64.zip</code></td><td><a href="https://vernallworks.com/downloads.php">vernallworks.com/downloads.php</a></td></tr>
+    <tr><td>Source code</td><td><code>git clone --branch v&lt;version&gt;</code></td><td><a href="https://github.com/Vern-AllWorks-LLC/alohadb/releases">GitHub Releases</a></td></tr>
   </tbody>
 </table>
 

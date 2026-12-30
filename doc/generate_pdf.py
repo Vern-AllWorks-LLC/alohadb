@@ -362,8 +362,8 @@ bin/psql -d postgres""")
 
     doc.h2("Source Build")
     doc.code("""\
-tar xf alohadb-20.0.tar.gz
-cd alohadb-20.0
+git clone --depth 1 --branch v<version> https://github.com/Vern-AllWorks-LLC/alohadb.git
+cd alohadb
 meson setup build --prefix=/usr/local/pgsql
 ninja -C build
 sudo ninja -C build install""")
@@ -383,16 +383,20 @@ psql -U postgres -c "CREATE EXTENSION pg_geo;" """)
     # ─────────────────────────────────────────────────
     doc.h1("Installation on Windows")
 
-    doc.h2("Installer (GUI)")
+    doc.h2("Prebuilt Package")
     doc.para(
-        "Download AlohaDB-20.0-win-x64.exe from https://vernallworks.com/downloads.php. "
-        "Run as Administrator; the installer configures PostgreSQL 18 as a Windows "
-        "service and adds psql to the system PATH."
+        "Download alohadb-v<version>-windows-x86_64.zip from "
+        "https://vernallworks.com/downloads.php and extract it, for example to "
+        "C:\\AlohaDB. The package is self-contained (Python included); no installer "
+        "is needed."
     )
-
-    doc.h2("CLI / Silent Install")
     doc.code("""\
-AlohaDB-20.0-win-x64.exe /SILENT /DIR=\"C:\\AlohaDB\" /COMPONENTS=server,tools""")
+cd C:\\AlohaDB
+bin\\initdb.exe -D data -U postgres -W
+bin\\pg_ctl.exe -D data -l server.log start
+
+# Optional (administrator): run as a Windows service
+bin\\pg_ctl.exe register -N alohadb -D C:\\AlohaDB\\data""")
 
     doc.h2("Environment Variables")
     doc.code("""\
@@ -418,13 +422,6 @@ tar xzf alohadb-v<version>-macos-arm64.tar.gz -C ~/Applications
 cd ~/Applications/alohadb-v<version>-macos-arm64
 bin/initdb -D data
 bin/pg_ctl -D data -l server.log start""")
-
-    doc.h2("PKG Installer")
-    doc.para(
-        "Download AlohaDB-20.0-macos-arm64.pkg (Apple Silicon) or "
-        "AlohaDB-20.0-macos-x64.pkg (Intel) from https://vernallworks.com/downloads.php. "
-        "Open the PKG and follow the installation wizard."
-    )
 
     doc.h2("Post-Install (macOS)")
     doc.code("""\
@@ -1013,7 +1010,7 @@ JOIN   pg_stat_activity blocking
         "Run all tests with:"
     )
     doc.code("""\
-cd alohadb-20.0
+cd alohadb
 meson setup build
 ninja -C build
 meson test -C build --suite regression -v""")
@@ -1148,13 +1145,12 @@ SELECT log_time, message FROM pg_log_file_settings;  -- find log path
     doc.ln(3)
     doc.h2("Download Table")
     dl_rows = [
-        ("Windows 10/11 x64",  "AlohaDB-20.0-win-x64.exe",       "Installer + PostgreSQL 18"),
-        ("Linux x64 (deb)",    "alohadb-20.0-amd64.deb",          "Debian/Ubuntu"),
-        ("Linux x64 (rpm)",    "alohadb-20.0-x86_64.rpm",         "RHEL/Rocky/Alma"),
-        ("Linux ARM64 (deb)",  "alohadb-20.0-arm64.deb",          "Raspberry Pi / Ampere"),
-        ("macOS ARM64",        "AlohaDB-20.0-macos-arm64.pkg",    "Apple Silicon (M1+)"),
-        ("macOS x64",          "AlohaDB-20.0-macos-x64.pkg",      "Intel Mac"),
-        ("Source tarball",     "alohadb-20.0.tar.gz",             "Build from source"),
+        ("Linux x64",          "alohadb-v<version>-linux-x86_64.tar.gz",  "Any distro (glibc)"),
+        ("Linux ARM64",        "alohadb-v<version>-linux-aarch64.tar.gz", "Any distro (glibc)"),
+        ("macOS ARM64",        "alohadb-v<version>-macos-arm64.tar.gz",   "Apple Silicon"),
+        ("macOS x64",          "alohadb-v<version>-macos-x86_64.tar.gz",  "Intel Mac"),
+        ("Windows x64",        "alohadb-v<version>-windows-x86_64.zip",   "Self-contained"),
+        ("Source code",        "git clone --branch v<version>",           "GitHub Releases"),
     ]
     doc.table(["Platform", "Package", "Notes"], dl_rows, [40, 70, 60])
 
